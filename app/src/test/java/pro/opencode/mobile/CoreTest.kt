@@ -582,6 +582,54 @@ class CoreTest {
     }
 
     @Test
+    fun subagentResultToleratesSessionIdSpellingsAndMetadataChildId() {
+        val single = parseBackgroundResult(
+            "<background-result kind='subagent' session_id='ses_abc123' state='completed' description='Fix bug'>body</background-result>",
+        )!!
+        assertEquals("ses_abc123", single.sessionID)
+        assertEquals("Fix bug", single.description)
+        val child = parseBackgroundResult(
+            "<background-result kind=\"subagent\" childID=\"ses_xyz9\" state=\"completed\">body</background-result>",
+        )!!
+        assertEquals("ses_xyz9", child.sessionID)
+        val idOnly = parseBackgroundResult(
+            "<background-result kind=\"subagent\" id=\"ses_tag42\" state=\"completed\">body</background-result>",
+        )!!
+        assertEquals("ses_tag42", idOnly.sessionID)
+
+        // Synthetic message metadata (childID) is kept as fallback when the tag has no id.
+        val msg = parseMessage(
+            JSONObject(
+                """{"id":"m1","type":"synthetic","time":{"created":1},"metadata":{"source":"subagent","childID":"ses_meta77","agent":"reviewer","state":"completed"},"text":"<background-result kind=\"subagent\" state=\"completed\" description=\"Audit\">done</background-result>"}""",
+            ),
+        )
+        assertEquals("ses_meta77", msg.childSessionID)
+        val res = parseBackgroundResult(msg.text)!!
+        assertNull(res.sessionID)
+        assertEquals("ses_meta77", res.sessionID ?: msg.childSessionID)
+    }
+
+    @Test
+    fun toolPartKeepsImageAttachmentsAndHidesBase64FromOutput() {
+        val part = pro.opencode.mobile.data.parseToolPart(
+            JSONObject(
+                """{"id":"call_1","name":"read","state":{"status":"completed","input":{"path":"E:/p/s.png"},"content":[{"type":"text","text":"Image read successfully: E:/p/s.png [image/png]"},{"type":"file","uri":"data:image/jpeg;base64,AAAA"}],"metadata":{}},"time":{"created":10,"ran":11,"completed":12}}""",
+            ),
+        )
+        assertEquals(listOf("data:image/jpeg;base64,AAAA"), part.images)
+        assertTrue(part.output.contains("Image read successfully"))
+        assertFalse(part.output.contains("AAAA"))
+        assertTrue(part.output.contains("[файл] изображение"))
+        assertEquals(listOf("data:image/jpeg;base64,AAAA"), pro.opencode.mobile.ui.toolImageSources(part))
+
+        // A read call without embedded content still resolves the picture from its input path.
+        val pathOnly = ContentPart.Tool(callId = "c2", name = "read", status = "completed", input = JSONObject("""{"path":"E:/p/photo.JPG"}"""))
+        assertEquals(listOf("E:/p/photo.JPG"), pro.opencode.mobile.ui.toolImageSources(pathOnly))
+        assertTrue(pro.opencode.mobile.ui.isImagePath("E:/p/a.webp"))
+        assertFalse(pro.opencode.mobile.ui.isImagePath("E:/p/a.kt"))
+    }
+
+    @Test
     fun countsSubagentToolsAndThoughtsForResultCard() {
         val msgs = listOf(
             UiMessage(id = "u", type = "user", created = 1, text = "prompt"),

@@ -36,7 +36,8 @@ data class BackgroundResult(
     val body: String,
 )
 
-private val bgAttrRegex = Regex("([A-Za-z_][A-Za-z0-9_-]*)=\"([^\"]*)\"")
+private val bgAttrRegex = Regex("([A-Za-z_][A-Za-z0-9_-]*)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')")
+private val bgSessionIdRegex = Regex("ses_[A-Za-z0-9]+")
 
 private fun decodeEntities(s: String): String = s
     .replace("&quot;", "\"")
@@ -52,13 +53,21 @@ fun parseBackgroundResult(text: String): BackgroundResult? {
     if (!t.startsWith("<background-result")) return null
     val tagEnd = t.indexOf('>')
     val openTag = if (tagEnd >= 0) t.substring(0, tagEnd + 1) else t
-    val attrs = bgAttrRegex.findAll(openTag).associate { it.groupValues[1] to decodeEntities(it.groupValues[2]) }
+    val attrs = bgAttrRegex.findAll(openTag).associate {
+        val raw = it.groupValues[2].ifEmpty { it.groupValues[3] }
+        it.groupValues[1].lowercase() to decodeEntities(raw)
+    }
     var body = if (tagEnd >= 0) t.substring(tagEnd + 1) else ""
     val close = body.lastIndexOf("</background-result>")
     if (close >= 0) body = body.substring(0, close)
+    // The tag normally has sessionID="ses_…", but tolerate older/newer spellings and
+    // just an id mentioned in the opening tag; metadata childID is used as a fallback in UI.
+    val sessionId = listOf("sessionid", "session_id", "childid", "child_id", "session")
+        .firstNotNullOfOrNull { k -> attrs[k]?.trim()?.takeIf { it.isNotEmpty() } }
+        ?: bgSessionIdRegex.find(openTag)?.value
     return BackgroundResult(
         kind = attrs["kind"] ?: "",
-        sessionID = attrs["sessionID"] ?: attrs["sessionId"] ?: attrs["session"],
+        sessionID = sessionId,
         agent = attrs["agent"],
         state = attrs["state"],
         description = attrs["description"],

@@ -869,7 +869,7 @@ fun ChatScreen(vm: AppViewModel) {
                             is ChatRow.SubagentResultRow -> {
                                 val res = remember(row.msg.text) { parseBackgroundResult(row.msg.text) }
                                 if (res != null) {
-                                    val sid = res.sessionID
+                                    val sid = res.sessionID ?: row.msg.childSessionID
                                     val st = res.state?.lowercase()
                                     LaunchedEffect(sid, st) {
                                         if (sid != null) vm.ensureSubagentStats(sid, refresh = st == "running" || st == "pending")
@@ -878,8 +878,8 @@ fun ChatScreen(vm: AppViewModel) {
                                         result = res,
                                         stats = sid?.let { vm.subagentStats[it] },
                                         onClick = {
+                                            val parent = vm.currentSession
                                             if (sid != null) {
-                                                val parent = vm.currentSession
                                                 val hint = parent?.copy(
                                                     id = sid,
                                                     title = res.description?.takeIf { it.isNotBlank() }
@@ -890,7 +890,8 @@ fun ChatScreen(vm: AppViewModel) {
                                                 )
                                                 vm.openSubagentSession(sid, hint)
                                             } else {
-                                                vm.notice = "В результате субагента нет ID сессии"
+                                                // No id in the report tag/metadata: find the child session on the server.
+                                                vm.openSubagentResult(res, parent)
                                             }
                                         },
                                     )
@@ -1143,7 +1144,11 @@ fun ChatScreen(vm: AppViewModel) {
             )
         }
     }
-    detailTool?.let { tool -> ToolDetailSheet(tool = tool, onDismiss = { detailTool = null }) }
+    detailTool?.let { tool ->
+        CompositionLocalProvider(LocalMarkdownImage provides { alt, url -> ChatImage(vm, alt, url) }) {
+            ToolDetailSheet(tool = tool, onDismiss = { detailTool = null })
+        }
+    }
     if (renameOpen && session != null) {
         RenameSessionDialog(vm, session.id, session.title, onDismiss = { renameOpen = false })
     }

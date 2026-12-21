@@ -37,7 +37,7 @@ try {
     Pop-Location
 }
 
-$version = '2.0.0'
+$version = '2.0.1'
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 

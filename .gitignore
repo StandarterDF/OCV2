@@ -7,7 +7,7 @@ app/build/
 local.properties
 tmp/
 dist/
-.opencode/
+.opencode/lessons/
 .ruff_cache/
 *.log
 .venv/

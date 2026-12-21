@@ -459,6 +459,8 @@ sealed class ContentPart {
         val error: String? = null,
         val metadata: JSONObject? = null,
         val files: List<FileDiff> = emptyList(),
+        /** Image attachments embedded in the tool result (data: URIs, e.g. the read tool on a picture). */
+        val images: List<String> = emptyList(),
         val created: Long = 0L,
         val ran: Long? = null,
         val completed: Long? = null,
@@ -491,6 +493,8 @@ data class UiMessage(
     val completedAt: Long? = null,
     /** Local-only: the message failed to send and can be retried. */
     val localError: String? = null,
+    /** Child session id carried in synthetic metadata (e.g. a finished subagent report). */
+    val childSessionID: String? = null,
 )
 
 fun parseAttachment(o: JSONObject): AttachmentInfo = AttachmentInfo(
@@ -517,11 +521,44 @@ fun toolContentText(arr: JSONArray?): String {
             }
             "file" -> {
                 if (sb.isNotEmpty()) sb.append('\n')
-                sb.append("[файл] ").append(o.str("name") ?: o.str("uri") ?: o.strOr("mime", "file"))
+                val uri = o.str("uri") ?: o.str("url")
+                val mime = o.strOr("mime", o.strOr("mediaType", ""))
+                val isImage = uri?.startsWith("data:image", ignoreCase = true) == true || mime.startsWith("image/", ignoreCase = true)
+                // Never dump a base64 data: URI into the text output.
+                val label = o.str("name")?.takeIf { it.isNotBlank() }
+                    ?: uri?.takeIf { it.isNotBlank() && !it.startsWith("data:", ignoreCase = true) }
+                    ?: if (isImage) "изображение" else o.strOr("mime", "file")
+                sb.append("[файл] ").append(label)
             }
         }
     }
     return sb.toString()
+}
+
+/** Image attachments (`{"type":"file","uri":"data:image/..."}`) from a tool result. */
+fun toolContentImages(arr: JSONArray?): List<String> {
+    if (arr == null) return emptyList()
+    val out = ArrayList<String>()
+    for (i in 0 until arr.length()) {
+        val o = arr.optJSONObject(i) ?: continue
+        if (o.str("type") != "file") continue
+        val uri = o.str("uri") ?: o.str("url") ?: o.str("data") ?: continue
+        val mime = o.strOr("mime", o.strOr("mediaType", ""))
+        val isImage = mime.startsWith("image/", ignoreCase = true) ||
+            uri.startsWith("data:image", ignoreCase = true) ||
+            uri.substringBefore('?').substringAfterLast('.', "").lowercase() in setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif")
+        if (isImage) out.add(uri)
+    }
+    return out
+}
+
+private fun parseMessageChildSessionId(o: JSONObject): String? {
+    val meta = o.obj("metadata") ?: return null
+    for (k in listOf("childID", "childId", "child_id", "sessionID", "sessionId", "session_id")) {
+        val v = meta.str(k)
+        if (!v.isNullOrBlank() && v != "null") return v
+    }
+    return null
 }
 
 fun parseToolPart(o: JSONObject): ContentPart.Tool {
@@ -554,6 +591,7 @@ fun parseToolPart(o: JSONObject): ContentPart.Tool {
         error = error,
         metadata = metadata,
         files = FileDiff.listFromMetadata(metadata),
+        images = toolContentImages(state.arr("content")),
         created = time?.longOr("created") ?: 0L,
         ran = time?.let { if (it.has("ran")) it.longOr("ran") else null },
         completed = time?.let { if (it.has("completed")) it.longOr("completed") else null },
@@ -583,6 +621,7 @@ fun parseMessage(o: JSONObject): UiMessage {
             id = id, type = type, created = created,
             text = o.strOr("text"),
             files = parseAttachments(o.arr("files")),
+            childSessionID = parseMessageChildSessionId(o),
         )
         "assistant" -> {
             val content = o.arr("content")?.let { arr ->
@@ -634,6 +673,7 @@ fun parseMessage(o: JSONObject): UiMessage {
             id = id, type = type, created = created,
             text = o.strOr("text"),
             meta = o.str("description"),
+            childSessionID = parseMessageChildSessionId(o),
         )
         else -> UiMessage(id = id, type = type, created = created, text = o.toString())
     }

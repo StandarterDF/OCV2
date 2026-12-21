@@ -592,7 +592,7 @@ fun SettingsScreen(vm: AppViewModel) {
                     Column {
                         InfoRow(label = "Приложение", value = "OC V2 для Android")
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
-                        InfoRow(label = "Версия", value = "2.0.0")
+                        InfoRow(label = "Версия", value = pro.opencode.mobile.BuildConfig.VERSION_NAME)
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
                         InfoRow(label = "API сервера", value = "OpenCode V2 · /api/*")
                     }

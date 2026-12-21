@@ -129,6 +129,33 @@ fun toolStatusLabel(status: String): String = when (status) {
 fun toolInputText(tool: ContentPart.Tool, key: String): String? =
     tool.input?.optString(key)?.takeIf { it.isNotBlank() && it != "null" }
 
+private val TOOL_IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif")
+
+/** True when the path/URI points to a raster image the app can preview. */
+fun isImagePath(path: String?): Boolean {
+    val p = path?.trim().orEmpty()
+    if (p.isEmpty()) return false
+    if (p.startsWith("data:image", ignoreCase = true)) return true
+    return p.substringBefore('?').substringBefore('#').substringAfterLast('.', "").lowercase() in TOOL_IMAGE_EXTS
+}
+
+/**
+ * Images to show for a tool call: embedded `file` attachments from the result (the read tool
+ * returns the picture as `data:image/...`), or the picture path for image-read style tools.
+ */
+fun toolImageSources(tool: ContentPart.Tool): List<String> {
+    if (tool.images.isNotEmpty()) return tool.images
+    val name = tool.name.lowercase()
+    if (name == "read" || name == "read_image" || name == "view_image" || name == "image" || name == "view") {
+        val path = toolInputText(tool, "path")
+            ?: toolInputText(tool, "filePath")
+            ?: toolInputText(tool, "file")
+            ?: toolInputText(tool, "url")
+        if (isImagePath(path)) return listOf(path!!)
+    }
+    return emptyList()
+}
+
 fun toolSummary(tool: ContentPart.Tool): String {
     val input = tool.input
     val name = tool.name.lowercase()
@@ -138,7 +165,10 @@ fun toolSummary(tool: ContentPart.Tool): String {
     }
     return when (name) {
         "shell", "bash" -> input.optString("command").lineSequence().firstOrNull()?.trim().orEmpty().ifEmpty { "команда" }
-        "read" -> shortPath(input.optString("path").ifEmpty { input.optString("filePath") }, 3)
+        "read" -> {
+            val p = input.optString("path").ifEmpty { input.optString("filePath") }
+            shortPath(p, 3) + if (isImagePath(p)) " · изображение" else ""
+        }
         "write", "edit", "apply_patch", "patch" -> shortPath(input.optString("path").ifEmpty { input.optString("filePath") }, 3)
         "grep" -> "«${input.optString("pattern")}»" + input.optString("path").takeIf { it.isNotBlank() }?.let { " в ${shortPath(it, 2)}" }.orEmpty()
         "glob" -> input.optString("pattern") + input.optString("path").takeIf { it.isNotBlank() }?.let { " в ${shortPath(it, 2)}" }.orEmpty()
@@ -333,7 +363,15 @@ private fun ToolInlineBody(tool: ContentPart.Tool, onLink: (String) -> Unit) {
             }
             name == "read" -> {
                 toolInputText(tool, "path")?.let { FilePathLine(it) }
-                if (tool.output.isNotBlank()) MonoBlock(tool.output, maxLines = 18)
+                val images = toolImageSources(tool)
+                if (images.isNotEmpty()) {
+                    ToolImagesBlock(images)
+                    if (tool.status == "completed") {
+                        Text("ИЗОБРАЖЕНИЕ ПРОЧИТАНО", style = MaterialTheme.typography.labelSmall, color = AccentGreen, fontWeight = FontWeight.SemiBold)
+                    }
+                } else if (tool.output.isNotBlank()) {
+                    MonoBlock(tool.output, maxLines = 18)
+                }
             }
             name == "webfetch" || name == "fetch" -> {
                 toolInputText(tool, "url")?.let { url ->
@@ -354,6 +392,7 @@ private fun ToolInlineBody(tool: ContentPart.Tool, onLink: (String) -> Unit) {
                 else if (tool.inputText.isNotBlank()) MonoBlock(prettyJson(tool.inputText), maxLines = 8)
             }
             else -> {
+                if (tool.images.isNotEmpty()) ToolImagesBlock(tool.images)
                 if (tool.inputText.isNotBlank()) MonoBlock(prettyJson(tool.inputText), label = "Вход", maxLines = 12)
                 if (tool.output.isNotBlank()) MonoBlock(tool.output, label = "Результат", maxLines = 16)
             }
@@ -367,6 +406,26 @@ private fun ToolInlineBody(tool: ContentPart.Tool, onLink: (String) -> Unit) {
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
                     modifier = Modifier.padding(9.dp),
                 )
+            }
+        }
+    }
+}
+
+/** Renders embedded/path images through the chat image loader (tap opens the viewer). */
+@Composable
+fun ToolImagesBlock(sources: List<String>) {
+    if (sources.isEmpty()) return
+    val renderer = LocalMarkdownImage.current
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        sources.take(4).forEachIndexed { i, src ->
+            if (renderer != null) {
+                renderer("Изображение ${i + 1}", src)
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Description, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Изображение ${i + 1}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
     }
@@ -599,6 +658,7 @@ fun ToolDetailSheet(tool: ContentPart.Tool, onDismiss: () -> Unit) {
     val accent = toolStatusColor(tool.status)
     val name = tool.name.lowercase()
     val plugin = pro.opencode.mobile.data.PluginEngine.pick(LocalPlugins.current, tool)
+    val imageSources = remember(tool) { toolImageSources(tool) }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(
             modifier = Modifier
@@ -640,6 +700,13 @@ fun ToolDetailSheet(tool: ContentPart.Tool, onDismiss: () -> Unit) {
                 PluginDetailBody(tool, plugin)
             }
 
+            if (imageSources.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("ИЗОБРАЖЕНИЕ", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    ToolImagesBlock(imageSources)
+                }
+            }
+
             if (isTodoName(name)) {
                 val todos = parseTodosFromTool(tool)
                 if (todos.isNotEmpty()) {
@@ -670,7 +737,9 @@ fun ToolDetailSheet(tool: ContentPart.Tool, onDismiss: () -> Unit) {
                 }
             }
             val todoAlreadyShown = isTodoName(name) && parseTodosFromTool(tool).isNotEmpty()
-            if (tool.output.isNotBlank() && !todoAlreadyShown) {
+            // For an image read the picture above replaces the raw "Image read successfully..." text.
+            val imageReadStatus = imageSources.isNotEmpty() && name == "read"
+            if (tool.output.isNotBlank() && !todoAlreadyShown && !imageReadStatus) {
                 DetailSection(title = "Результат", text = tool.output) { copyText(context, tool.output) }
             }
             if (!tool.error.isNullOrBlank()) {

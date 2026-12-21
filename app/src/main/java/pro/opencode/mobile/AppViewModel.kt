@@ -1544,6 +1544,50 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Opens the child session of a finished subagent report. Used when the report has no usable
+     * session id in its tag/metadata: looks the child up among the parent's subagent sessions by
+     * description/title and agent.
+     */
+    fun openSubagentResult(result: pro.opencode.mobile.ui.BackgroundResult, parent: SessionInfo?) {
+        val parentId = parent?.id ?: currentSession?.id
+        val base = parent ?: currentSession
+        viewModelScope.launch {
+            val children = if (!parentId.isNullOrBlank()) {
+                withContext(Dispatchers.IO) {
+                    runCatching { api.listSessions(limit = 200, parentID = parentId) }.getOrNull()?.data.orEmpty()
+                }
+            } else emptyList()
+            val wanted = result.description?.trim().orEmpty()
+            val agent = result.agent?.trim().orEmpty()
+            fun norm(s: String) = s.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+            val nw = norm(wanted)
+            val candidates = children.filter { agent.isBlank() || it.agent?.equals(agent, true) == true }
+            val found = candidates.firstOrNull { nw.isNotEmpty() && norm(it.title) == nw }
+                ?: candidates.firstOrNull { nw.length >= 6 && norm(it.title).contains(nw) }
+                ?: candidates.firstOrNull { nw.length >= 10 && norm(it.title).contains(nw.take(20)) }
+                ?: candidates.filter {
+                    nw.length >= 6 && norm(it.title).let { t -> t.isNotEmpty() && (t.contains(nw.take(6)) || nw.contains(t.take(12))) }
+                }.maxByOrNull { it.updated }
+                ?: candidates.singleOrNull()
+            if (found == null) {
+                notice = "Не удалось найти сессию субагента: в результате нет ID, и среди дочерних сессий совпадений нет"
+                return@launch
+            }
+            val hint = base?.copy(
+                id = found.id,
+                title = found.title.ifBlank {
+                    result.description?.takeIf { it.isNotBlank() }
+                        ?: result.agent?.let { "$it: субагент" }
+                        ?: "Субагент"
+                },
+                parentID = parentId ?: found.parentID,
+                agent = result.agent ?: found.agent,
+            )
+            openSubagentSession(found.id, hint)
+        }
+    }
+
     private fun openSessionInternal(id: String, hint: SessionInfo?) {
         currentSessionId = id
         chatError = null
