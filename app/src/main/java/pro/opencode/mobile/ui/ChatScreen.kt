@@ -183,6 +183,7 @@ import pro.opencode.mobile.ui.skillToolName
 import pro.opencode.mobile.ui.turnSkills
 import pro.opencode.mobile.util.MarkerStroke
 import pro.opencode.mobile.util.bitmapToAttachment
+import pro.opencode.mobile.util.attachmentFromBitmap
 import pro.opencode.mobile.util.decodeBase64Image
 import pro.opencode.mobile.util.loadFileAttachment
 import pro.opencode.mobile.util.loadImageAttachment
@@ -664,7 +665,11 @@ fun ChatScreen(vm: AppViewModel) {
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             attachments.forEachIndexed { i, a ->
-                                AttachmentChip(a) { attachments = attachments.filterIndexed { idx, _ -> idx != i } }
+                                AttachmentChip(
+                                    a = a,
+                                    onRemove = { attachments = attachments.filterIndexed { idx, _ -> idx != i } },
+                                    onEdited = { edited -> attachments = attachments.mapIndexed { idx, cur -> if (idx == i) edited else cur } },
+                                )
                             }
                         }
                     }
@@ -898,6 +903,10 @@ fun ChatScreen(vm: AppViewModel) {
                                 } else {
                                     UserMessage(row.msg, onAttachImage = { attachBitmap(it) })
                                 }
+                            }
+                            is ChatRow.ShellResultRow -> {
+                                val res = remember(row.msg.text) { parseBackgroundResult(row.msg.text) }
+                                if (res != null) BackgroundShellCard(res) else OtherMessage(row.msg, vm)
                             }
                             is ChatRow.AssistantTurn -> AssistantTurn(
                                 turn = row.messages,
@@ -1238,11 +1247,12 @@ private fun ErrorBanner(text: String, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun AttachmentChip(a: UiAttachment, onRemove: () -> Unit) {
+private fun AttachmentChip(a: UiAttachment, onRemove: () -> Unit, onEdited: (UiAttachment) -> Unit = {}) {
     val isImage = a.mime.startsWith("image/")
     val thumb = if (isImage) remember(a.base64) { decodeBase64Image(a.base64, maxSide = 220) } else null
     if (isImage && thumb != null) {
         var preview by remember { mutableStateOf(false) }
+        var editViewer by remember { mutableStateOf(false) }
         Box(
             modifier = Modifier
                 .size(66.dp)
@@ -1267,10 +1277,34 @@ private fun AttachmentChip(a: UiAttachment, onRemove: () -> Unit) {
             ) {
                 Icon(Icons.Rounded.Close, contentDescription = "Убрать", tint = Color.White, modifier = Modifier.size(13.dp))
             }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(2.dp)
+                    .size(22.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color(0xCC000000))
+                    .clickable { editViewer = true },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Rounded.Edit, contentDescription = "Редактировать кистью", tint = AccentAmber, modifier = Modifier.size(13.dp))
+            }
         }
         if (preview) {
             val full = remember(a.base64) { decodeBase64Image(a.base64) } ?: thumb
             ImageViewerDialog(full, a.name, onDismiss = { preview = false })
+        }
+        if (editViewer) {
+            val full = remember(a.base64) { decodeBase64Image(a.base64) } ?: thumb
+            ImageViewerDialog(
+                bmp = full,
+                title = a.name,
+                onDismiss = { editViewer = false },
+                onAttach = { edited -> onEdited(attachmentFromBitmap(a, edited)) },
+                startEditing = true,
+                closeOnAttach = true,
+                attachLabel = "Применить правку",
+            )
         }
         return
     }
@@ -1673,6 +1707,17 @@ private fun InboxBlock(items: List<InboxItem>, onSteer: (InboxItem) -> Unit, onD
                 modifier = Modifier.padding(start = 10.dp, top = 7.dp, bottom = 2.dp),
             )
             items.forEach { it ->
+                val bg = remember(it.text) { parseBackgroundResult(it.text) }
+                val displayText = when {
+                    bg == null -> it.text
+                    bg.kind.equals("shell", true) -> {
+                        val cmd = bg.command?.lineSequence()?.firstOrNull()?.trim().orEmpty().ifBlank { "shell" }
+                        val state = bg.state?.takeIf { s -> s.isNotBlank() }?.let { s -> " · $s" }.orEmpty()
+                        "Терминал · $cmd$state"
+                    }
+                    bg.kind.equals("subagent", true) -> "Субагент · " + (bg.description?.takeIf { d -> d.isNotBlank() } ?: bg.agent ?: "результат")
+                    else -> bg.body.lineSequence().firstOrNull()?.trim().orEmpty().ifBlank { bg.description.orEmpty() }.ifBlank { it.text }
+                }
                 Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = if (it.delivery == "steer") "СЕЙЧАС" else "ЖДЁТ",
@@ -1682,7 +1727,7 @@ private fun InboxBlock(items: List<InboxItem>, onSteer: (InboxItem) -> Unit, onD
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = it.text,
+                        text = displayText,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 2,
@@ -1751,12 +1796,15 @@ internal fun ImageViewerDialog(
     loading: Boolean = false,
     onDismiss: () -> Unit,
     onAttach: ((Bitmap) -> Unit)? = null,
+    startEditing: Boolean = false,
+    closeOnAttach: Boolean = false,
+    attachLabel: String = "Отправить в чат",
 ) {
     val context = LocalContext.current
     var img by remember { mutableStateOf(bmp) }
     var edited by remember { mutableStateOf(false) }
     LaunchedEffect(bmp) { if (!edited) img = bmp }
-    var editing by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf(startEditing) }
     var scale by remember { mutableStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     var strokes by remember { mutableStateOf<List<MarkerStroke>>(emptyList()) }
@@ -1875,8 +1923,11 @@ internal fun ImageViewerDialog(
                                 Icon(Icons.Rounded.Share, contentDescription = "Поделиться", tint = Color.White)
                             }
                             if (onAttach != null) {
-                                IconButton(onClick = { onAttach(img); toast("Изображение добавлено в поле ввода") }) {
-                                    Icon(Icons.Rounded.Send, contentDescription = "Отправить в чат", tint = AccentAmber)
+                                IconButton(onClick = {
+                                    onAttach(img)
+                                    if (closeOnAttach) onDismiss() else toast("Изображение добавлено в поле ввода")
+                                }) {
+                                    Icon(Icons.Rounded.Send, contentDescription = attachLabel, tint = AccentAmber)
                                 }
                             }
                         }

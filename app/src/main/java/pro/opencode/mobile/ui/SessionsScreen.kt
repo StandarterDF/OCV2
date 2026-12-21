@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -63,6 +64,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
@@ -176,8 +178,33 @@ fun SessionsScreen(vm: AppViewModel, onNewChat: (String?) -> Unit) {
     val pinnedList = filtered.first
     val groups = filtered.second
     val totalFiltered = filtered.third.size
+    val filterOrder = listOf("all", "active", "pinned", "archived")
+    val swipeThreshold = with(androidx.compose.ui.platform.LocalDensity.current) { 64.dp.toPx() }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(filter, swipeThreshold) {
+                var total = 0f
+                detectHorizontalDragGestures(
+                    onDragStart = { total = 0f },
+                    onDragCancel = { total = 0f },
+                    onHorizontalDrag = { change, dragAmount ->
+                        change.consume()
+                        total += dragAmount
+                    },
+                    onDragEnd = {
+                        if (kotlin.math.abs(total) >= swipeThreshold) {
+                            val idx = filterOrder.indexOf(filter).coerceAtLeast(0)
+                            val next = if (total < 0) (idx + 1) % filterOrder.size
+                            else (idx - 1 + filterOrder.size) % filterOrder.size
+                            filter = filterOrder[next]
+                        }
+                        total = 0f
+                    },
+                )
+            },
+    ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 104.dp),

@@ -76,6 +76,24 @@ suspend fun loadFileAttachment(context: Context, uri: Uri, compress: Boolean = t
     }.getOrNull()
 }
 
+/** Encode a (possibly marker-edited) bitmap back into an attachment, replacing the original. */
+fun attachmentFromBitmap(original: UiAttachment, bmp: Bitmap, quality: Int = 90): UiAttachment {
+    val out = ByteArrayOutputStream()
+    bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
+    var bytes = out.toByteArray()
+    if (bytes.size > 8 * 1024 * 1024) {
+        val out2 = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, 75, out2)
+        bytes = out2.toByteArray()
+    }
+    val base = original.name.substringBeforeLast('.').ifBlank { "image" }
+    return original.copy(
+        name = "$base.jpg",
+        mime = "image/jpeg",
+        base64 = Base64.encodeToString(bytes, Base64.NO_WRAP),
+    )
+}
+
 /**
  * Decode a base64 image from a message. [maxSide] limits the decoded size (thumbnails); pass null
  * (default) for the full-resolution image, e.g. in the fullscreen viewer.

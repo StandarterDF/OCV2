@@ -610,6 +610,29 @@ class CoreTest {
     }
 
     @Test
+    fun backgroundShellResultBecomesShellCardAndOtherKindsLoseRawXml() {
+        val raw = """
+            <background-result kind="shell" id="sh_1" state="completed" command="echo &quot;hi&quot;" exit="0">
+            вывод команды
+            </background-result>
+        """.trimIndent()
+        val res = parseBackgroundResult(raw)!!
+        assertEquals("shell", res.kind)
+        assertEquals("sh_1", res.id)
+        assertEquals("echo \"hi\"", res.command)
+        assertEquals(0, res.exit)
+        assertEquals("вывод команды", res.body)
+        val rows = buildChatRows(listOf(UiMessage(id = "s1", type = "synthetic", created = 1, text = raw)))
+        assertTrue(rows[0] is ChatRow.ShellResultRow)
+        assertTrue(buildChatRows(listOf(UiMessage(id = "s2", type = "synthetic", created = 1, text = raw)))[0] !is ChatRow.SubagentResultRow)
+
+        val img = "<background-result kind=\"image\" id=\"image_1\" state=\"completed\">Image request finished.</background-result>"
+        val rows2 = buildChatRows(listOf(UiMessage(id = "s3", type = "synthetic", created = 1, text = img)))
+        assertTrue(rows2[0] is ChatRow.OtherRow)
+        assertEquals("Image request finished.", (rows2[0] as ChatRow.OtherRow).msg.text)
+    }
+
+    @Test
     fun toolPartKeepsImageAttachmentsAndHidesBase64FromOutput() {
         val part = pro.opencode.mobile.data.parseToolPart(
             JSONObject(

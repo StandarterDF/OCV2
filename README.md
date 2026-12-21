@@ -3,25 +3,94 @@
 Мобильный клиент к серверу OpenCode V2: сессии по проектам, живой чат с инструментами,
 выбор модели и агента, переключение MCP и встроенный браузер.
 
-| Сессии | Чат |
-| --- | --- |
-| ![Сессии](docs/screenshots/sessions.png) | ![Чат](docs/screenshots/chat.png) |
-| **Выбор модели** | **MCP-серверы** |
-| ![Модель](docs/screenshots/model.png) | ![MCP](docs/screenshots/mcp.png) |
-| **Планшет: две панели** | **Чат субагента** |
-| ![Планшет](docs/screenshots/tablet.png) | ![Субагент](docs/screenshots/subagent.png) |
-| **Карточка результата субагента** | **Режимы агентов цветом** |
-| ![Результат субагента](docs/screenshots/subagent-result.png) | ![Агенты](docs/screenshots/agents.png) |
-| **Браузер и сайты с ПК** | **Картинки в чате** |
-| ![Браузер](docs/screenshots/browser.png) | ![Картинки в чате](docs/screenshots/chat-images.png) |
-| **Авто-решения в сессии** | **Автозаголовок при переименовании** |
-| ![Авто-решения](docs/screenshots/session-auto.png) | ![Переименование](docs/screenshots/rename-title.png) |
-| **Подсказки @ и /** | **Explorer: файлы проекта** |
-| ![Подсказки](docs/screenshots/composer-suggestions.png) | ![Explorer](docs/screenshots/explorer.png) |
-| **Плагины: карточки в чате** | **Проверка плагина Kanban** |
-| ![Плагины в чате](docs/screenshots/plugins.png) | ![Проверка плагина](docs/screenshots/plugins-preview.png) |
-| **Плагины проекта** | |
-| ![Плагины проекта](docs/screenshots/plugins-sheet.png) | |
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <b>Сессии</b><br>
+      <img src="docs/screenshots/sessions.png" width="240" alt="Сессии">
+    </td>
+    <td align="center" width="50%">
+      <b>Чат</b><br>
+      <img src="docs/screenshots/chat.png" width="240" alt="Чат">
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <b>Выбор модели</b><br>
+      <img src="docs/screenshots/model.png" width="240" alt="Выбор модели">
+    </td>
+    <td align="center" width="50%">
+      <b>MCP-серверы</b><br>
+      <img src="docs/screenshots/mcp.png" width="240" alt="MCP-серверы">
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <b>Планшет: две панели</b><br>
+      <img src="docs/screenshots/tablet.png" width="480" alt="Планшет: две панели">
+    </td>
+    <td align="center" width="50%">
+      <b>Чат субагента</b><br>
+      <img src="docs/screenshots/subagent.png" width="240" alt="Чат субагента">
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <b>Карточка результата субагента</b><br>
+      <img src="docs/screenshots/subagent-result.png" width="240" alt="Карточка результата субагента">
+    </td>
+    <td align="center" width="50%">
+      <b>Режимы агентов цветом</b><br>
+      <img src="docs/screenshots/agents.png" width="240" alt="Режимы агентов цветом">
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <b>Браузер и сайты с ПК</b><br>
+      <img src="docs/screenshots/browser.png" width="240" alt="Браузер и сайты с ПК">
+    </td>
+    <td align="center" width="50%">
+      <b>Картинки в чате</b><br>
+      <img src="docs/screenshots/chat-images.png" width="240" alt="Картинки в чате">
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <b>Авто-решения в сессии</b><br>
+      <img src="docs/screenshots/session-auto.png" width="240" alt="Авто-решения в сессии">
+    </td>
+    <td align="center" width="50%">
+      <b>Автозаголовок при переименовании</b><br>
+      <img src="docs/screenshots/rename-title.png" width="240" alt="Автозаголовок при переименовании">
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <b>Подсказки @ и /</b><br>
+      <img src="docs/screenshots/composer-suggestions.png" width="240" alt="Подсказки @ и /">
+    </td>
+    <td align="center" width="50%">
+      <b>Explorer: файлы проекта</b><br>
+      <img src="docs/screenshots/explorer.png" width="240" alt="Explorer: файлы проекта">
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <b>Плагины: карточки в чате</b><br>
+      <img src="docs/screenshots/plugins.png" width="240" alt="Плагины: карточки в чате">
+    </td>
+    <td align="center" width="50%">
+      <b>Проверка плагина Kanban</b><br>
+      <img src="docs/screenshots/plugins-preview.png" width="240" alt="Проверка плагина Kanban">
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <b>Плагины проекта</b><br>
+      <img src="docs/screenshots/plugins-sheet.png" width="240" alt="Плагины проекта">
+    </td>
+  </tr>
+</table>
 
 ## Кому и зачем
 

@@ -2,6 +2,7 @@
 
 package pro.opencode.mobile.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -30,9 +31,12 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.SmartToy
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -186,6 +190,105 @@ fun SubagentResultCard(result: BackgroundResult, stats: SubagentStats?, onClick:
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(start = 23.dp),
                 )
+            }
+        }
+    }
+}
+
+/**
+ * Card for a finished background shell job delivered as `<background-result kind="shell">`:
+ * shows the command first line and status; tap expands the full command and output.
+ */
+@Composable
+fun BackgroundShellCard(result: BackgroundResult) {
+    var expanded by remember(result.command, result.body) { mutableStateOf(false) }
+    val st = result.state?.lowercase()
+    val running = st == "running" || st == "pending" || st == "in_progress"
+    val failed = st == "error" || st == "failed" || (result.exit != null && result.exit != 0)
+    val accent = when {
+        failed -> AccentRed
+        running -> AccentAmber
+        else -> AccentGreen
+    }
+    val command = result.command?.trim().orEmpty()
+    val summary = command.lineSequence().firstOrNull()?.trim().orEmpty().ifBlank { "shell" }
+    val exitText = result.exit?.let { " · код $it" }.orEmpty()
+    Surface(
+        onClick = { expanded = !expanded },
+        shape = RoundedCornerShape(6.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, if (failed) AccentRed.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 6.dp, top = 9.dp, bottom = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Rounded.Terminal, contentDescription = null, tint = accent, modifier = Modifier.size(17.dp))
+                Spacer(Modifier.width(9.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "ТЕРМИНАЛ",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = accent,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                        Spacer(Modifier.width(7.dp))
+                        Text(
+                            "shell" + (result.state?.takeIf { it.isNotBlank() }?.let { " · ${it.lowercase()}" } ?: "") + exitText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        text = summary,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 3.dp),
+                    )
+                }
+                when {
+                    running -> CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.8.dp, color = AccentAmber)
+                    failed -> Icon(Icons.Rounded.ErrorOutline, contentDescription = "Ошибка", tint = AccentRed, modifier = Modifier.size(15.dp))
+                    else -> Icon(Icons.Rounded.CheckCircle, contentDescription = "Завершено", tint = AccentGreen, modifier = Modifier.size(15.dp))
+                }
+                Spacer(Modifier.width(6.dp))
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
+                    contentDescription = if (expanded) "Свернуть" else "Развернуть",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            AnimatedVisibility(visible = expanded) {
+                Column {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (command.isNotBlank()) {
+                            MonoBlock(command, label = "Команда", prefix = "$ ")
+                        }
+                        if (result.body.isNotBlank()) {
+                            MonoBlock(
+                                result.body,
+                                label = if (failed) "Вывод · ошибка" else "Вывод",
+                                color = if (failed) AccentRed else null,
+                                maxLines = Int.MAX_VALUE,
+                            )
+                        } else {
+                            Text("Нет вывода", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
             }
         }
     }

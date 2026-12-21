@@ -19,6 +19,7 @@ sealed interface ChatRow {
     data class UserRow(override val key: String, val msg: UiMessage) : ChatRow
     data class AssistantTurn(override val key: String, val messages: List<UiMessage>) : ChatRow
     data class SubagentResultRow(override val key: String, val msg: UiMessage) : ChatRow
+    data class ShellResultRow(override val key: String, val msg: UiMessage) : ChatRow
     data class OtherRow(override val key: String, val msg: UiMessage) : ChatRow
 }
 
@@ -34,6 +35,10 @@ data class BackgroundResult(
     val state: String?,
     val description: String?,
     val body: String,
+    /** Shell background results: job id, command and exit code (if reported). */
+    val id: String? = null,
+    val command: String? = null,
+    val exit: Int? = null,
 )
 
 private val bgAttrRegex = Regex("([A-Za-z_][A-Za-z0-9_-]*)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')")
@@ -72,6 +77,9 @@ fun parseBackgroundResult(text: String): BackgroundResult? {
         state = attrs["state"],
         description = attrs["description"],
         body = body.trim(),
+        id = attrs["id"] ?: attrs["shellid"] ?: attrs["jobid"],
+        command = attrs["command"],
+        exit = attrs["exit"]?.trim()?.toIntOrNull(),
     )
 }
 
@@ -156,8 +164,14 @@ fun buildChatRows(messages: List<UiMessage>): List<ChatRow> {
             // older builds used a user message. Both become the blue subagent result card.
             "user", "synthetic" -> {
                 flush()
-                if (isBackgroundResult(m.text)) {
-                    rows.add(ChatRow.SubagentResultRow("bg_" + m.id, m))
+                val bg = if (isBackgroundResult(m.text)) parseBackgroundResult(m.text) else null
+                if (bg != null) {
+                    when (bg.kind.lowercase()) {
+                        "subagent" -> rows.add(ChatRow.SubagentResultRow("bg_" + m.id, m))
+                        "shell" -> rows.add(ChatRow.ShellResultRow("bg_" + m.id, m))
+                        // Other background results (e.g. image generation): no raw XML in the feed.
+                        else -> rows.add(ChatRow.OtherRow("o_" + m.id, m.copy(text = bg.body.ifBlank { bg.description.orEmpty() })))
+                    }
                 } else if (m.type == "user") {
                     rows.add(ChatRow.UserRow("u_" + m.id, m))
                 } else {
