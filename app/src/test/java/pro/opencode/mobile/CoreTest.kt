@@ -56,6 +56,20 @@ import pro.opencode.mobile.data.formatRate
 import pro.opencode.mobile.data.globMatches
 import pro.opencode.mobile.data.parsePlugins
 import pro.opencode.mobile.data.pluginsToJson
+import pro.opencode.mobile.data.CatalogPlugin
+import pro.opencode.mobile.data.OFFICIAL_SOURCE_URL
+import pro.opencode.mobile.data.PluginSource
+import pro.opencode.mobile.data.PluginSourceRef
+import pro.opencode.mobile.data.applyPluginAlias
+import pro.opencode.mobile.data.defaultPluginSources
+import pro.opencode.mobile.data.defaultSourceName
+import pro.opencode.mobile.data.filterCatalogPlugins
+import pro.opencode.mobile.data.normalizePluginSourceUrl
+import pro.opencode.mobile.data.parsePluginAliases
+import pro.opencode.mobile.data.parsePluginSources
+import pro.opencode.mobile.data.pluginAliasesToJson
+import pro.opencode.mobile.data.pluginSourcesToJson
+import pro.opencode.mobile.data.resolvePluginSource
 import pro.opencode.mobile.data.parseFsEntries
 import pro.opencode.mobile.data.parseMessage
 import pro.opencode.mobile.data.parseMessages
@@ -1392,5 +1406,80 @@ class CoreTest {
         assertTrue(pro.opencode.mobile.data.parseProfiles(null).isEmpty())
         val bad = pro.opencode.mobile.data.parseProfiles("""[{"id":"a","name":"No URL","url":"","password":"x"}]""")
         assertTrue(bad.isEmpty())
+    }
+
+    @Test
+    fun pluginHubSourcesAndCatalogHelpers() {
+        // Default source is the project's own GitHub repo (plugins/ folder on the default branch).
+        val defaults = defaultPluginSources()
+        assertEquals(1, defaults.size)
+        assertEquals(OFFICIAL_SOURCE_URL, defaults[0].url)
+        assertEquals(
+            PluginSourceRef.GitHubDir("StandarterDF", "OCV2", null, "plugins"),
+            resolvePluginSource("https://github.com/StandarterDF/OCV2"),
+        )
+        assertEquals(
+            PluginSourceRef.GitHubDir("user", "repo", "dev", "plugins"),
+            resolvePluginSource("https://github.com/user/repo/tree/dev/plugins"),
+        )
+        assertEquals(
+            PluginSourceRef.GitHubDir("user", "repo", "main", "plugins"),
+            resolvePluginSource("https://github.com/user/repo/tree/main/"),
+        )
+        assertEquals(
+            PluginSourceRef.GitHubDir("user", "repo", null, "plugins"),
+            resolvePluginSource("github.com/user/repo"),
+        )
+        assertEquals(
+            PluginSourceRef.Direct("https://raw.githubusercontent.com/user/repo/main/plugins/x.json"),
+            resolvePluginSource("https://github.com/user/repo/blob/main/plugins/x.json"),
+        )
+        assertEquals(
+            PluginSourceRef.GitHubDir("o", "r", "v1", "plugins/sub"),
+            resolvePluginSource("https://api.github.com/repos/o/r/contents/plugins/sub?ref=v1"),
+        )
+        assertEquals(
+            PluginSourceRef.Direct("https://example.com/plugins/x.json"),
+            resolvePluginSource("https://example.com/plugins/x.json"),
+        )
+        assertEquals("https://example.com/x.json", normalizePluginSourceUrl("example.com/x.json/"))
+        assertNull(resolvePluginSource(""))
+        assertNull(resolvePluginSource("not a url"))
+        assertEquals("repo", defaultSourceName("https://github.com/user/repo"))
+        assertEquals("x", defaultSourceName("https://example.com/plugins/x.json"))
+
+        // Sources and aliases round-trip through JSON.
+        val sources = listOf(
+            PluginSource("official", "OC V2", OFFICIAL_SOURCE_URL),
+            PluginSource("src-2", "Gita MCP", "https://github.com/someone/gita-plugins"),
+        )
+        assertEquals(sources, parsePluginSources(pluginSourcesToJson(sources)))
+        assertTrue(parsePluginSources("not json").isEmpty())
+        val aliases = mapOf("deepseek-search" to "Поиск DeepSeek", "gost-docs" to "ГОСТ")
+        assertEquals(aliases, parsePluginAliases(pluginAliasesToJson(aliases)))
+        assertTrue(parsePluginAliases(null).isEmpty())
+
+        // Alias is written into the plugin's `name` on install; empty alias keeps the JSON as is.
+        val raw = """{"id":"x","name":"Old","tools":["x_*"]}"""
+        assertEquals("Old", JSONObject(applyPluginAlias(raw, "")).getString("name"))
+        val aliased = JSONObject(applyPluginAlias(raw, "Моё имя"))
+        assertEquals("Моё имя", aliased.getString("name"))
+        assertEquals("x", aliased.getString("id"))
+
+        // Catalog filter matches alias, description, server and source; respects the source filter.
+        val p1 = AppPlugin.parse(JSONObject("""{"id":"deepseek-search","name":"DeepSeek Search","description":"Веб-поиск","server":"deepseek-search","tools":["deepseek_*"]}"""))!!
+        val p2 = AppPlugin.parse(JSONObject("""{"id":"gost-docs","name":"ГОСТ-документы","description":"Сборка DOCX","server":"gost-docs","tools":["gost_*"]}"""))!!
+        val items = listOf(
+            CatalogPlugin(p1, "{}", "deepseek-search.json", "", "official", "OC V2"),
+            CatalogPlugin(p2, "{}", "gost-docs.json", "", "src-2", "Gita"),
+        )
+        assertEquals(2, filterCatalogPlugins(items, "", null).size)
+        assertEquals(listOf("deepseek-search"), filterCatalogPlugins(items, "веб поиск", null).map { it.plugin.id })
+        assertEquals(listOf("deepseek-search"), filterCatalogPlugins(items, "поиск deepseek", null, mapOf("deepseek-search" to "Поиск DeepSeek")).map { it.plugin.id })
+        assertEquals(listOf("gost-docs"), filterCatalogPlugins(items, "gita", null).map { it.plugin.id })
+        assertEquals(listOf("gost-docs"), filterCatalogPlugins(items, "", "src-2").map { it.plugin.id })
+        assertTrue(filterCatalogPlugins(items, "нет такого", null).isEmpty())
+        assertTrue(pro.opencode.mobile.data.jsonEquivalent(JSONObject("""{"a":1,"b":[1,2]}"""), JSONObject("""{"b":[1,2],"a":1}""")))
+        assertFalse(pro.opencode.mobile.data.jsonEquivalent(JSONObject("""{"a":1}"""), JSONObject("""{"a":2}""")))
     }
 }

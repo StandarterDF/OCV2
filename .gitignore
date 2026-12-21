@@ -10,3 +10,4 @@ dist/
 .opencode/
 .ruff_cache/
 *.log
+.venv/

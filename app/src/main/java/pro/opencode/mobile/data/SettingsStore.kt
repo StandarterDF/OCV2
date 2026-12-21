@@ -143,6 +143,17 @@ class SettingsStore(context: Context) {
     fun pluginsEnabled(projectKey: String): Set<String> = readSet("plugins_on:$projectKey")
     fun setPluginsEnabled(projectKey: String, ids: Set<String>) = writeSet("plugins_on:$projectKey", ids)
 
+    /** Plugin catalog sources (name + URL). Seeded with the project's own GitHub `plugins/` folder. */
+    var pluginSources: List<PluginSource>
+        get() = if (!prefs.contains("plugin_sources")) defaultPluginSources()
+        else parsePluginSources(prefs.getString("plugin_sources", null))
+        set(v) = prefs.edit().putString("plugin_sources", pluginSourcesToJson(v)).apply()
+
+    /** User-assigned display names for plugins (plugin id → alias), shown in the catalog. */
+    var pluginAliases: Map<String, String>
+        get() = parsePluginAliases(prefs.getString("plugin_aliases", null))
+        set(v) = prefs.edit().putString("plugin_aliases", pluginAliasesToJson(v)).apply()
+
     /** Last model picked or used on this server; carried into new chats. */
     var lastModel: ModelRef?
         get() {

@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Link
@@ -97,6 +98,7 @@ fun SettingsScreen(vm: AppViewModel) {
     var clearOpen by remember { mutableStateOf(false) }
     var showHiddenModels by remember { mutableStateOf(false) }
     var showVoiceProvider by remember { mutableStateOf(false) }
+    var showPluginHub by remember { mutableStateOf(false) }
     var profileDialog by remember { mutableStateOf<ProfileDialogRequest?>(null) }
     var deleteProfileTarget by remember { mutableStateOf<ServerProfile?>(null) }
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -527,6 +529,29 @@ fun SettingsScreen(vm: AppViewModel) {
             }
         }
 
+        item(key = "plugins") {
+            Column(modifier = Modifier.padding(horizontal = 12.dp).padding(top = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SectionLabel("Плагины")
+                SectionCard(onClick = { showPluginHub = true }) {
+                    Row(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Extension, contentDescription = null, tint = AccentViolet, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Каталог плагинов", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+                            val installedCount = vm.installedPlugins.size
+                            val sourceCount = vm.pluginSources.size
+                            Text(
+                                "Установлено $installedCount · источников $sourceCount · поиск и установка из репозиториев",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
+        }
+
         item(key = "cache") {
             Column(modifier = Modifier.padding(horizontal = 12.dp).padding(top = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SectionLabel("Кэш и данные")
@@ -633,6 +658,9 @@ fun SettingsScreen(vm: AppViewModel) {
     }
     if (showVoiceProvider) {
         VoiceProviderSheet(vm, onDismiss = { showVoiceProvider = false })
+    }
+    if (showPluginHub) {
+        PluginHubSheet(vm, onDismiss = { showPluginHub = false })
     }
 }
 

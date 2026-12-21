@@ -12,6 +12,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -21,6 +23,7 @@ import org.json.JSONObject
 import pro.opencode.mobile.data.AgentInfo
 import pro.opencode.mobile.data.AppPlugin
 import pro.opencode.mobile.data.CacheDb
+import pro.opencode.mobile.data.CatalogPlugin
 import pro.opencode.mobile.data.CommandInfo
 import pro.opencode.mobile.data.ContentPart
 import pro.opencode.mobile.data.ContextUsage
@@ -33,6 +36,7 @@ import pro.opencode.mobile.data.McpServer
 import pro.opencode.mobile.data.ModelInfo
 import pro.opencode.mobile.data.ModelRef
 import pro.opencode.mobile.data.PermissionRequestInfo
+import pro.opencode.mobile.data.PluginSource
 import pro.opencode.mobile.data.ProjectInfo
 import pro.opencode.mobile.data.SavedPermission
 import pro.opencode.mobile.data.ServerInfo
@@ -43,7 +47,12 @@ import pro.opencode.mobile.data.SkillInfo
 import pro.opencode.mobile.data.TokenUsage
 import pro.opencode.mobile.data.UiMessage
 import pro.opencode.mobile.data.agentsToJson
+import pro.opencode.mobile.data.applyPluginAlias
 import pro.opencode.mobile.data.commandsToJson
+import pro.opencode.mobile.data.defaultSourceName
+import pro.opencode.mobile.data.jsonEquivalent
+import pro.opencode.mobile.data.normalizePluginSourceUrl
+import pro.opencode.mobile.data.resolvePluginSource
 import pro.opencode.mobile.data.estimateCost
 import pro.opencode.mobile.data.mcpToJson
 import pro.opencode.mobile.data.modelsToJson
@@ -69,6 +78,7 @@ import pro.opencode.mobile.ui.SubagentStats
 import pro.opencode.mobile.ui.countSubagentStats
 import pro.opencode.mobile.net.ApiClient
 import pro.opencode.mobile.net.ApiException
+import pro.opencode.mobile.net.PluginHubClient
 import pro.opencode.mobile.net.normalizeServerUrl
 import java.io.IOException
 
@@ -78,6 +88,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val api = ApiClient({ settings.serverUrl }, { settings.password })
     val relay = pro.opencode.mobile.net.LocalRelay(api)
     val pluginStore = pro.opencode.mobile.data.PluginStore(app)
+    val pluginHub = PluginHubClient()
     val appContext: Application get() = getApplication()
 
     // ---- connection --------------------------------------------------------
@@ -113,6 +124,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     /** Installed plugins enabled for the current project — these render tool calls. */
     var plugins by mutableStateOf<List<AppPlugin>>(emptyList())
+        private set
+    /** Plugin catalog sources (repositories / JSON URLs) editable in Settings. */
+    var pluginSources by mutableStateOf(settings.pluginSources)
+        private set
+    /** Catalog entries fetched from every source. */
+    var catalogPlugins by mutableStateOf<List<CatalogPlugin>>(emptyList())
+        private set
+    /** Per-source fetch errors (source id → message). */
+    var catalogErrors by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+    var catalogLoading by mutableStateOf(false)
+        private set
+    /** User-assigned display names for plugins (id → alias). */
+    var pluginAliases by mutableStateOf(settings.pluginAliases)
         private set
     /** Project key used for the per-project enabled set: projectID or "dir:<directory>". */
     var pluginsProjectKey by mutableStateOf("")
@@ -1370,6 +1395,100 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         installedPlugins = pluginStore.list()
         settings.removePluginFromAllProjects(id)
         reapplyPlugins()
+    }
+
+    // ---- plugin catalog (Settings → Плагины) -------------------------------
+    private var catalogFetchJob: Job? = null
+
+    /** Fetch plugins from every configured source in parallel (cancels a previous refresh). */
+    fun refreshPluginCatalog() {
+        catalogFetchJob?.cancel()
+        val sources = pluginSources
+        if (sources.isEmpty()) {
+            catalogPlugins = emptyList()
+            catalogErrors = emptyMap()
+            catalogLoading = false
+            return
+        }
+        catalogLoading = true
+        catalogFetchJob = viewModelScope.launch {
+            val results = sources.map { src ->
+                async { src to runCatching { pluginHub.fetch(src) } }
+            }.awaitAll()
+            catalogPlugins = results.flatMap { it.second.getOrNull().orEmpty() }
+            catalogErrors = results.mapNotNull { (src, res) ->
+                res.exceptionOrNull()?.let { src.id to (it.message ?: "Ошибка загрузки") }
+            }.toMap()
+            catalogLoading = false
+        }
+    }
+
+    /** Add a catalog source (GitHub repo/folder or direct JSON URL). Returns an error message or null. */
+    fun addPluginSource(url: String, name: String): String? {
+        val norm = normalizePluginSourceUrl(url)
+        if (norm.isEmpty()) return "Укажите URL источника"
+        if (resolvePluginSource(norm) == null) return "Некорректный URL: нужен адрес репозитория GitHub или ссылка на JSON"
+        if (pluginSources.any { normalizePluginSourceUrl(it.url).equals(norm, ignoreCase = true) }) {
+            return "Этот источник уже добавлен"
+        }
+        val label = name.trim().ifBlank { defaultSourceName(norm) }
+        val id = "src-" + Integer.toHexString(norm.lowercase().hashCode()) + "-" + System.currentTimeMillis().toString(36).takeLast(4)
+        val next = pluginSources + PluginSource(id, label, norm)
+        pluginSources = next
+        settings.pluginSources = next
+        refreshPluginCatalog()
+        return null
+    }
+
+    /** Rename a source and/or change its URL. Returns an error message or null. */
+    fun updatePluginSource(id: String, name: String, url: String): String? {
+        val cur = pluginSources.firstOrNull { it.id == id } ?: return "Источник не найден"
+        val norm = normalizePluginSourceUrl(url)
+        if (norm.isEmpty()) return "Укажите URL источника"
+        if (resolvePluginSource(norm) == null) return "Некорректный URL: нужен адрес репозитория GitHub или ссылка на JSON"
+        if (pluginSources.any { it.id != id && normalizePluginSourceUrl(it.url).equals(norm, ignoreCase = true) }) {
+            return "Такой источник уже есть"
+        }
+        val label = name.trim().ifBlank { defaultSourceName(norm) }
+        val updated = cur.copy(name = label, url = norm)
+        val next = pluginSources.map { if (it.id == id) updated else it }
+        pluginSources = next
+        settings.pluginSources = next
+        catalogPlugins = catalogPlugins.map { if (it.sourceId == id) it.copy(sourceName = label) else it }
+        if (norm != normalizePluginSourceUrl(cur.url)) refreshPluginCatalog()
+        return null
+    }
+
+    /** Remove a source; already installed plugins stay on the phone. */
+    fun removePluginSource(id: String) {
+        val next = pluginSources.filterNot { it.id == id }
+        pluginSources = next
+        settings.pluginSources = next
+        catalogPlugins = catalogPlugins.filterNot { it.sourceId == id }
+        catalogErrors = catalogErrors - id
+    }
+
+    /** Assign a custom display name to a plugin (empty resets to the name from JSON). */
+    fun setPluginAlias(id: String, alias: String) {
+        val a = alias.trim().take(60)
+        val next = pluginAliases.toMutableMap()
+        if (a.isEmpty()) next.remove(id) else next[id] = a
+        pluginAliases = next
+        settings.pluginAliases = next
+    }
+
+    /** Install (or replace) a catalog plugin; the user-assigned alias becomes its `name`. */
+    fun installCatalogPlugin(item: CatalogPlugin): String? {
+        val alias = pluginAliases[item.plugin.id].orEmpty()
+        val json = applyPluginAlias(item.rawJson, alias)
+        return installPluginFor(null, json)
+    }
+
+    /** True when the installed copy differs from the catalog version (an update is available). */
+    fun catalogNeedsUpdate(item: CatalogPlugin): Boolean {
+        val raw = pluginStore.raw(item.plugin.id) ?: return false
+        val desired = applyPluginAlias(item.rawJson, pluginAliases[item.plugin.id].orEmpty())
+        return !runCatching { jsonEquivalent(JSONObject(raw), JSONObject(desired)) }.getOrDefault(raw.trim() != desired.trim())
     }
 
     // =======================================================================

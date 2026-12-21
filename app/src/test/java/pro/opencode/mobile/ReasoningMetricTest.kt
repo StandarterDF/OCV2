@@ -21,6 +21,19 @@ class ReasoningMetricTest {
     }
 
     @Test
+    fun estimateTokensDoesNotOvercountPunctuationAndDigits() {
+        // Markdown/punctuation-heavy Russian: 20 chars of punctuation merged with words
+        // must not cost 20 full tokens.
+        val heavy = "**Важно:** `SettingsScreen.kt` — добавить секцию «Плагины» (около 850 строк)."
+        val est = estimateTokenCount(heavy)
+        assertTrue("estimate=$est", est in 22L..36L)
+        // Digits are split by modern BPE tokenizers, so a long number is not one token.
+        assertTrue(estimateTokenCount("1234567890") >= 8L)
+        // Newlines add tokens, plain spaces do not inflate the estimate.
+        assertTrue(estimateTokenCount("один\nдва\nтри") > estimateTokenCount("один два три"))
+    }
+
+    @Test
     fun splitsServerReasoningTokensBetweenBlocks() {
         val first = reasoningPartTokens("abcd", 8, 100)
         val second = reasoningPartTokens("efgh", 8, 100)

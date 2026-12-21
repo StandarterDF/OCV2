@@ -72,6 +72,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -512,10 +513,13 @@ fun SessionInfoSheet(
         if (page != null) children = page.data
     }
     val activeSubagents: List<ActiveSubagentInfo> = collectActiveSubagents(children, vm.activeSessions, vm.messages)
+    // Keep the sheet below the status bar instead of stretching to the very top on tall screens.
+    val maxSheetHeight = (LocalConfiguration.current.screenHeightDp * 0.82f).dp
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = maxSheetHeight)
                 .padding(horizontal = 18.dp)
                 .padding(bottom = 24.dp)
                 .verticalScroll(rememberScrollState()),

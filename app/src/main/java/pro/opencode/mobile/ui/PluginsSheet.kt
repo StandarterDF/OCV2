@@ -423,7 +423,7 @@ private fun AddPluginDialog(
  * Shows the real chat card (collapsible) and can open the real "Подробнее" sheet.
  */
 @Composable
-private fun PluginPreviewDialog(
+internal fun PluginPreviewDialog(
     plugin: AppPlugin,
     onDismiss: () -> Unit,
     onOpenDetail: (ContentPart.Tool) -> Unit,
