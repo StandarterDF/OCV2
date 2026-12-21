@@ -1,0 +1,24 @@
+{
+  "id": "browse",
+  "name": "Browse",
+  "description": "Скриптовый браузер: выполнение кода, вкладки и статус",
+  "server": "browse",
+  "tools": ["browse_*", "mcp__browse__*"],
+  "accent": "green",
+  "icon": "browser",
+  "title": "{input.action|input.url|input.code|Browse}",
+  "subtitle": "Browse · {input.tab|вкладка браузера}",
+  "badge": "web",
+  "fields": [
+    {"label": "Код", "path": "input.code"},
+    {"label": "Действие", "path": "input.action"},
+    {"label": "URL", "path": "input.url"},
+    {"label": "Вкладка", "path": "input.tab"},
+    {"label": "Таймаут", "path": "input.timeoutMs"}
+  ],
+  "sample": {
+    "tool": "browse.execute",
+    "input": {"code": "await page.goto('https://example.com'); return await page.title();", "timeoutMs": 15000},
+    "output": "Example Domain"
+  }
+}

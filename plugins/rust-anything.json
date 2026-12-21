@@ -1,0 +1,32 @@
+{
+  "id": "rust-anything",
+  "name": "RustAnything",
+  "description": "Порт и анализ поведения: запись, бенчмарки, диффы, теневые прогоны и гейты",
+  "server": "rust-anything",
+  "tools": [
+    "analyze", "bridge", "refresh", "record", "explore", "build", "diff", "profile",
+    "go", "enable", "disable", "report", "bench", "fuzz", "shadow", "map", "log",
+    "coverage", "confidence", "next", "mutate", "cases", "rules", "package", "gate",
+    "selftest", "app_record", "app_replay", "app_front_door", "app_wire", "result",
+    "obligations", "obligations_check", "obligations_fallbacks", "app_lift", "app_drift",
+    "new", "spec_check", "rust-anything_*", "mcp__rust-anything__*", "mcp__rust_anything__*"
+  ],
+  "accent": "amber",
+  "icon": "terminal",
+  "title": "{input.crate|input.repo|input.root|input.dir|input.id|RustAnything}",
+  "subtitle": "RustAnything · {input.command|input.unit|input.function|input.profile|порт и анализ}",
+  "badge": "rust",
+  "fields": [
+    {"label": "Крейт", "path": "input.crate"},
+    {"label": "Корень", "path": "input.root"},
+    {"label": "Репозиторий", "path": "input.repo"},
+    {"label": "Единица", "path": "input.unit"},
+    {"label": "Команда", "path": "input.command"},
+    {"label": "Профиль", "path": "input.profile"}
+  ],
+  "sample": {
+    "tool": "analyze",
+    "input": {"root": "E:\\Projects\\rust-port", "lang": "python", "detail": "summary"},
+    "output": "{\"units\":12,\"ready\":8,\"blocked\":1,\"notes\":\"Порт покрывает 8 из 12 горячих функций\"}"
+  }
+}

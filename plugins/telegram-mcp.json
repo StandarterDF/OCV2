@@ -1,0 +1,26 @@
+{
+  "id": "telegram-mcp",
+  "name": "Telegram MCP",
+  "description": "Уведомления о завершении задач в Telegram",
+  "server": "TelegramMCP",
+  "tools": ["notify_task_done", "telegram_*", "mcp__TelegramMCP__*", "mcp__telegram__*"],
+  "accent": "blue",
+  "icon": "mail",
+  "title": "{input.project_name|Telegram}",
+  "subtitle": "{input.message|Уведомление о завершении задачи}",
+  "badge": "{input.status|ok}",
+  "fields": [
+    {"label": "Проект", "path": "input.project_name"},
+    {"label": "Статус", "path": "input.status"},
+    {"label": "Сообщение", "path": "input.message"}
+  ],
+  "sample": {
+    "tool": "notify_task_done",
+    "input": {
+      "project_name": "OC V2",
+      "status": "completed",
+      "message": "Сборка APK готова и загружена в dist/"
+    },
+    "output": "✅ OC V2 — completed\nСборка APK готова и загружена в dist/"
+  }
+}

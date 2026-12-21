@@ -1,0 +1,29 @@
+{
+  "id": "windows-mcp",
+  "name": "Windows MCP",
+  "description": "Управление рабочим столом Windows: приложения, клики, ввод, файлы, PowerShell, реестр",
+  "server": "windows-mcp",
+  "tools": [
+    "displayinventory", "powershell", "filesystem", "snapshot", "screenshot",
+    "shortcut", "waitfor", "scrape", "multiselect", "multiedit", "clipboard",
+    "process", "notification", "registry", "windows-mcp_*", "mcp__windows-mcp__*", "mcp__windows_mcp__*"
+  ],
+  "accent": "clay",
+  "icon": "terminal",
+  "title": "{input.command|input.text|input.path|input.url|input.shortcut|input.title|input.name|Windows}",
+  "subtitle": "Windows · {input.mode|рабочий стол}",
+  "badge": "windows",
+  "fields": [
+    {"label": "Команда", "path": "input.command"},
+    {"label": "Путь", "path": "input.path"},
+    {"label": "Режим", "path": "input.mode"},
+    {"label": "Текст", "path": "input.text"},
+    {"label": "URL", "path": "input.url"},
+    {"label": "Окно", "path": "input.name"}
+  ],
+  "sample": {
+    "tool": "PowerShell",
+    "input": {"command": "Get-Process | Sort-Object CPU -Descending | Select-Object -First 5 Name,CPU", "timeout": 30},
+    "output": "Name       CPU\n----       ---\nopencode  482.3\nchrome    311.8"
+  }
+}

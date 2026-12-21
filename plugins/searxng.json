@@ -1,0 +1,25 @@
+{
+  "id": "searxng",
+  "name": "SearXNG",
+  "description": "Приватный веб-поиск, чтение страниц и обратный поиск по картинкам",
+  "server": "searxng",
+  "tools": ["searxng_*", "web_url_read", "reverse_image_search", "mcp__searxng__*"],
+  "accent": "green",
+  "icon": "search",
+  "title": "{input.query|input.url|input.image_url|Поиск SearXNG}",
+  "subtitle": "SearXNG · {input.language|веб-поиск}",
+  "badge": "search",
+  "fields": [
+    {"label": "Запрос", "path": "input.query"},
+    {"label": "URL", "path": "input.url"},
+    {"label": "Картинка", "path": "input.image_url"},
+    {"label": "Язык", "path": "input.language"},
+    {"label": "Результатов", "path": "input.num_results"},
+    {"label": "Период", "path": "input.time_range"}
+  ],
+  "sample": {
+    "tool": "searxng_web_search",
+    "input": {"query": "OpenCode V2 MCP plugins", "language": "ru", "num_results": 8},
+    "output": "1. OpenCode V2 — plugins documentation\n   https://example.com/plugins\n   Как подключить MCP-инструменты и оформить их отображение."
+  }
+}

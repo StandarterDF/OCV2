@@ -1,0 +1,21 @@
+﻿{
+  "id": "files-read",
+  "name": "Read",
+  "description": "Демо: файлы, которые читал агент",
+  "tools": ["read"],
+  "accent": "teal",
+  "icon": "file",
+  "title": "{input.path|файл}",
+  "subtitle": "строки {input.offset|1}–{input.limit|конец}",
+  "badge": "{status|ok}",
+  "fields": [
+    {"label": "Файл", "path": "input.path"},
+    {"label": "Смещение", "path": "input.offset"},
+    {"label": "Лимит", "path": "input.limit"}
+  ],
+  "sample": {
+    "tool": "read",
+    "input": {"path": "app/src/main/java/pro/opencode/mobile/AppViewModel.kt", "offset": 465, "limit": 60},
+    "output": "Read file AppViewModel.kt, lines 465-524"
+  }
+}

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Adaptive icon foreground: condensed "OC" monogram with an amber terminal cursor.
+     All geometry sits inside the 66dp safe circle of the 108dp adaptive canvas. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- soft amber halo behind the monogram -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFB000"
+        android:strokeAlpha="0.10"
+        android:strokeWidth="14"
+        android:strokeLineJoin="round"
+        android:pathData="M38,32 a8,8 0 0 1 8,8 v12 a8,8 0 0 1 -8,8 a8,8 0 0 1 -8,-8 v-12 a8,8 0 0 1 8,-8 z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFB000"
+        android:strokeAlpha="0.10"
+        android:strokeWidth="14"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M78,40 a8,8 0 0 0 -8,-8 h-4 a8,8 0 0 0 -8,8 v12 a8,8 0 0 0 8,8 h4 a8,8 0 0 0 8,-8" />
+    <!-- O: warm white condensed ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F0F1F3"
+        android:strokeWidth="6.5"
+        android:strokeLineJoin="round"
+        android:pathData="M38,32 a8,8 0 0 1 8,8 v12 a8,8 0 0 1 -8,8 a8,8 0 0 1 -8,-8 v-12 a8,8 0 0 1 8,-8 z" />
+    <!-- C: amber open ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFB000"
+        android:strokeWidth="6.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M78,40 a8,8 0 0 0 -8,-8 h-4 a8,8 0 0 0 -8,8 v12 a8,8 0 0 0 8,8 h4 a8,8 0 0 0 8,-8" />
+    <!-- terminal cursor -->
+    <path
+        android:fillColor="#FFB000"
+        android:pathData="M59.5,70 h15 a2.5,2.5 0 0 1 2.5,2.5 a2.5,2.5 0 0 1 -2.5,2.5 h-15 a2.5,2.5 0 0 1 -2.5,-2.5 a2.5,2.5 0 0 1 2.5,-2.5 z" />
+</vector>

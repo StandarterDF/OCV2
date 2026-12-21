@@ -1,0 +1,28 @@
+{
+  "id": "reddit",
+  "name": "Reddit",
+  "description": "Чтение постов и комментариев Reddit, поиск по сабреддитам и авторам",
+  "server": "reddit",
+  "tools": [
+    "get_thread", "get_posts", "get_comments", "search_posts", "search_comments",
+    "search_subreddits", "reddit_*", "mcp__reddit__*"
+  ],
+  "accent": "clay",
+  "icon": "chat",
+  "title": "{input.url_or_id|input.query|input.subreddit|input.author|input.ids.0|Reddit}",
+  "subtitle": "{input.subreddit|input.author|обсуждения Reddit}",
+  "badge": "reddit",
+  "fields": [
+    {"label": "Сабреддит", "path": "input.subreddit"},
+    {"label": "Запрос", "path": "input.query"},
+    {"label": "Ссылка/ID", "path": "input.url_or_id"},
+    {"label": "Автор", "path": "input.author"},
+    {"label": "Лимит", "path": "input.limit"},
+    {"label": "Сортировка", "path": "input.sort"}
+  ],
+  "sample": {
+    "tool": "search_posts",
+    "input": {"subreddit": "LocalLLaMA", "query": "DeepSeek V4.1 Flash", "limit": 10, "sort": "new"},
+    "output": "1. DeepSeek V4.1 Flash 1214 — локальный запуск\n   /r/LocalLLaMA · 128 очков · 42 комментария"
+  }
+}

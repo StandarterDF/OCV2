@@ -1,0 +1,20 @@
+{
+  "id": "markitdown",
+  "name": "MarkItDown",
+  "description": "Преобразование документов и страниц в Markdown",
+  "server": "markitdown",
+  "tools": ["convert_to_markdown", "mcp__markitdown__*"],
+  "accent": "amber",
+  "icon": "file",
+  "title": "{input.uri|Документ}",
+  "subtitle": "MarkItDown · документ в Markdown",
+  "badge": "md",
+  "fields": [
+    {"label": "Источник", "path": "input.uri"}
+  ],
+  "sample": {
+    "tool": "convert_to_markdown",
+    "input": {"uri": "https://example.com/report.pdf"},
+    "output": "# Отчёт\n\nТекст документа, преобразованный в Markdown."
+  }
+}

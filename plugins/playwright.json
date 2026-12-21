@@ -1,0 +1,25 @@
+{
+  "id": "playwright",
+  "name": "Playwright",
+  "description": "Автоматизация браузера: навигация, клики, формы, скриншоты и снимки страниц",
+  "server": "playwright",
+  "tools": ["browser_*", "mcp__playwright__*"],
+  "accent": "green",
+  "icon": "browser",
+  "title": "{input.url|input.element|input.selector|input.text|input.function|input.key|Playwright}",
+  "subtitle": "Playwright · {input.element|браузер}",
+  "badge": "browser",
+  "fields": [
+    {"label": "URL", "path": "input.url"},
+    {"label": "Элемент", "path": "input.element"},
+    {"label": "Ref", "path": "input.ref"},
+    {"label": "Текст", "path": "input.text"},
+    {"label": "Селектор", "path": "input.selector"},
+    {"label": "Клавиша", "path": "input.key"}
+  ],
+  "sample": {
+    "tool": "browser_navigate",
+    "input": {"url": "https://example.com"},
+    "output": "### Ran Playwright code\nawait page.goto('https://example.com');\n### Page\n- Page Title: Example Domain"
+  }
+}

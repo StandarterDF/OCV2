@@ -1,0 +1,872 @@
+package pro.opencode.mobile.net
+
+import android.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Credentials
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import org.json.JSONArray
+import org.json.JSONObject
+import pro.opencode.mobile.data.AgentInfo
+import pro.opencode.mobile.data.ArtifactInfo
+import pro.opencode.mobile.data.AutomationInfo
+import pro.opencode.mobile.data.CommandInfo
+import pro.opencode.mobile.data.ContextUsage
+import pro.opencode.mobile.data.ExplorerFiles
+import pro.opencode.mobile.data.FileDiff
+import pro.opencode.mobile.data.FormInfo
+import pro.opencode.mobile.data.FsEntry
+import pro.opencode.mobile.data.FsFile
+import pro.opencode.mobile.data.InboxItem
+import pro.opencode.mobile.data.IntegrationInfo
+import pro.opencode.mobile.data.McpServer
+import pro.opencode.mobile.data.BlobInfo
+import pro.opencode.mobile.data.ProviderInfo
+import pro.opencode.mobile.data.PtyInfo
+import pro.opencode.mobile.data.WorktreeInfo
+import pro.opencode.mobile.data.SavedPermission
+import pro.opencode.mobile.data.VcsBranchInfo
+import pro.opencode.mobile.data.VcsStatusFile
+import pro.opencode.mobile.data.ModelInfo
+import pro.opencode.mobile.data.ModelRef
+import pro.opencode.mobile.data.PermissionRequestInfo
+import pro.opencode.mobile.data.ProjectInfo
+import pro.opencode.mobile.data.ServerInfo
+import pro.opencode.mobile.data.SessionInfo
+import pro.opencode.mobile.data.SessionsPage
+import pro.opencode.mobile.data.SkillInfo
+import pro.opencode.mobile.data.parseCommands
+import pro.opencode.mobile.data.parseFileDiffs
+import pro.opencode.mobile.data.parseForms
+import pro.opencode.mobile.data.parseFsEntries
+import pro.opencode.mobile.data.parseInbox
+import pro.opencode.mobile.data.parseSavedPermissions
+import pro.opencode.mobile.data.parseSessionsPage
+import pro.opencode.mobile.data.parseSkills
+import pro.opencode.mobile.data.parseVcsBranch
+import pro.opencode.mobile.data.parseVcsStatus
+import pro.opencode.mobile.data.parseArtifacts
+import pro.opencode.mobile.data.parseAutomations
+import pro.opencode.mobile.data.parseBlobs
+import pro.opencode.mobile.data.parseIntegrations
+import pro.opencode.mobile.data.parseProviders
+import pro.opencode.mobile.data.parsePty
+import pro.opencode.mobile.data.parseWorktrees
+import pro.opencode.mobile.data.parseWorktreeCreated
+import pro.opencode.mobile.data.DEEPSEEK_ASR_MAX_BYTES
+import pro.opencode.mobile.data.parseDeepSeekAsr
+import pro.opencode.mobile.data.parseGoogleSpeech
+import pro.opencode.mobile.data.googleSpeechRequest
+import java.io.IOException
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+class ApiException(val status: Int, message: String) : IOException(message)
+
+data class MessagesPage(val data: List<JSONObject>, val nextCursor: String?, val prevCursor: String?)
+
+data class ShellJobInfo(val id: String, val status: String, val exit: Int?)
+data class ShellOutputPage(val output: String, val cursor: Long, val size: Long, val truncated: Boolean)
+
+class ApiClient(private val baseUrlProvider: () -> String, private val passwordProvider: () -> String) {
+
+    private val jsonType = "application/json; charset=utf-8".toMediaType()
+
+    private val client: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    private val sseClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
+
+    /** Direct client for external speech-to-text providers (DeepSeek, Google). */
+    private val voiceClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(150, TimeUnit.SECONDS)
+        .writeTimeout(150, TimeUnit.SECONDS)
+        .build()
+
+    val baseUrl: String get() = baseUrlProvider().trim().trimEnd('/')
+
+    private fun urlBuilder(path: String, query: List<Pair<String, String>> = emptyList()): HttpUrl? {
+        val base = baseUrl.toHttpUrlOrNull() ?: return null
+        val b = base.newBuilder()
+        path.split('/').filter { it.isNotEmpty() }.forEach { b.addPathSegment(it) }
+        query.forEach { (k, v) -> b.addQueryParameter(k, v) }
+        return b.build()
+    }
+
+    private fun Request.Builder.auth(): Request.Builder {
+        val pw = passwordProvider()
+        if (pw.isNotEmpty()) header("Authorization", Credentials.basic("opencode", pw))
+        return this
+    }
+
+    private fun errorFrom(response: Response, body: String): ApiException {
+        var msg = body.take(400)
+        try {
+            val o = JSONObject(body)
+            msg = o.optString("message").ifBlank {
+                o.optString("error").ifBlank { o.optString("_tag").ifBlank { msg } }
+            }
+            if (o.optString("_tag").isNotBlank() && !msg.contains(o.optString("_tag"))) {
+                msg = "${o.optString("_tag")}: $msg"
+            }
+        } catch (_: Exception) {
+        }
+        val friendly = when (response.code) {
+            401 -> "Неверный пароль или сервер требует авторизацию"
+            404 -> "Не найдено на сервере: $msg"
+            else -> msg.ifBlank { "HTTP ${response.code}" }
+        }
+        return ApiException(response.code, friendly)
+    }
+
+    private fun execute(request: Request, allowEmpty: Boolean = false): String {
+        client.newCall(request).execute().use { resp ->
+            val body = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) throw errorFrom(resp, body)
+            if (body.isBlank() && !allowEmpty) return ""
+            return body
+        }
+    }
+
+    private suspend fun get(path: String, query: List<Pair<String, String>> = emptyList()): String = withContext(Dispatchers.IO) {
+        val url = urlBuilder(path, query) ?: throw ApiException(0, "Некорректный адрес сервера: $baseUrl")
+        execute(Request.Builder().url(url).auth().get().build())
+    }
+
+    private suspend fun send(method: String, path: String, query: List<Pair<String, String>> = emptyList(), body: JSONObject? = null): String =
+        withContext(Dispatchers.IO) {
+            val url = urlBuilder(path, query) ?: throw ApiException(0, "Некорректный адрес сервера: $baseUrl")
+            val rb = (body?.toString() ?: "").toRequestBody(jsonType)
+            val builder = Request.Builder().url(url).auth()
+            when (method) {
+                "POST" -> builder.post(rb)
+                "PUT" -> builder.put(rb)
+                "PATCH" -> builder.patch(rb)
+                "DELETE" -> builder.delete()
+                else -> builder.get()
+            }
+            execute(builder.build(), allowEmpty = true)
+        }
+
+    private fun loc(dir: String?): List<Pair<String, String>> =
+        if (dir.isNullOrBlank()) emptyList() else listOf("location[directory]" to dir)
+
+    // ---- server / meta -----------------------------------------------------
+
+    suspend fun getInfo(): ServerInfo = ServerInfo.parse(JSONObject(get("/api/info")))
+
+    suspend fun listProjects(archived: Boolean = false): List<ProjectInfo> {
+        val raw = get("/api/project", if (archived) listOf("archived" to "true") else emptyList())
+        val arr = if (raw.trimStart().startsWith("[")) JSONArray(raw) else JSONObject(raw).optJSONArray("data") ?: JSONArray()
+        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(ProjectInfo::parse) }
+    }
+
+    suspend fun listProviders(): Map<String, String> {
+        val o = JSONObject(get("/api/provider"))
+        val arr = o.optJSONArray("data") ?: JSONArray()
+        val map = LinkedHashMap<String, String>()
+        for (i in 0 until arr.length()) {
+            val p = arr.optJSONObject(i) ?: continue
+            map[p.optString("id")] = p.optString("name").ifBlank { p.optString("id") }
+        }
+        return map
+    }
+
+    suspend fun listModels(dir: String?): List<ModelInfo> {
+        val providers = runCatching { listProviders() }.getOrDefault(emptyMap())
+        val o = JSONObject(get("/api/model", loc(dir)))
+        val arr = o.optJSONArray("data") ?: JSONArray()
+        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let { m -> ModelInfo.parse(m, providers) } }
+    }
+
+    suspend fun getDefaultModel(dir: String?): ModelInfo? {
+        val providers = runCatching { listProviders() }.getOrDefault(emptyMap())
+        val o = JSONObject(get("/api/model/default", loc(dir)))
+        val data = o.optJSONObject("data") ?: return null
+        return ModelInfo.parse(data, providers)
+    }
+
+    suspend fun listAgents(dir: String?): List<AgentInfo> {
+        val o = JSONObject(get("/api/agent", loc(dir)))
+        val arr = o.optJSONArray("data") ?: JSONArray()
+        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(AgentInfo::parse) }
+    }
+
+    suspend fun listCommands(dir: String?): List<CommandInfo> =
+        parseCommands(JSONObject(get("/api/command", loc(dir))))
+
+    suspend fun listSkills(dir: String?): List<SkillInfo> =
+        parseSkills(JSONObject(get("/api/skill", loc(dir))))
+
+    suspend fun listMcp(dir: String?): List<McpServer> {
+        val o = JSONObject(get("/api/mcp", loc(dir)))
+        val arr = o.optJSONArray("data") ?: JSONArray()
+        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(McpServer::parse) }
+    }
+
+    suspend fun mcpConnect(name: String, dir: String?) {
+        send("POST", "/api/experimental/mcp/${enc(name)}/connect", loc(dir))
+    }
+
+    suspend fun mcpDisconnect(name: String, dir: String?) {
+        send("POST", "/api/experimental/mcp/${enc(name)}/disconnect", loc(dir))
+    }
+
+    suspend fun mcpAdd(name: String, config: JSONObject, dir: String?) {
+        send("PUT", "/api/experimental/mcp/${enc(name)}", loc(dir), JSONObject().put("config", config))
+    }
+
+    suspend fun mcpRemove(name: String, dir: String?) {
+        send("DELETE", "/api/experimental/mcp/${enc(name)}", loc(dir))
+    }
+
+    // ---- sessions ----------------------------------------------------------
+
+    suspend fun listSessions(
+        limit: Int = 100,
+        parentID: String? = null,
+        archived: Boolean? = null,
+        directory: String? = null,
+        project: String? = null,
+        search: String? = null,
+        cursor: String? = null,
+        order: String = "desc",
+    ): SessionsPage {
+        val q = ArrayList<Pair<String, String>>()
+        q += "limit" to limit.toString()
+        q += "order" to order
+        if (parentID != null) q += "parentID" to parentID
+        if (archived != null) q += "archived" to archived.toString()
+        if (!directory.isNullOrBlank()) q += "directory" to directory
+        if (!project.isNullOrBlank()) q += "project" to project
+        if (!search.isNullOrBlank()) q += "search" to search
+        if (!cursor.isNullOrBlank()) q += "cursor" to cursor
+        return parseSessionsPage(JSONObject(get("/api/session", q)))
+    }
+
+    suspend fun getSession(id: String): SessionInfo = SessionInfo.parse(JSONObject(get("/api/session/${enc(id)}")).getJSONObject("data"))
+
+    suspend fun createSession(dir: String, agent: String? = null, model: ModelRef? = null, title: String? = null): SessionInfo {
+        val body = JSONObject()
+        body.put("location", JSONObject().put("directory", dir))
+        if (!title.isNullOrBlank()) body.put("title", title)
+        if (!agent.isNullOrBlank()) body.put("agent", agent)
+        if (model != null) body.put("model", model.toJson())
+        val o = JSONObject(send("POST", "/api/session", emptyList(), body))
+        return SessionInfo.parse(o.getJSONObject("data"))
+    }
+
+    suspend fun updateSession(id: String, title: String? = null, archived: Boolean? = null, autoApprove: Boolean? = null) {
+        val body = JSONObject()
+        if (title != null) body.put("title", title)
+        if (archived != null) body.put("archived", archived)
+        if (autoApprove != null) {
+            // Session-only ruleset: "*" + "*" allow = auto-approve every tool permission in this session
+            // (and its child subagent sessions). An empty ruleset clears the override.
+            body.put(
+                "permissions",
+                if (autoApprove) {
+                    JSONArray().put(JSONObject().put("action", "*").put("resource", "*").put("effect", "allow"))
+                } else {
+                    JSONArray()
+                },
+            )
+        }
+        send("PATCH", "/api/session/${enc(id)}", emptyList(), body)
+    }
+
+    suspend fun deleteSession(id: String) {
+        send("DELETE", "/api/session/${enc(id)}")
+    }
+
+    suspend fun forkSession(id: String, before: String? = null): SessionInfo {
+        val body = JSONObject()
+        if (before != null) body.put("before", before)
+        val o = JSONObject(send("POST", "/api/session/${enc(id)}/fork", emptyList(), body))
+        return SessionInfo.parse(o.getJSONObject("data"))
+    }
+
+    suspend fun compactSession(id: String) {
+        send("POST", "/api/session/${enc(id)}/compact", emptyList(), JSONObject())
+    }
+
+    suspend fun setModel(id: String, model: ModelRef) {
+        send("POST", "/api/session/${enc(id)}/model", emptyList(), JSONObject().put("model", model.toJson()))
+    }
+
+    suspend fun setAgent(id: String, agent: String) {
+        send("POST", "/api/session/${enc(id)}/agent", emptyList(), JSONObject().put("agent", agent))
+    }
+
+    suspend fun sendPrompt(
+        id: String,
+        text: String,
+        files: List<JSONObject> = emptyList(),
+        delivery: String? = null,
+        agents: List<JSONObject> = emptyList(),
+        skills: List<JSONObject> = emptyList(),
+    ) {
+        val body = JSONObject().put("text", text)
+        if (files.isNotEmpty()) body.put("files", JSONArray(files))
+        if (agents.isNotEmpty()) body.put("agents", JSONArray(agents))
+        if (skills.isNotEmpty()) body.put("skills", JSONArray(skills))
+        if (delivery != null) body.put("delivery", delivery)
+        send("POST", "/api/session/${enc(id)}/prompt", emptyList(), body)
+    }
+
+    suspend fun runCommand(id: String, name: String, text: String) {
+        send("POST", "/api/session/${enc(id)}/command", emptyList(), JSONObject().put("name", name).put("text", text))
+    }
+
+    suspend fun interrupt(id: String) {
+        send("POST", "/api/session/${enc(id)}/interrupt", emptyList(), JSONObject())
+    }
+
+    suspend fun getMessages(sessionId: String, limit: Int = 30, cursor: String? = null, order: String = "desc"): MessagesPage {
+        val q = ArrayList<Pair<String, String>>()
+        // The server rejects "cursor" combined with "order"/"limit": a cursor carries them itself.
+        if (!cursor.isNullOrBlank()) {
+            q += "cursor" to cursor
+        } else {
+            q += "limit" to limit.toString()
+            q += "order" to order
+        }
+        val o = JSONObject(get("/api/session/${enc(sessionId)}/message", q))
+        val arr = o.optJSONArray("data") ?: JSONArray()
+        val data = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+        val c = o.optJSONObject("cursor")
+        return MessagesPage(data, c?.optString("next")?.takeIf { it.isNotBlank() && it != "null" }, c?.optString("previous")?.takeIf { it.isNotBlank() && it != "null" })
+    }
+
+    suspend fun getActiveSessions(): Set<String> {
+        val o = JSONObject(get("/api/session/active"))
+        val data = o.optJSONObject("data") ?: return emptySet()
+        return data.keys().asSequence().toSet()
+    }
+
+    suspend fun getUsage(sessionId: String): ContextUsage? {
+        return runCatching {
+            val o = JSONObject(get("/api/experimental/session/${enc(sessionId)}/context/usage"))
+            ContextUsage.parse(o.getJSONObject("data"))
+        }.getOrNull()
+    }
+
+    // ---- permissions -------------------------------------------------------
+
+    suspend fun listPermissions(dir: String?): List<PermissionRequestInfo> {
+        val o = JSONObject(get("/api/permission/request", loc(dir)))
+        val arr = o.optJSONArray("data") ?: JSONArray()
+        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(PermissionRequestInfo::parse) }
+    }
+
+    suspend fun replyPermission(sessionId: String, requestId: String, decision: String) {
+        send(
+            "POST", "/api/session/${enc(sessionId)}/permission/${enc(requestId)}/reply", emptyList(),
+            JSONObject().put("decision", decision)
+        )
+    }
+
+    /** Stateless text generation with the server's default model (used for auto session titles). */
+    suspend fun generateText(prompt: String): String {
+        val o = JSONObject(send("POST", "/api/experimental/generate/text", emptyList(), JSONObject().put("prompt", prompt)))
+        return o.optJSONObject("data")?.optString("text").orEmpty()
+    }
+
+    /** Generate speech audio (mp3 bytes) for [text] using a speech-capable model. */
+    suspend fun speech(model: ModelRef, text: String, format: String = "mp3"): ByteArray = withContext(Dispatchers.IO) {
+        val url = urlBuilder("/api/experimental/generate/speech") ?: throw ApiException(0, "Некорректный адрес сервера: $baseUrl")
+        val body = JSONObject().put("model", model.toJson()).put("text", text).put("format", format)
+        val req = Request.Builder().url(url).auth().post(body.toString().toRequestBody(jsonType)).build()
+        client.newCall(req).execute().use { resp ->
+            val bytes = resp.body?.bytes() ?: ByteArray(0)
+            if (!resp.isSuccessful) throw errorFrom(resp, bytes.toString(Charsets.UTF_8))
+            bytes
+        }
+    }
+
+    // ---- worktrees ---------------------------------------------------------------------------
+
+    suspend fun listWorktrees(projectID: String): List<WorktreeInfo> =
+        parseWorktrees(get("/api/worktree", listOf("projectID" to projectID)))
+
+    suspend fun createWorktree(projectID: String, name: String? = null, branch: String? = null, from: String? = null): String? {
+        val body = JSONObject().put("projectID", projectID)
+        if (!name.isNullOrBlank()) body.put("name", name.trim())
+        if (!branch.isNullOrBlank()) body.put("branch", branch.trim())
+        if (!from.isNullOrBlank()) body.put("from", from.trim())
+        return parseWorktreeCreated(send("POST", "/api/worktree", emptyList(), body))
+    }
+
+    suspend fun removeWorktree(projectID: String, directory: String, force: Boolean = false) = withContext(Dispatchers.IO) {
+        val url = urlBuilder("/api/worktree") ?: throw ApiException(0, "Некорректный адрес сервера: $baseUrl")
+        val body = JSONObject().put("projectID", projectID).put("directory", directory).put("force", force).toString()
+        val req = Request.Builder().url(url).auth().method("DELETE", body.toRequestBody(jsonType)).build()
+        execute(req)
+    }
+
+    /** Raw JSON export of a session (portable transcript for sharing/backup). */
+    suspend fun exportSession(sessionId: String): String = get("/api/experimental/session/${enc(sessionId)}/export")
+
+    /** Transcribe recorded audio (base64) with the given audio-capable model. */
+    suspend fun transcribe(model: ModelRef, audioBase64: String, mime: String = "audio/mp4", name: String = "voice.m4a"): String {
+        val body = JSONObject()
+            .put("model", model.toJson())
+            .put("audio", JSONObject().put("data", audioBase64).put("mime", mime).put("name", name))
+        val o = JSONObject(send("POST", "/api/experimental/generate/transcription", emptyList(), body))
+        return o.optJSONObject("data")?.optString("text").orEmpty()
+    }
+
+    // ---- external speech-to-text providers ---------------------------------
+
+    private suspend fun voicePost(url: String, headers: Map<String, String>, body: RequestBody, provider: String): String =
+        withContext(Dispatchers.IO) {
+            val builder = Request.Builder().url(url).post(body)
+            headers.forEach { (k, v) -> builder.header(k, v) }
+            voiceClient.newCall(builder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) throw ApiException(resp.code, voiceErrorMessage(provider, resp.code, raw))
+                raw
+            }
+        }
+
+    private fun errorMessageOf(raw: String): String = runCatching {
+        val o = JSONObject(raw)
+        o.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
+            ?: o.optString("message").takeIf { it.isNotBlank() }
+            ?: o.optString("detail").takeIf { it.isNotBlank() }
+    }.getOrNull().orEmpty()
+
+    private fun voiceErrorMessage(provider: String, code: Int, raw: String): String {
+        val msg = errorMessageOf(raw).take(240)
+        return when (provider) {
+            "deepseek" -> when (code) {
+                400 -> "DeepSeek ASR не принял аудио (нужен WAV/Ogg Opus до 8 МБ и 120 с)"
+                401, 403 -> "Неверный API-ключ DeepSeek"
+                402 -> "Недостаточно средств на счёте DeepSeek"
+                413 -> "Аудио больше 8 МБ — сократите запись"
+                429 -> "Слишком много запросов к DeepSeek, повторите позже"
+                503, 504 -> "DeepSeek ASR временно недоступен, повторите позже"
+                else -> msg.ifBlank { "Ошибка DeepSeek ASR (HTTP $code)" }
+            }
+            "google" -> when (code) {
+                400 -> when {
+                    msg.contains("API key", true) -> "Неверный API-ключ Google"
+                    msg.contains("too long", true) || msg.contains("duration", true) -> "Запись длиннее минуты — Google Speech принимает короче"
+                    msg.contains("language", true) -> "Google Speech не поддерживает выбранный язык"
+                    else -> msg.ifBlank { "Google Speech не принял аудио (HTTP 400)" }
+                }
+                401, 403 -> "Проверьте API-ключ Google, включённый Speech-to-Text API и биллинг"
+                429 -> "Превышена квота Google Speech, повторите позже"
+                503 -> "Google Speech временно недоступен"
+                else -> msg.ifBlank { "Ошибка Google Speech (HTTP $code)" }
+            }
+            else -> msg.ifBlank { "HTTP $code" }
+        }
+    }
+
+    /**
+     * DeepSeek Speech-to-Text: POST https://api.deepseek.com/v1/tools/asr
+     * multipart/form-data, field "file", 16-bit PCM WAV or Ogg Opus, ≤ 8 MiB / ≤ 120 s.
+     * Language is auto-detected; the response carries "text" and "duration_ms".
+     */
+    suspend fun transcribeDeepSeek(apiKey: String, wav: ByteArray): String {
+        if (apiKey.isBlank()) throw ApiException(401, "Не указан API-ключ DeepSeek")
+        if (wav.isEmpty()) throw ApiException(400, "Пустая запись")
+        if (wav.size > DEEPSEEK_ASR_MAX_BYTES) throw ApiException(413, "Аудио больше 8 МБ — сократите запись")
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("file", "voice.wav", wav.toRequestBody("audio/wav".toMediaType()))
+            .build()
+        val raw = voicePost(
+            "https://api.deepseek.com/v1/tools/asr",
+            mapOf("Authorization" to "Bearer ${apiKey.trim()}"),
+            body,
+            "deepseek",
+        )
+        return parseDeepSeekAsr(raw)
+    }
+
+    /**
+     * Google Cloud Speech-to-Text: POST https://speech.googleapis.com/v1/speech:recognize?key=…
+     * Send mono 16-bit LINEAR16 WAV inline; the API key stays out of error messages and logs.
+     */
+    suspend fun transcribeGoogle(apiKey: String, language: String, wav: ByteArray, sampleRate: Int = 16_000): String {
+        if (apiKey.isBlank()) throw ApiException(401, "Не указан API-ключ Google")
+        if (wav.isEmpty()) throw ApiException(400, "Пустая запись")
+        val encoded = URLEncoder.encode(apiKey.trim(), "UTF-8")
+        val url = "https://speech.googleapis.com/v1/speech:recognize?key=$encoded"
+        val b64 = Base64.encodeToString(wav, Base64.NO_WRAP)
+        val body = googleSpeechRequest(b64, language, sampleRate).toRequestBody(jsonType)
+        val raw = voicePost(url, emptyMap(), body, "google")
+        return parseGoogleSpeech(raw)
+    }
+
+    // ---- forms / inbox / diff / revert / saved permissions / vcs / automations ------------
+
+    suspend fun listForms(sessionId: String): List<FormInfo> =
+        parseForms(JSONObject(get("/api/session/${enc(sessionId)}/form")))
+
+    suspend fun replyForm(sessionId: String, formId: String, answer: JSONObject) {
+        send("POST", "/api/session/${enc(sessionId)}/form/${enc(formId)}/reply", emptyList(), JSONObject().put("answer", answer))
+    }
+
+    suspend fun cancelForm(sessionId: String, formId: String) {
+        send("DELETE", "/api/session/${enc(sessionId)}/form/${enc(formId)}")
+    }
+
+    suspend fun listInbox(sessionId: String): List<InboxItem> =
+        parseInbox(JSONObject(get("/api/session/${enc(sessionId)}/inbox")))
+
+    suspend fun setInboxDelivery(sessionId: String, inboxId: String, delivery: String) {
+        send("PATCH", "/api/session/${enc(sessionId)}/inbox/${enc(inboxId)}", emptyList(), JSONObject().put("delivery", delivery))
+    }
+
+    suspend fun deleteInbox(sessionId: String, inboxId: String) {
+        send("DELETE", "/api/session/${enc(sessionId)}/inbox/${enc(inboxId)}")
+    }
+
+    suspend fun sessionDiff(sessionId: String): List<FileDiff> =
+        parseFileDiffs(JSONObject(get("/api/session/${enc(sessionId)}/diff")))
+
+    /** Stage a revert of the changes made by [messageID] (working tree files included). */
+    suspend fun stageRevert(sessionId: String, messageID: String, files: Boolean = true) {
+        send("POST", "/api/session/${enc(sessionId)}/revert/stage", emptyList(), JSONObject().put("messageID", messageID).put("files", files))
+    }
+
+    suspend fun commitRevert(sessionId: String) {
+        send("POST", "/api/session/${enc(sessionId)}/revert/commit", emptyList(), JSONObject())
+    }
+
+    suspend fun clearRevert(sessionId: String) {
+        send("DELETE", "/api/session/${enc(sessionId)}/revert")
+    }
+
+    suspend fun listSavedPermissions(projectID: String? = null): List<SavedPermission> {
+        val q = if (projectID.isNullOrBlank()) emptyList() else listOf("projectID" to projectID)
+        return parseSavedPermissions(JSONObject(get("/api/permission/saved", q)))
+    }
+
+    suspend fun deleteSavedPermission(id: String) {
+        send("DELETE", "/api/permission/saved/${enc(id)}")
+    }
+
+    suspend fun vcsStatus(dir: String?): List<VcsStatusFile> = parseVcsStatus(JSONObject(get("/api/vcs/status", loc(dir))))
+    suspend fun vcsDiff(dir: String?): List<FileDiff> = parseFileDiffs(JSONObject(get("/api/vcs/diff", loc(dir))))
+    suspend fun vcsBranch(dir: String?): VcsBranchInfo = parseVcsBranch(JSONObject(get("/api/vcs/branch", loc(dir))))
+
+    suspend fun listAutomations(dir: String?): List<AutomationInfo> =
+        parseAutomations(JSONObject(get("/api/experimental/automation", loc(dir))))
+
+    suspend fun pauseAutomation(id: String) {
+        send("POST", "/api/experimental/automation/${enc(id)}/pause", emptyList(), JSONObject())
+    }
+
+    suspend fun resumeAutomation(id: String) {
+        send("POST", "/api/experimental/automation/${enc(id)}/resume", emptyList(), JSONObject())
+    }
+
+    suspend fun runAutomation(id: String) {
+        send("POST", "/api/experimental/automation/${enc(id)}/run", emptyList(), JSONObject())
+    }
+
+    suspend fun deleteAutomation(id: String) {
+        send("DELETE", "/api/experimental/automation/${enc(id)}")
+    }
+
+    suspend fun fsFind(dir: String?, query: String, limit: Int = 40): List<FsEntry> {
+        val q = ArrayList<Pair<String, String>>()
+        if (!dir.isNullOrBlank()) q += "location[directory]" to dir
+        q += "query" to query
+        q += "limit" to limit.toString()
+        return parseFsEntries(JSONObject(get("/api/fs/find", q)))
+    }
+
+    // ---- PTY (interactive terminal), providers / integrations, blobs, import, fs write ------
+
+    suspend fun createPty(command: String, args: List<String>, cwd: String?, title: String = "Терминал"): PtyInfo? {
+        val body = JSONObject().put("command", command).put("title", title)
+        body.put("args", JSONArray().apply { args.forEach { put(it) } })
+        if (!cwd.isNullOrBlank()) body.put("cwd", cwd)
+        return parsePty(JSONObject(send("POST", "/api/pty", emptyList(), body)))
+    }
+
+    /** Single-use WebSocket ticket for [ptyId] (requires the x-opencode-ticket: 1 guard header). */
+    suspend fun ptyTicket(ptyId: String): String = withContext(Dispatchers.IO) {
+        val url = urlBuilder("/api/pty/${enc(ptyId)}/connect-token") ?: throw ApiException(0, "Некорректный адрес сервера: $baseUrl")
+        val req = Request.Builder().url(url).auth().header("x-opencode-ticket", "1")
+            .post("{}".toRequestBody(jsonType)).build()
+        val o = JSONObject(execute(req))
+        o.optJSONObject("data")?.optString("ticket").orEmpty()
+    }
+
+    suspend fun resizePty(ptyId: String, rows: Int, cols: Int) {
+        send("PUT", "/api/pty/${enc(ptyId)}", emptyList(), JSONObject().put("size", JSONObject().put("rows", rows).put("cols", cols)))
+    }
+
+    suspend fun deletePty(ptyId: String) {
+        runCatching { send("DELETE", "/api/pty/${enc(ptyId)}") }
+    }
+
+    fun ptySocketUrl(ptyId: String, ticket: String): String? {
+        val u = urlBuilder("/api/pty/$ptyId/connect", listOf("ticket" to ticket)) ?: return null
+        return u.toString().replaceFirst("http", "ws")
+    }
+
+    fun openWebSocket(url: String, listener: okhttp3.WebSocketListener): okhttp3.WebSocket =
+        client.newWebSocket(Request.Builder().url(url).build(), listener)
+
+    suspend fun listProviders(dir: String?): List<ProviderInfo> = parseProviders(JSONObject(get("/api/provider", loc(dir))))
+
+    suspend fun listIntegrations(dir: String?): List<IntegrationInfo> = parseIntegrations(JSONObject(get("/api/integration", loc(dir))))
+
+    suspend fun listArtifacts(dir: String?, sessionId: String? = null): List<ArtifactInfo> {
+        val q = ArrayList<Pair<String, String>>()
+        if (!dir.isNullOrBlank()) q += "location[directory]" to dir
+        if (!sessionId.isNullOrBlank()) q += "sessionID" to sessionId
+        return parseArtifacts(JSONObject(get("/api/experimental/artifacts", q)))
+    }
+
+    suspend fun listBlobs(sessionID: String? = null, limit: Int = 60): List<BlobInfo> {
+        val q = ArrayList<Pair<String, String>>()
+        if (!sessionID.isNullOrBlank()) q += "sessionID" to sessionID
+        q += "limit" to limit.toString()
+        return parseBlobs(JSONObject(get("/api/experimental/blob", q)))
+    }
+
+    suspend fun fetchBlobContent(blobID: String): ByteArray? = fetchBytes("/api/experimental/blob/${enc(blobID)}/content")
+
+    /** Import a session from an exported JSON document (`{data:{info,messages}}` or `{info,messages}`). */
+    suspend fun importSession(exportJson: String): String {
+        val root = JSONObject(exportJson)
+        val data = root.optJSONObject("data") ?: root
+        val info = data.optJSONObject("info") ?: throw ApiException(0, "В файле нет info сессии")
+        val messages = data.optJSONArray("messages") ?: JSONArray()
+        val res = JSONObject(send("POST", "/api/experimental/session/import", emptyList(), JSONObject().put("info", info).put("messages", messages)))
+        return res.optJSONObject("data")?.optString("id").orEmpty()
+    }
+
+    /** Write text to a project file (raw body, path relative to the location directory). */
+    suspend fun fsWrite(dir: String?, path: String, content: String) = fsWriteBytes(dir, path, content.toByteArray(Charsets.UTF_8))
+
+    /** Write raw bytes (attachments, images) to a project file. */
+    suspend fun fsWriteBytes(dir: String?, path: String, content: ByteArray) = withContext(Dispatchers.IO) {
+        val q = ArrayList<Pair<String, String>>()
+        if (!dir.isNullOrBlank()) q += "location[directory]" to dir
+        q += "path" to path
+        val url = urlBuilder("/api/experimental/fs/write", q) ?: throw ApiException(0, "Некорректный адрес сервера: $baseUrl")
+        val req = Request.Builder().url(url).auth()
+            .post(content.toRequestBody("application/octet-stream".toMediaType()))
+            .build()
+        execute(req)
+    }
+
+    // ---- filesystem (project file explorer) --------------------------------
+
+    suspend fun fsList(dir: String?, path: String? = null): List<FsEntry> {
+        val q = ArrayList<Pair<String, String>>()
+        if (!dir.isNullOrBlank()) q += "location[directory]" to dir
+        if (!path.isNullOrBlank()) q += "path" to path
+        return parseFsEntries(JSONObject(get("/api/fs/list", q)))
+    }
+
+    suspend fun fsRead(dir: String?, path: String): FsFile = withContext(Dispatchers.IO) {
+        val rel = ExplorerFiles.normalizeRel(path)
+        val base = baseUrl.toHttpUrlOrNull() ?: throw ApiException(0, "Некорректный адрес сервера: $baseUrl")
+        val b = base.newBuilder().addPathSegment("api").addPathSegment("fs").addPathSegment("read")
+        rel.split('/').forEach { seg -> if (seg.isNotEmpty()) b.addPathSegment(seg) }
+        if (!dir.isNullOrBlank()) b.addQueryParameter("location[directory]", dir)
+        val req = Request.Builder().url(b.build()).auth().get().build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.bytes() ?: ByteArray(0)
+            if (!resp.isSuccessful) throw errorFrom(resp, body.toString(Charsets.UTF_8))
+            FsFile(body, resp.header("Content-Type"))
+        }
+    }
+
+    // ---- shell jobs (used by the local-site relay in the built-in browser) ---
+
+    suspend fun createShell(command: String, timeoutMs: Long = 30000): String {
+        val body = JSONObject().put("command", command).put("timeout", timeoutMs)
+        val o = JSONObject(send("POST", "/api/shell", emptyList(), body))
+        return o.getJSONObject("data").getString("id")
+    }
+
+    suspend fun getShell(id: String): ShellJobInfo {
+        val o = JSONObject(get("/api/shell/${enc(id)}")).getJSONObject("data")
+        return ShellJobInfo(
+            id = o.optString("id"),
+            status = o.optString("status"),
+            exit = if (o.has("exit") && !o.isNull("exit")) o.optInt("exit") else null,
+        )
+    }
+
+    suspend fun getShellOutput(id: String, cursor: Long = 0, limit: Int = 1_500_000): ShellOutputPage {
+        val q = ArrayList<Pair<String, String>>()
+        if (cursor > 0) q += "cursor" to cursor.toString()
+        q += "limit" to limit.toString()
+        val o = JSONObject(get("/api/shell/${enc(id)}/output", q)).getJSONObject("data")
+        return ShellOutputPage(
+            output = o.optString("output"),
+            cursor = o.optLong("cursor"),
+            size = o.optLong("size"),
+            truncated = o.optBoolean("truncated"),
+        )
+    }
+
+    suspend fun deleteShell(id: String) {
+        runCatching { send("DELETE", "/api/shell/${enc(id)}") }
+    }
+
+    /** Run one non-interactive shell command on the server and return its merged output. */
+    suspend fun shellExec(command: String, timeoutMs: Long = 30000, waitMs: Long = 35000): String {
+        val id = createShell(command, timeoutMs)
+        try {
+            val deadline = System.currentTimeMillis() + waitMs
+            var job = getShell(id)
+            while (job.status == "running" && System.currentTimeMillis() < deadline) {
+                delay(60)
+                job = getShell(id)
+            }
+            if (job.status == "running") throw ApiException(0, "Команда на компьютере не завершилась вовремя")
+            val sb = StringBuilder()
+            var cursor = 0L
+            var guard = 0
+            while (guard++ < 60) {
+                val page = getShellOutput(id, cursor)
+                if (page.output.isNotEmpty()) sb.append(page.output)
+                if (page.cursor <= cursor || page.cursor >= page.size) break
+                cursor = page.cursor
+            }
+            return sb.toString()
+        } finally {
+            deleteShell(id)
+        }
+    }
+
+    // ---- raw bytes (images / media) ---------------------------------------
+
+    suspend fun fetchBytes(path: String): ByteArray? = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = baseUrl.toHttpUrlOrNull() ?: return@runCatching null
+            val url = if (path.startsWith("http")) path.toHttpUrlOrNull() ?: return@runCatching null else base.resolve(path) ?: return@runCatching null
+            client.newCall(Request.Builder().url(url).auth().get().build()).execute().use { resp ->
+                if (resp.isSuccessful) resp.body?.bytes() else null
+            }
+        }.getOrNull()
+    }
+
+    // ---- pairing -----------------------------------------------------------
+
+    /** Redeems a short-lived pairing code (no password required) and returns the session token. */
+    suspend fun redeemPairing(code: String): String = withContext(Dispatchers.IO) {
+        val url = urlBuilder("/auth/connect/${code.trim()}") ?: throw ApiException(0, "Некорректный адрес сервера: $baseUrl")
+        val body = execute(Request.Builder().url(url).header("Accept", "application/json").get().build())
+        JSONObject(body).optString("token").ifBlank { throw ApiException(401, "Код недействителен или истёк") }
+    }
+
+    // ---- SSE ---------------------------------------------------------------
+
+    /**
+     * Server-sent events stream. [typeFilter] is evaluated on the IO reader before the JSON
+     * is parsed/emitted to the UI: in the background only notification-critical event types
+     * pass, so streaming deltas don't wake the main thread at all.
+     */
+    fun events(typeFilter: (String) -> Boolean = { true }): Flow<JSONObject> = callbackFlow {
+        val url = urlBuilder("/api/event") ?: run {
+            close(ApiException(0, "Некорректный адрес сервера"))
+            return@callbackFlow
+        }
+        val request = Request.Builder().url(url).auth().header("Accept", "text/event-stream").get().build()
+        val call: Call = sseClient.newCall(request)
+        val job = launch(Dispatchers.IO) {
+            try {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val body = resp.body?.string() ?: ""
+                        close(errorFrom(resp, body))
+                        return@use
+                    }
+                    val source = resp.body?.source()
+                    if (source == null) {
+                        close(IOException("Пустой поток событий"))
+                        return@use
+                    }
+                    val data = StringBuilder()
+                    while (!source.exhausted()) {
+                        val line = source.readUtf8Line() ?: break
+                        when {
+                            line.startsWith("data:") -> {
+                                if (data.isNotEmpty()) data.append('\n')
+                                data.append(line.removePrefix("data:").trimStart())
+                            }
+                            line.isEmpty() -> {
+                                if (data.isNotEmpty()) {
+                                    val raw = data.toString()
+                                    data.clear()
+                                    val type = peekSseEventType(raw)
+                                    if (type == null || typeFilter(type)) {
+                                        runCatching { JSONObject(raw) }.getOrNull()?.let { trySend(it) }
+                                    }
+                                }
+                            }
+                            // comments / heartbeat lines are ignored
+                        }
+                    }
+                    close(IOException("Поток событий завершён сервером"))
+                }
+            } catch (e: Exception) {
+                if (!isClosedForSend) close(e)
+            }
+        }
+        awaitClose {
+            job.cancel()
+            call.cancel()
+        }
+    }
+
+    // Path segments are encoded by HttpUrl.Builder.addPathSegment; ids are passed as-is.
+    private fun enc(s: String): String = s
+}
+
+/** Cheap peek at the top-level `"type":"…"` of an SSE data line without parsing the JSON. */
+fun peekSseEventType(raw: String): String? {
+    for (marker in listOf("\"type\":\"", "\"type\": \"")) {
+        val idx = raw.indexOf(marker)
+        if (idx >= 0) {
+            val start = idx + marker.length
+            val end = raw.indexOf('"', start)
+            if (end > start) return raw.substring(start, end)
+        }
+    }
+    return null
+}
+
+fun normalizeServerUrl(input: String): String {
+    var s = input.trim().trimEnd('/')
+    if (s.isEmpty()) return ""
+    if (!s.startsWith("http://", true) && !s.startsWith("https://", true)) s = "http://$s"
+    return s
+}

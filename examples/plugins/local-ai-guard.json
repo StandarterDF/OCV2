@@ -1,0 +1,35 @@
+﻿{
+  "id": "local-ai-guard",
+  "name": "Local AI Guard",
+  "description": "Проверка локальной ИИ-модели: риски и находки",
+  "tools": ["guard_*", "mcp__local-ai-guard__*"],
+  "server": "local-ai-guard",
+  "accent": "teal",
+  "icon": "check",
+  "title": "{input.action|Проверка} · {input.model|локальная модель}",
+  "subtitle": "{metadata.summary|}",
+  "badge": "{metadata.risk|ok}",
+  "progress": {"value": "metadata.checked", "total": "metadata.total", "label": "Проверено"},
+  "list": {
+    "path": "metadata.findings",
+    "title": "{message|находка}",
+    "subtitle": "{rule|правило}",
+    "badge": "{severity|info}",
+    "state": "{severity}"
+  },
+  "sample": {
+    "tool": "guard_scan_prompt",
+    "input": {"action": "scan", "model": "qwen2.5-7b-instruct"},
+    "metadata": {
+      "summary": "2 находки в системном промпте",
+      "risk": "medium",
+      "checked": 12,
+      "total": 12,
+      "findings": [
+        {"message": "Промпт раскрывает внутренние пути", "rule": "prompt-leak", "severity": "medium"},
+        {"message": "Нет ограничения на длину ответа", "rule": "length-limit", "severity": "low"},
+        {"message": "Формат JSON проверен", "rule": "json-schema", "severity": "ok"}
+      ]
+    }
+  }
+}

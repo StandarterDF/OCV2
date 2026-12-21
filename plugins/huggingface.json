@@ -1,0 +1,29 @@
+{
+  "id": "huggingface",
+  "name": "Hugging Face",
+  "description": "Поиск моделей, датасетов, статей и документации на Hugging Face Hub",
+  "server": "huggingface",
+  "tools": [
+    "hf_doc_search", "hf_doc_fetch", "hf_whoami", "hub_repo_search", "hub_repo_details",
+    "paper_search", "space_search", "dataset_search", "dynamic_space",
+    "mcp__huggingface__*"
+  ],
+  "accent": "amber",
+  "icon": "search",
+  "title": "{input.query|input.repo_id|input.repo_ids.0|input.doc_url|input.space_id|Hugging Face}",
+  "subtitle": "Hugging Face · {input.product|input.repo_type|Hub и документация}",
+  "badge": "hf",
+  "fields": [
+    {"label": "Запрос", "path": "input.query"},
+    {"label": "Репозиторий", "path": "input.repo_id"},
+    {"label": "Документ", "path": "input.doc_url"},
+    {"label": "Продукт", "path": "input.product"},
+    {"label": "Тип", "path": "input.repo_type"},
+    {"label": "Лимит", "path": "input.results_limit"}
+  ],
+  "sample": {
+    "tool": "hub_repo_search",
+    "input": {"query": "russian speech recognition whisper", "repo_type": "model", "sort": "downloads", "limit": 10},
+    "output": "1. openai/whisper-large-v3 — 12.4M downloads\n2. ai2/whisper-russian — 210K downloads"
+  }
+}

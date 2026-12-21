@@ -1,0 +1,30 @@
+{
+  "id": "deepseek-search",
+  "name": "DeepSeek Search",
+  "description": "Веб-поиск и чтение страниц через DeepSeek Search MCP",
+  "server": "deepseek-search",
+  "tools": ["deepseek_search", "deepseek_fetch", "deepseek_*", "mcp__deepseek-search__*", "mcp__deepseek_search__*"],
+  "accent": "blue",
+  "icon": "search",
+  "title": "{input.query|input.url|Поиск DeepSeek}",
+  "subtitle": "DeepSeek Search · до {input.count|10} источников",
+  "badge": "search",
+  "fields": [
+    {"label": "Запрос", "path": "input.query"},
+    {"label": "URL", "path": "input.url"},
+    {"label": "Результатов", "path": "input.count"},
+    {"label": "Полный текст", "path": "input.need_content"},
+    {"label": "Исходный вопрос", "path": "input.ori_question"},
+    {"label": "Локализация", "path": "input.localization"}
+  ],
+  "sample": {
+    "tool": "deepseek_search",
+    "input": {
+      "query": "DeepSeek V4.1 Flash 1214 обновление",
+      "count": 10,
+      "need_content": false,
+      "ori_question": "Что нового в обновлении модели?"
+    },
+    "output": "Found 3 result(s) for \"DeepSeek V4.1 Flash 1214 обновление\":\n\n[1] DeepSeek V4.1 Flash 1214 release notes\nURL: https://example.com/release\nMeta: score=0.94, authority=3, date=2026-12-14\nКраткое описание обновления и улучшений агентных возможностей."
+  }
+}

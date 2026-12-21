@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Themed-icon (Android 13+) monochrome layer: same "OC_" mark as the colour
+     foreground, flat white so the launcher can tint it. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6.5"
+        android:strokeLineJoin="round"
+        android:pathData="M38,32 a8,8 0 0 1 8,8 v12 a8,8 0 0 1 -8,8 a8,8 0 0 1 -8,-8 v-12 a8,8 0 0 1 8,-8 z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M78,40 a8,8 0 0 0 -8,-8 h-4 a8,8 0 0 0 -8,8 v12 a8,8 0 0 0 8,8 h4 a8,8 0 0 0 8,-8" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M59.5,70 h15 a2.5,2.5 0 0 1 2.5,2.5 a2.5,2.5 0 0 1 -2.5,2.5 h-15 a2.5,2.5 0 0 1 -2.5,-2.5 a2.5,2.5 0 0 1 2.5,-2.5 z" />
+</vector>

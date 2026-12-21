@@ -1,0 +1,31 @@
+{
+  "id": "gost-docs",
+  "name": "ГОСТ-документы",
+  "description": "Сборка, проверка и разбор DOCX по ГОСТ через gost-docs MCP",
+  "server": "gost-docs",
+  "tools": ["gost_*", "mcp__gost-docs__*", "mcp__gost_docs__*"],
+  "accent": "teal",
+  "icon": "file",
+  "title": "{input.title_page.topic|input.output_path|input.path|input.template_path|ГОСТ-документ}",
+  "subtitle": "{input.document_type|оформление и проверка по ГОСТ}",
+  "badge": "ГОСТ",
+  "fields": [
+    {"label": "Файл", "path": "input.path"},
+    {"label": "Результат", "path": "input.output_path"},
+    {"label": "Тип работы", "path": "input.document_type"},
+    {"label": "Шаблон", "path": "input.template_path"},
+    {"label": "Тема", "path": "input.title_page.topic"},
+    {"label": "Каталог", "path": "input.base_dir"}
+  ],
+  "sample": {
+    "tool": "gost_build_document",
+    "input": {
+      "output_path": "docs/coursework.docx",
+      "document_type": "coursework",
+      "base_dir": "E:\\Projects\\University",
+      "include_toc": true,
+      "title_page": {"topic": "Анализ методов распознавания речи"}
+    },
+    "output": "Собрано: docs/coursework.docx · проверка: 0 ошибок, 2 предупреждения"
+  }
+}

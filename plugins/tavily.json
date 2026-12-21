@@ -1,0 +1,25 @@
+{
+  "id": "tavily",
+  "name": "Tavily",
+  "description": "Веб-поиск, извлечение контента, краулинг и глубокие исследования Tavily",
+  "server": "tavily",
+  "tools": ["tavily_search", "tavily_extract", "tavily_crawl", "tavily_map", "tavily_research", "tavily_*", "mcp__tavily__*"],
+  "accent": "blue",
+  "icon": "search",
+  "title": "{input.query|input.url|input.urls.0|input.topic|Tavily}",
+  "subtitle": "Tavily · {input.search_depth|веб-поиск}",
+  "badge": "search",
+  "fields": [
+    {"label": "Запрос", "path": "input.query"},
+    {"label": "URL", "path": "input.url"},
+    {"label": "URL-ы", "path": "input.urls.0"},
+    {"label": "Глубина", "path": "input.search_depth"},
+    {"label": "Тема", "path": "input.topic"},
+    {"label": "Лимит", "path": "input.max_results"}
+  ],
+  "sample": {
+    "tool": "tavily_search",
+    "input": {"query": "OpenCode V2 MCP plugins", "search_depth": "advanced", "max_results": 5, "topic": "general"},
+    "output": "{\"results\":[{\"title\":\"OpenCode V2 docs\",\"url\":\"https://example.com/docs\",\"content\":\"Подключение MCP-серверов и плагинов отображения.\"}]}"
+  }
+}

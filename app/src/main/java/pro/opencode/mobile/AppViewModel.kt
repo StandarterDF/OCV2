@@ -1,0 +1,2850 @@
+package pro.opencode.mobile
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import pro.opencode.mobile.data.AgentInfo
+import pro.opencode.mobile.data.AppPlugin
+import pro.opencode.mobile.data.CacheDb
+import pro.opencode.mobile.data.CommandInfo
+import pro.opencode.mobile.data.ContentPart
+import pro.opencode.mobile.data.ContextUsage
+import pro.opencode.mobile.data.FileDiff
+import pro.opencode.mobile.data.FormInfo
+import pro.opencode.mobile.data.InboxItem
+import pro.opencode.mobile.data.LocalSites
+import pro.opencode.mobile.data.MessageSearchHit
+import pro.opencode.mobile.data.McpServer
+import pro.opencode.mobile.data.ModelInfo
+import pro.opencode.mobile.data.ModelRef
+import pro.opencode.mobile.data.PermissionRequestInfo
+import pro.opencode.mobile.data.ProjectInfo
+import pro.opencode.mobile.data.SavedPermission
+import pro.opencode.mobile.data.ServerInfo
+import pro.opencode.mobile.data.ServerProfile
+import pro.opencode.mobile.data.SessionInfo
+import pro.opencode.mobile.data.SettingsStore
+import pro.opencode.mobile.data.SkillInfo
+import pro.opencode.mobile.data.TokenUsage
+import pro.opencode.mobile.data.UiMessage
+import pro.opencode.mobile.data.agentsToJson
+import pro.opencode.mobile.data.commandsToJson
+import pro.opencode.mobile.data.estimateCost
+import pro.opencode.mobile.data.mcpToJson
+import pro.opencode.mobile.data.modelsToJson
+import pro.opencode.mobile.data.parseCachedAgents
+import pro.opencode.mobile.data.parseCachedCommands
+import pro.opencode.mobile.data.parseCachedMcp
+import pro.opencode.mobile.data.parseCachedModels
+import pro.opencode.mobile.data.parseCachedProjects
+import pro.opencode.mobile.data.parseCachedSessions
+import pro.opencode.mobile.data.parseCachedSkills
+import pro.opencode.mobile.data.parseFormInfo
+import pro.opencode.mobile.data.parseMessage
+import pro.opencode.mobile.data.parseMessages
+import pro.opencode.mobile.data.parsePlugins
+import pro.opencode.mobile.data.pluginsToJson
+import pro.opencode.mobile.data.projectsToJson
+import pro.opencode.mobile.data.sessionsToJson
+import pro.opencode.mobile.data.skillsToJson
+import pro.opencode.mobile.data.toJson
+import pro.opencode.mobile.data.toolContentText
+import pro.opencode.mobile.data.visibleModels
+import pro.opencode.mobile.ui.SubagentStats
+import pro.opencode.mobile.ui.countSubagentStats
+import pro.opencode.mobile.net.ApiClient
+import pro.opencode.mobile.net.ApiException
+import pro.opencode.mobile.net.normalizeServerUrl
+import java.io.IOException
+
+class AppViewModel(app: Application) : AndroidViewModel(app) {
+    val settings = SettingsStore(app)
+    val cache = CacheDb(app)
+    val api = ApiClient({ settings.serverUrl }, { settings.password })
+    val relay = pro.opencode.mobile.net.LocalRelay(api)
+    val pluginStore = pro.opencode.mobile.data.PluginStore(app)
+    val appContext: Application get() = getApplication()
+
+    // ---- connection --------------------------------------------------------
+    var configured by mutableStateOf(settings.isConfigured)
+        private set
+    var connection by mutableStateOf(ConnState.DISCONNECTED)
+        private set
+    var connectionError by mutableStateOf<String?>(null)
+        private set
+    var serverInfo by mutableStateOf<ServerInfo?>(null)
+        private set
+    /** Round-trip time to the server in milliseconds (measured via GET /api/info). */
+    var pingMs by mutableStateOf<Long?>(null)
+        private set
+
+    // ---- collections -------------------------------------------------------
+    var sessions by mutableStateOf<List<SessionInfo>>(emptyList())
+        private set
+    var projects by mutableStateOf<List<ProjectInfo>>(emptyList())
+        private set
+    var activeSessions by mutableStateOf<Set<String>>(emptySet())
+        private set
+    var models by mutableStateOf<List<ModelInfo>>(emptyList())
+        private set
+    var agents by mutableStateOf<List<AgentInfo>>(emptyList())
+        private set
+    var skills by mutableStateOf<List<SkillInfo>>(emptyList())
+        private set
+    var commands by mutableStateOf<List<CommandInfo>>(emptyList())
+        private set
+    /** All display plugins installed on the phone (filesDir/plugins). */
+    var installedPlugins by mutableStateOf<List<AppPlugin>>(emptyList())
+        private set
+    /** Installed plugins enabled for the current project — these render tool calls. */
+    var plugins by mutableStateOf<List<AppPlugin>>(emptyList())
+        private set
+    /** Project key used for the per-project enabled set: projectID or "dir:<directory>". */
+    var pluginsProjectKey by mutableStateOf("")
+        private set
+    var defaultModel by mutableStateOf<ModelInfo?>(null)
+        private set
+    /** Last model chosen/used on the current server; reused when creating a new chat. */
+    var lastModel by mutableStateOf<ModelRef?>(null)
+        private set
+    var modelsDir by mutableStateOf<String?>(null)
+        private set
+    var dataRefreshing by mutableStateOf(false)
+        private set
+
+    // ---- MCP ---------------------------------------------------------------
+    var mcpServers by mutableStateOf<List<McpServer>>(emptyList())
+        private set
+    var mcpDir by mutableStateOf("")
+        private set
+    var mcpLoading by mutableStateOf(false)
+        private set
+    var mcpBusy by mutableStateOf<Set<String>>(emptySet())
+        private set
+    var mcpError by mutableStateOf<String?>(null)
+        private set
+
+    // ---- chat --------------------------------------------------------------
+    var currentSessionId by mutableStateOf<String?>(null)
+        private set
+    var currentSession by mutableStateOf<SessionInfo?>(null)
+        private set
+    var messages by mutableStateOf<List<UiMessage>>(emptyList())
+        private set
+    var messagesLoading by mutableStateOf(false)
+        private set
+    var loadingOlder by mutableStateOf(false)
+        private set
+    var hasMoreOlder by mutableStateOf(false)
+        private set
+    var chatError by mutableStateOf<String?>(null)
+        private set
+    var runError by mutableStateOf<String?>(null)
+        private set
+    var permissions by mutableStateOf<List<PermissionRequestInfo>>(emptyList())
+        private set
+    var usage by mutableStateOf<ContextUsage?>(null)
+        private set
+    var sending by mutableStateOf(false)
+        private set
+    /** Pending agent forms/questions for the open session. */
+    var forms by mutableStateOf<List<FormInfo>>(emptyList())
+        private set
+    /** Messages waiting in the open session's inbox queue. */
+    var inbox by mutableStateOf<List<InboxItem>>(emptyList())
+        private set
+    /** Saved "always allow" permissions (loaded on demand from Settings). */
+    var savedPermissions by mutableStateOf<List<SavedPermission>>(emptyList())
+        private set
+    var savedPermissionsLoading by mutableStateOf(false)
+        private set
+    /** True while the activity is in the foreground; notifications are posted only in background. */
+    var appInForeground by mutableStateOf(true)
+        private set
+
+    // ---- settings-backed additions -----------------------------------------
+    var notificationsEnabled by mutableStateOf(settings.notificationsEnabled)
+        private set
+    var backgroundWorkMinutes by mutableStateOf(settings.backgroundWorkMinutes)
+        private set
+    var backgroundSyncChat by mutableStateOf(settings.backgroundSyncChat)
+        private set
+    var hideEmptyProjects by mutableStateOf(settings.hideEmptyProjects)
+        private set
+    var chatFontScale by mutableStateOf(settings.chatFontScale)
+        private set
+    fun changeChatFontScale(v: Float) {
+        chatFontScale = v
+        settings.chatFontScale = v
+    }
+    var favoriteProjects by mutableStateOf(settings.favoriteProjects)
+        private set
+    var hiddenModels by mutableStateOf(settings.hiddenModels)
+        private set
+    var serverProfiles by mutableStateOf(run {
+        val saved = settings.serverProfiles
+        if (saved.isEmpty() && settings.isConfigured) {
+            val host = settings.serverUrl.removePrefix("http://").removePrefix("https://").substringBefore("/")
+            val p = ServerProfile("p_" + System.currentTimeMillis(), host, settings.serverUrl, settings.password)
+            settings.serverProfiles = listOf(p)
+            settings.activeProfileId = p.id
+            listOf(p)
+        } else saved
+    })
+        private set
+    var activeProfileId by mutableStateOf(settings.activeProfileId)
+        private set
+
+    // ---- subagent stats ----------------------------------------------------
+    var subagentStats by mutableStateOf<Map<String, SubagentStats>>(emptyMap())
+        private set
+    private val subagentStatsLoading = HashSet<String>()
+
+    /** Counts tools and thoughts in a subagent's child session (cached in memory + CacheDb). */
+    fun ensureSubagentStats(sessionId: String, refresh: Boolean = false) {
+        if (sessionId.isBlank()) return
+        if (!refresh && !subagentStats.containsKey(sessionId)) {
+            cache.get("subagent_stats:$sessionId")?.let { raw ->
+                runCatching {
+                    val o = JSONObject(raw)
+                    subagentStats = subagentStats + (sessionId to SubagentStats(o.optInt("tools"), o.optInt("thoughts")))
+                }
+            }
+        }
+        if (!refresh && subagentStats.containsKey(sessionId)) return
+        if (subagentStatsLoading.contains(sessionId)) return
+        subagentStatsLoading.add(sessionId)
+        viewModelScope.launch {
+            try {
+                val all = ArrayList<JSONObject>()
+                var cursor: String? = null
+                var pages = 0
+                do {
+                    val page = withContext(Dispatchers.IO) { api.getMessages(sessionId, limit = 200, cursor = cursor, order = "desc") }
+                    all.addAll(page.data)
+                    if (page.data.isEmpty()) break
+                    // With order=desc, cursor.next leads to older messages.
+                    cursor = page.nextCursor
+                    pages++
+                } while (cursor != null && pages < 10)
+                val stats = countSubagentStats(all.map { parseMessage(it) })
+                subagentStats = subagentStats + (sessionId to stats)
+                cache.put("subagent_stats:$sessionId", JSONObject().put("tools", stats.tools).put("thoughts", stats.thoughts).toString())
+            } catch (_: Exception) {
+            } finally {
+                subagentStatsLoading.remove(sessionId)
+            }
+        }
+    }
+
+    // ---- transient UI ------------------------------------------------------
+    var notice by mutableStateOf<String?>(null)
+    var browserUrl by mutableStateOf<String?>(null)
+    /** Project directory shown in the file explorer; null = closed. */
+    var explorerDir by mutableStateOf<String?>(null)
+    /** Working directory for the interactive terminal screen; null = closed. */
+    var terminalDir by mutableStateOf<String?>(null)
+    var projectFilter by mutableStateOf<String?>(null)
+        private set
+
+    fun applyProjectFilter(id: String?) {
+        projectFilter = id
+    }
+
+    // ---- settings backed by prefs -----------------------------------------
+    var favorites by mutableStateOf(settings.favorites)
+        private set
+    var pinned by mutableStateOf(settings.pinned)
+        private set
+    var collapsedProjects by mutableStateOf(settings.collapsedProjects)
+        private set
+    var themeMode by mutableStateOf(settings.themeMode)
+        private set
+    var showReasoning by mutableStateOf(settings.showReasoning)
+        private set
+    var autoExpandTools by mutableStateOf(settings.autoExpandTools)
+        private set
+    var builtinBrowser by mutableStateOf(settings.builtinBrowser)
+        private set
+    var localSitesRelay by mutableStateOf(settings.localSitesRelay)
+        private set
+    var sendOnEnter by mutableStateOf(settings.sendOnEnter)
+        private set
+    var reasoningMetric by mutableStateOf(settings.reasoningMetric)
+        private set
+    var voiceInputEnabled by mutableStateOf(settings.voiceInputEnabled)
+        private set
+    var voiceProvider by mutableStateOf(settings.voiceProvider)
+        private set
+    var deepseekApiKey by mutableStateOf(settings.deepseekApiKey)
+        private set
+    var googleApiKey by mutableStateOf(settings.googleApiKey)
+        private set
+    var googleSpeechLanguage by mutableStateOf(settings.googleSpeechLanguage)
+        private set
+    val voiceProviderLabel: String get() = pro.opencode.mobile.data.voiceProviderLabel(voiceProvider)
+    val voiceMaxRecordingMs: Long get() = pro.opencode.mobile.data.voiceMaxRecordingMs(voiceProvider)
+    var cacheBytes by mutableStateOf(0L)
+        private set
+
+    private var sseJob: Job? = null
+    /** True while the SSE stream is deliberately closed because the app is idle in background. */
+    private var ssePaused = false
+    private var sessionsRefreshJob: Job? = null
+    private var resyncJob: Job? = null
+    private var mcpPollJob: Job? = null
+    private var backgroundCatchupJob: Job? = null
+    /** Read from the SSE reader thread; mirrors [appInForeground] for event filtering. */
+    @Volatile private var foregroundFlag = true
+    private val streamIndex = HashMap<String, Int>()
+    /** Buffered streaming deltas (flushed at ~30 fps to keep the UI smooth). */
+    private val pendingDeltaBuffers = LinkedHashMap<String, StringBuilder>()
+    private var deltaFlushJob: Job? = null
+    private var contextLoadJob: Job? = null
+    private var lastContextDir: String? = null
+    private var olderCursor: String? = null
+
+    init {
+        // Older builds bundled the Kanban test plugin; remove it once so fresh defaults are empty.
+        if (!settings.legacyBuiltinPluginCleaned) {
+            runCatching { pluginStore.remove("kanban") }
+            settings.removePluginFromAllProjects("kanban")
+            settings.legacyBuiltinPluginCleaned = true
+        }
+        installedPlugins = pluginStore.list()
+        loadCache()
+        cacheBytes = cache.approximateBytes()
+        if (configured) connect() else connection = ConnState.DISCONNECTED
+    }
+
+    // =======================================================================
+    // Cache
+    // =======================================================================
+
+    private fun loadCache() {
+        cache.get("sessions")?.let { sessions = parseCachedSessions(it).filter { s -> s.parentID == null } }
+        cache.get("projects")?.let { projects = parseCachedProjects(it) }
+        lastModel = settings.lastModel
+        cache.get("active")?.let { raw ->
+            runCatching {
+                val a = JSONArray(raw)
+                activeSessions = (0 until a.length()).map { a.optString(it) }.toSet()
+            }
+        }
+        val dir = settings.lastDirectory.ifBlank { "default" }
+        cache.get("models:$dir")?.let { models = parseCachedModels(it); modelsDir = settings.lastDirectory }
+        cache.get("agents:$dir")?.let { agents = parseCachedAgents(it) }
+        cache.get("skills:$dir")?.let { skills = parseCachedSkills(it) }
+        cache.get("commands:$dir")?.let { commands = parseCachedCommands(it) }
+        cache.get("default_model:$dir")?.let { raw ->
+            defaultModel = parseCachedModels("[$raw]").firstOrNull()
+        }
+    }
+
+    // =======================================================================
+    // Connection
+    // =======================================================================
+
+    fun connect() {
+        sseJob?.cancel()
+        connection = ConnState.CONNECTING
+        connectionError = null
+        viewModelScope.launch {
+            try {
+                val started = System.nanoTime()
+                val info = withContext(Dispatchers.IO) { api.getInfo() }
+                pingMs = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+                serverInfo = info
+                connection = ConnState.ONLINE
+                connectionError = null
+                startSse()
+                refreshAll()
+            } catch (e: Exception) {
+                pingMs = null
+                connection = ConnState.OFFLINE
+                connectionError = e.message ?: "Сервер недоступен"
+            }
+        }
+    }
+
+    /** Re-measure server latency without reconnecting. */
+    fun refreshPing() {
+        if (!configured) { pingMs = null; return }
+        viewModelScope.launch {
+            val started = System.nanoTime()
+            val ok = withContext(Dispatchers.IO) { runCatching { api.getInfo() }.isSuccess }
+            pingMs = if (ok) ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L) else null
+        }
+    }
+
+    /** Test a URL/password pair without saving it. */
+    suspend fun testConnection(url: String, pw: String): Result<ServerInfo> = withContext(Dispatchers.IO) {
+        runCatching {
+            val client = ApiClient({ normalizeServerUrl(url) }, { pw })
+            client.getInfo()
+        }
+    }
+
+    private fun profileHost(url: String): String =
+        url.removePrefix("http://").removePrefix("https://").substringBefore("/")
+
+    private fun newProfileId(): String =
+        "p_" + System.currentTimeMillis().toString(36) + "_" + java.util.UUID.randomUUID().toString().take(6)
+
+    /** Make [profile] the active server connection and start fresh sync for it. */
+    private suspend fun activateProfile(profile: ServerProfile, info: ServerInfo) {
+        settings.serverUrl = profile.url
+        settings.password = profile.password
+        lastModel = settings.lastModel
+        activeProfileId = profile.id
+        settings.activeProfileId = profile.id
+        configured = true
+        serverInfo = info
+        connection = ConnState.ONLINE
+        connectionError = null
+        pingMs = runCatching {
+            val started = System.nanoTime()
+            withContext(Dispatchers.IO) { api.getInfo() }
+            ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+        }.getOrNull()
+        // Different servers have different session lists/models/agents; don't show stale data.
+        currentSessionId = null
+        currentSession = null
+        messages = emptyList()
+        permissions = emptyList()
+        forms = emptyList()
+        inbox = emptyList()
+        usage = null
+        sessions = emptyList()
+        projects = emptyList()
+        activeSessions = emptySet()
+        mcpServers = emptyList()
+        cache.remove("sessions")
+        cache.remove("projects")
+        cache.remove("active")
+        cache.removePrefix("models:")
+        cache.removePrefix("agents:")
+        cache.removePrefix("skills:")
+        cache.removePrefix("commands:")
+        cache.removePrefix("mcp:")
+        cache.removePrefix("default_model:")
+        startSse()
+        refreshAll()
+    }
+
+    /** Test and, on success, persist the new connection settings as a server profile. */
+    suspend fun applyConnection(url: String, pw: String): Result<ServerInfo> {
+        val normalized = normalizeServerUrl(url)
+        val result = testConnection(normalized, pw)
+        result.onSuccess { info ->
+            val host = profileHost(normalized)
+            // Existing flow (onboarding/pairing): update the matching profile or add one.
+            val existing = serverProfiles.firstOrNull { it.url == normalized }
+            val prof = existing?.copy(password = pw, name = existing.name.ifBlank { host })
+                ?: ServerProfile(newProfileId(), host, normalized, pw)
+            serverProfiles = if (existing != null) serverProfiles.map { if (it.id == prof.id) prof else it } else serverProfiles + prof
+            settings.serverProfiles = serverProfiles
+            activateProfile(prof, info)
+        }
+        return result
+    }
+
+    /**
+     * Explicit profile editor: validates the server and saves/updates a named profile.
+     * When [activate] is true (or the edited profile is already active) it becomes current.
+     */
+    suspend fun saveProfile(
+        profileId: String?,
+        name: String,
+        url: String,
+        password: String,
+        activate: Boolean,
+    ): Result<ServerProfile> {
+        val normalized = normalizeServerUrl(url)
+        val info = testConnection(normalized, password).getOrElse { return Result.failure(it) }
+        val host = profileHost(normalized)
+        val cleanName = name.trim().ifBlank { host }.ifBlank { "Сервер" }
+        val existing = profileId?.let { id -> serverProfiles.firstOrNull { it.id == id } }
+        val prof = if (existing != null) {
+            existing.copy(name = cleanName, url = normalized, password = password)
+        } else {
+            ServerProfile(newProfileId(), cleanName, normalized, password)
+        }
+        serverProfiles = if (existing != null) serverProfiles.map { if (it.id == prof.id) prof else it } else serverProfiles + prof
+        settings.serverProfiles = serverProfiles
+        if (activate || activeProfileId == prof.id || !configured) {
+            activateProfile(prof, info)
+        } else if (activeProfileId.isBlank() && settings.serverUrl == normalized) {
+            activeProfileId = prof.id
+            settings.activeProfileId = prof.id
+        }
+        return Result.success(prof)
+    }
+
+    /** Redeem a pairing code into a password without switching the current connection yet. */
+    suspend fun redeemPairToken(url: String, code: String): Result<String> {
+        val normalized = normalizeServerUrl(url)
+        return withContext(Dispatchers.IO) {
+            runCatching { ApiClient({ normalized }, { "" }).redeemPairing(code) }
+        }
+    }
+
+    /** Redeem a pairing code on the given server and use the returned token as the password. */
+    suspend fun pairWithCode(url: String, code: String): Result<ServerInfo> {
+        val normalized = normalizeServerUrl(url)
+        val token = redeemPairToken(normalized, code)
+            .getOrElse { return Result.failure(it) }
+        return applyConnection(normalized, token)
+    }
+
+    fun disconnectServer() {
+        sseJob?.cancel()
+        sessionsRefreshJob?.cancel()
+        backgroundCatchupJob?.cancel()
+        clearPendingDeltas()
+        streamIndex.clear()
+        settings.clearConnection()
+        configured = false
+        connection = ConnState.DISCONNECTED
+        connectionError = null
+        serverInfo = null
+        pingMs = null
+        currentSessionId = null
+        currentSession = null
+        messages = emptyList()
+        sessions = emptyList()
+        lastModel = null
+        explorerDir = null
+        projects = emptyList()
+        activeSessions = emptySet()
+        models = emptyList()
+        agents = emptyList()
+        skills = emptyList()
+        commands = emptyList()
+        plugins = emptyList()
+        pluginsProjectKey = ""
+        mcpServers = emptyList()
+        usage = null
+        permissions = emptyList()
+        forms = emptyList()
+        inbox = emptyList()
+    }
+
+    fun closeBrowser() {
+        browserUrl = null
+    }
+
+    fun openExplorer(dir: String) {
+        explorerDir = dir
+    }
+
+    fun closeExplorer() {
+        explorerDir = null
+    }
+
+    fun openTerminal(dir: String) {
+        terminalDir = dir
+    }
+
+    fun closeTerminal() {
+        terminalDir = null
+    }
+
+    /** Import a session from an exported JSON document and refresh the list. */
+    fun importSession(json: String, onDone: (String?) -> Unit = {}) {
+        viewModelScope.launch {
+            try {
+                val newId = withContext(Dispatchers.IO) { api.importSession(json) }
+                notice = "Сессия импортирована"
+                scheduleSessionsRefresh(300)
+                onDone(newId.takeIf { it.isNotBlank() })
+            } catch (e: Exception) {
+                notice = e.message ?: "Не удалось импортировать сессию"
+                onDone(null)
+            }
+        }
+    }
+
+    fun dismissNotice() {
+        notice = null
+    }
+
+    fun dismissRunError() {
+        runError = null
+    }
+
+    fun dismissChatError() {
+        chatError = null
+    }
+
+    // =======================================================================
+    // Forms, inbox, diff / revert, drafts, saved permissions, notifications
+    // =======================================================================
+
+    fun replyForm(form: FormInfo, answer: JSONObject) {
+        forms = forms.filter { it.id != form.id }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.replyForm(form.sessionID, form.id, answer) }
+                notice = "Ответ отправлен"
+            } catch (e: Exception) {
+                forms = (forms + form).distinctBy { it.id }
+                notice = e.message ?: "Не удалось ответить на форму"
+            }
+        }
+    }
+
+    fun cancelForm(form: FormInfo) {
+        forms = forms.filter { it.id != form.id }
+        viewModelScope.launch {
+            runCatching { withContext(Dispatchers.IO) { api.cancelForm(form.sessionID, form.id) } }
+        }
+    }
+
+    fun refreshInbox() {
+        val id = currentSessionId ?: return
+        viewModelScope.launch { refreshFormsAndInbox(id) }
+    }
+
+    /** Ask the server to deliver a queued inbox message before the next model call. */
+    fun boostInbox(item: InboxItem) {
+        val id = currentSessionId ?: return
+        inbox = inbox.map { if (it.id == item.id) it.copy(delivery = "steer") else it }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.setInboxDelivery(id, item.id, "steer") }
+            } catch (e: Exception) {
+                notice = e.message ?: "Не удалось отправить сразу"
+                refreshInbox()
+            }
+        }
+    }
+
+    fun deleteInbox(item: InboxItem) {
+        val id = currentSessionId ?: return
+        inbox = inbox.filter { it.id != item.id }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.deleteInbox(id, item.id) }
+            } catch (e: Exception) {
+                notice = e.message ?: "Не удалось удалить из очереди"
+                refreshInbox()
+            }
+        }
+    }
+
+    suspend fun sessionDiff(id: String): List<FileDiff> = withContext(Dispatchers.IO) { api.sessionDiff(id) }
+
+    /**
+     * Revert the file changes produced by [messageID]: stage a revert (files included) and
+     * commit it in one go, then reload the transcript and session list.
+     */
+    fun revertFromMessage(messageID: String) {
+        val id = currentSessionId ?: return
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    api.stageRevert(id, messageID, files = true)
+                    api.commitRevert(id)
+                }
+                notice = "Правки отменены"
+                scheduleResync()
+                scheduleSessionsRefresh(400)
+            } catch (e: Exception) {
+                runCatching { withContext(Dispatchers.IO) { api.clearRevert(id) } }
+                notice = e.message ?: "Не удалось отменить правки"
+            }
+        }
+    }
+
+    fun clearRevert() {
+        val id = currentSessionId ?: return
+        viewModelScope.launch {
+            runCatching { withContext(Dispatchers.IO) { api.clearRevert(id) } }
+        }
+    }
+
+    fun loadSavedPermissions() {
+        if (savedPermissionsLoading) return
+        savedPermissionsLoading = true
+        viewModelScope.launch {
+            try {
+                savedPermissions = withContext(Dispatchers.IO) { api.listSavedPermissions() }
+            } catch (e: Exception) {
+                notice = e.message ?: "Не удалось загрузить разрешения"
+            } finally {
+                savedPermissionsLoading = false
+            }
+        }
+    }
+
+    fun deleteSavedPermission(id: String) {
+        val backup = savedPermissions
+        savedPermissions = savedPermissions.filter { it.id != id }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.deleteSavedPermission(id) }
+                notice = "Разрешение отозвано"
+            } catch (e: Exception) {
+                savedPermissions = backup
+                notice = e.message ?: "Не удалось отозвать разрешение"
+            }
+        }
+    }
+
+    var transcribing by mutableStateOf(false)
+        private set
+    var speakingText by mutableStateOf<String?>(null)
+        private set
+    private var speechPlayer: android.media.MediaPlayer? = null
+
+    fun stopSpeak() {
+        runCatching { speechPlayer?.stop() }
+        runCatching { speechPlayer?.release() }
+        speechPlayer = null
+        speakingText = null
+    }
+
+    /** Read the assistant reply aloud via POST /api/experimental/generate/speech; second tap stops it. */
+    fun toggleSpeak(text: String) {
+        if (speakingText == text) {
+            stopSpeak()
+            return
+        }
+        if (text.isBlank()) return
+        val model = currentSession?.model ?: defaultModel?.let { ModelRef(it.modelID, it.providerID) }
+        if (model == null) {
+            notice = "Сначала выберите модель"
+            return
+        }
+        stopSpeak()
+        speakingText = text
+        viewModelScope.launch {
+            try {
+                val bytes = withContext(Dispatchers.IO) { api.speech(model, text.take(4000)) }
+                if (bytes.isEmpty()) throw IllegalStateException("Сервер вернул пустое аудио")
+                val f = java.io.File(appContext.cacheDir, "tts_reply.mp3")
+                withContext(Dispatchers.IO) { f.writeBytes(bytes) }
+                if (speakingText != text) return@launch
+                val mp = android.media.MediaPlayer()
+                mp.setDataSource(f.absolutePath)
+                mp.setOnCompletionListener { done ->
+                    if (speechPlayer === done) speechPlayer = null
+                    if (speakingText == text) speakingText = null
+                    runCatching { done.release() }
+                }
+                mp.setOnErrorListener { err, _, _ ->
+                    if (speechPlayer === err) speechPlayer = null
+                    if (speakingText == text) speakingText = null
+                    runCatching { err.release() }
+                    true
+                }
+                mp.prepare()
+                mp.start()
+                speechPlayer = mp
+            } catch (e: Exception) {
+                if (speakingText == text) speakingText = null
+                val raw = e.message ?: ""
+                notice = when {
+                    raw.contains("UnsupportedModelError", true) || raw.contains("speech", true) || raw.contains("tts", true) ->
+                        "Нужна модель с поддержкой озвучки речи (TTS)"
+                    else -> raw.ifBlank { "Не удалось озвучить ответ" }
+                }
+            }
+        }
+    }
+
+    /** Save a base64 attachment into the project folder via fs/write (binary-safe). */
+    fun saveAttachmentToProject(rootDir: String, relPath: String, base64: String) {
+        if (relPath.isBlank()) {
+            notice = "Укажите путь в проекте"
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val bytes = withContext(Dispatchers.IO) { android.util.Base64.decode(base64, android.util.Base64.DEFAULT) }
+                withContext(Dispatchers.IO) { api.fsWriteBytes(rootDir.ifBlank { null }, relPath.trim(), bytes) }
+                notice = "Сохранено в проект: ${relPath.trim()}"
+            } catch (e: Exception) {
+                notice = e.message ?: "Не удалось сохранить вложение в проект"
+            }
+        }
+    }
+
+    /** Send the same user message again as a new turn. */
+    fun resendMessage(msg: UiMessage) {
+        val atts = msg.files.map { f -> UiAttachment(f.name ?: "file", f.mime ?: "application/octet-stream", f.data ?: "") }
+            .filter { it.base64.isNotBlank() }
+        if (msg.text.isBlank() && atts.isEmpty()) return
+        sendMessage(msg.text, atts)
+    }
+
+    /**
+     * Edit a user message: revert the session to just before it (stage + commit without touching
+     * project files), drop the local tail and send the edited text with the same attachments.
+     */
+    fun editAndResend(messageID: String, newText: String) {
+        val id = currentSessionId ?: return
+        val original = messages.firstOrNull { it.id == messageID } ?: return
+        val atts = original.files.map { f -> UiAttachment(f.name ?: "file", f.mime ?: "application/octet-stream", f.data ?: "") }
+            .filter { it.base64.isNotBlank() }
+        if (newText.isBlank() && atts.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    api.stageRevert(id, messageID, files = false)
+                    api.commitRevert(id)
+                }
+                val idx = messages.indexOfFirst { it.id == messageID }
+                if (idx >= 0) messages = messages.take(idx)
+                runError = null
+                chatError = null
+                scheduleResync()
+                scheduleSessionsRefresh(400)
+                sendMessage(newText.trim(), atts)
+            } catch (e: Exception) {
+                runCatching { withContext(Dispatchers.IO) { api.clearRevert(id) } }
+                notice = e.message ?: "Не удалось изменить сообщение"
+            }
+        }
+    }
+
+    /**
+     * Reset the session to before [messageID]: revert staged and committed (with or without
+     * reverting file changes), drop the local tail and resync with the server.
+     */
+    fun resetToMessage(messageID: String, revertFiles: Boolean) {
+        val id = currentSessionId ?: return
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    api.stageRevert(id, messageID, files = revertFiles)
+                    api.commitRevert(id)
+                }
+                val idx = messages.indexOfFirst { it.id == messageID }
+                if (idx >= 0) messages = messages.take(idx)
+                runError = null
+                chatError = null
+                notice = "Сессия сброшена до этого момента"
+                scheduleResync()
+                scheduleSessionsRefresh(400)
+            } catch (e: Exception) {
+                runCatching { withContext(Dispatchers.IO) { api.clearRevert(id) } }
+                notice = e.message ?: "Не удалось сбросить сессию"
+            }
+        }
+    }
+
+    /** Export the open session as a JSON file and offer the system share sheet. */
+    fun exportSession(sessionId: String) {
+        viewModelScope.launch {
+            try {
+                val json = withContext(Dispatchers.IO) { api.exportSession(sessionId) }
+                val f = java.io.File(appContext.cacheDir, "opencode-session-${sessionId.take(12)}.json")
+                withContext(Dispatchers.IO) { f.writeText(json) }
+                pro.opencode.mobile.util.shareCachedFile(appContext, f, "application/json", "Экспорт сессии")
+            } catch (e: Exception) {
+                notice = e.message ?: "Не удалось экспортировать сессию"
+            }
+        }
+    }
+
+    /**
+     * Voice input: transcribe the recorded file with the selected provider and return the
+     * recognized text (or null). OpenCode uses the session's audio-capable model; DeepSeek
+     * and Google receive a local 16 kHz mono WAV, and all provider errors become friendly notices.
+     */
+    fun transcribeAudio(audioPath: String, mime: String, onResult: (String?) -> Unit) {
+        if (transcribing) return
+        val provider = pro.opencode.mobile.data.VoiceProviders.normalize(voiceProvider)
+        val model = currentSession?.model ?: defaultModel?.let { ModelRef(it.modelID, it.providerID) }
+        if (provider == pro.opencode.mobile.data.VoiceProviders.OPENCODE && model == null) {
+            notice = "Сначала выберите модель"
+            runCatching { java.io.File(audioPath).delete() }
+            onResult(null)
+            return
+        }
+        if (provider == pro.opencode.mobile.data.VoiceProviders.DEEPSEEK && deepseekApiKey.isBlank()) {
+            notice = "Укажите API-ключ DeepSeek в настройках: Чат → Распознавание речи"
+            runCatching { java.io.File(audioPath).delete() }
+            onResult(null)
+            return
+        }
+        if (provider == pro.opencode.mobile.data.VoiceProviders.GOOGLE && googleApiKey.isBlank()) {
+            notice = "Укажите API-ключ Google в настройках: Чат → Распознавание речи"
+            runCatching { java.io.File(audioPath).delete() }
+            onResult(null)
+            return
+        }
+        transcribing = true
+        viewModelScope.launch {
+            try {
+                val text = withContext(Dispatchers.IO) {
+                    when (provider) {
+                        pro.opencode.mobile.data.VoiceProviders.DEEPSEEK -> {
+                            val wav = pro.opencode.mobile.data.AudioDecoder.decodeToWav16k(audioPath)
+                                ?: throw IOException("Не удалось подготовить аудио для DeepSeek")
+                            if (wav.bytes.size > pro.opencode.mobile.data.DEEPSEEK_ASR_MAX_BYTES)
+                                throw IOException("Запись больше 8 МБ — сократите её")
+                            api.transcribeDeepSeek(deepseekApiKey, wav.bytes)
+                        }
+                        pro.opencode.mobile.data.VoiceProviders.GOOGLE -> {
+                            val wav = pro.opencode.mobile.data.AudioDecoder.decodeToWav16k(audioPath)
+                                ?: throw IOException("Не удалось подготовить аудио для Google Speech")
+                            api.transcribeGoogle(googleApiKey, googleSpeechLanguage, wav.bytes, wav.sampleRate)
+                        }
+                        else -> {
+                            val bytes = java.io.File(audioPath).readBytes()
+                            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                            api.transcribe(model!!, b64, mime)
+                        }
+                    }
+                }
+                if (text.isBlank()) notice = "Речь не распознана"
+                onResult(text.ifBlank { null })
+            } catch (e: Exception) {
+                val raw = e.message ?: ""
+                notice = when {
+                    provider == pro.opencode.mobile.data.VoiceProviders.OPENCODE &&
+                        (raw.contains("transcription", true) || raw.contains("audio input", true)) ->
+                        "Нужна модель с поддержкой расшифровки речи (сейчас выбрана обычная чат-модель)"
+                    else -> raw.ifBlank { "Не удалось распознать речь" }
+                }
+                onResult(null)
+            } finally {
+                transcribing = false
+                runCatching { java.io.File(audioPath).delete() }
+            }
+        }
+    }
+
+    // ---- drafts ------------------------------------------------------------
+
+    fun draftFor(sessionId: String): String = settings.draft(sessionId)
+
+    fun saveDraft(sessionId: String, text: String) {
+        settings.setDraft(sessionId, text)
+    }
+
+    // ---- settings-backed additions -----------------------------------------
+
+    fun changeNotificationsEnabled(v: Boolean) {
+        notificationsEnabled = v
+        settings.notificationsEnabled = v
+    }
+
+    fun changeBackgroundWorkMinutes(v: Int) {
+        backgroundWorkMinutes = v
+        settings.backgroundWorkMinutes = v
+    }
+
+    fun changeBackgroundSyncChat(v: Boolean) {
+        backgroundSyncChat = v
+        settings.backgroundSyncChat = v
+    }
+
+    fun changeHideEmptyProjects(v: Boolean) {
+        hideEmptyProjects = v
+        settings.hideEmptyProjects = v
+    }
+
+    fun toggleFavoriteProject(id: String) {
+        favoriteProjects = if (favoriteProjects.contains(id)) favoriteProjects - id else favoriteProjects + id
+        settings.favoriteProjects = favoriteProjects
+    }
+
+    fun setAppForeground(v: Boolean) {
+        val was = appInForeground
+        appInForeground = v
+        foregroundFlag = v
+        if (!v) {
+            // Nothing UI-driven should keep hitting the network or recomposing while hidden.
+            sessionsRefreshJob?.cancel()
+            resyncJob?.cancel()
+            mcpPollJob?.cancel()
+            backgroundCatchupJob?.cancel()
+            clearPendingDeltas()
+            streamIndex.clear()
+            // Idle in background: close SSE so server heartbeats don't wake the radio.
+            // If a session is still running we keep SSE to deliver finish/permission/form notifications.
+            if (activeSessions.isEmpty()) {
+                ssePaused = true
+                sseJob?.cancel()
+                sseJob = null
+            }
+        }
+        if (v && !was && configured) {
+            backgroundCatchupJob?.cancel()
+            if (ssePaused || sseJob?.isActive != true) startSse()
+            scheduleResync()
+        }
+    }
+
+    /**
+     * In background keep the connection only while some session is actually running.
+     * Once everything is idle the SSE stream is closed (no heartbeat traffic) and reopened
+     * together with a full resync when the app returns to the foreground.
+     */
+    private fun pauseSseIfIdleInBackground() {
+        if (appInForeground || ssePaused || activeSessions.isNotEmpty()) return
+        ssePaused = true
+        viewModelScope.launch {
+            delay(300)
+            if (!appInForeground && activeSessions.isEmpty()) {
+                sseJob?.cancel()
+                sseJob = null
+            }
+        }
+    }
+
+    fun isModelHidden(model: ModelInfo): Boolean = model.key in hiddenModels
+
+    // Explicit expand/collapse choices for chat blocks survive lazy-list recycling,
+    // scrolling and switching between sessions; only the user collapses them back.
+    private val chatExpanded = mutableStateMapOf<String, Boolean>()
+
+    fun isChatNodeExpanded(key: String, default: Boolean = false): Boolean = chatExpanded[key] ?: default
+
+    fun toggleChatNodeExpanded(key: String, default: Boolean = false) {
+        chatExpanded[key] = !(chatExpanded[key] ?: default)
+    }
+
+    /** Models offered in model pickers (respects the user's hidden list). */
+    fun pickerModels(): List<ModelInfo> = visibleModels(models, hiddenModels)
+
+    fun setModelHidden(providerID: String, modelID: String, hidden: Boolean) {
+        val key = "$providerID/$modelID"
+        hiddenModels = if (hidden) hiddenModels + key else hiddenModels - key
+        settings.hiddenModels = hiddenModels
+        if (hidden && lastModel?.providerID == providerID && lastModel?.id == modelID) {
+            lastModel = null
+            settings.lastModel = null
+        }
+    }
+
+    /**
+     * Post a session-finish notification unless the user is looking at that exact chat
+     * in the foreground. Subagent child sessions never notify (the parent does).
+     */
+    private fun notifySessionFinished(sessionId: String, failed: Boolean, errorText: String? = null) {
+        if (!notificationsEnabled || sessionId.isBlank()) return
+        if (appInForeground && currentSessionId == sessionId) return
+        val known = sessions.firstOrNull { it.id == sessionId } ?: currentSession?.takeIf { it.id == sessionId }
+        if (known != null) {
+            if (known.parentID != null) return
+            showFinishedNotification(known, failed, errorText)
+            return
+        }
+        viewModelScope.launch {
+            val fetched = withContext(Dispatchers.IO) { runCatching { api.getSession(sessionId) }.getOrNull() }
+            if (fetched?.parentID != null) return@launch
+            if (!notificationsEnabled) return@launch
+            if (appInForeground && currentSessionId == sessionId) return@launch
+            showFinishedNotification(fetched, failed, errorText, sessionId)
+        }
+    }
+
+    private fun showFinishedNotification(
+        session: SessionInfo?,
+        failed: Boolean,
+        errorText: String?,
+        sessionId: String = session?.id.orEmpty(),
+    ) {
+        val sessionTitle = session?.displayTitle ?: "Сессия"
+        val project = session?.let { projectNameFor(it) }?.takeIf { it.isNotBlank() }
+        val title = buildString {
+            append(if (failed) "Ошибка" else "Готово")
+            if (project != null) append(" · $project")
+        }
+        val text = if (failed) {
+            if (errorText.isNullOrBlank()) "«$sessionTitle» — выполнение завершилось ошибкой"
+            else "«$sessionTitle»: $errorText"
+        } else {
+            "«$sessionTitle» — бот закончил работу"
+        }
+        val tag = (if (failed) "session_fail_" else "session_done_") + sessionId
+        pro.opencode.mobile.util.Notifier.show(appContext, title, text, tag, sessionId.takeIf { it.isNotBlank() })
+    }
+
+    /** Post a system notification when the app is in the background (or another chat is open). */
+    private fun notifyBackground(title: String, text: String, tag: String, sessionId: String? = null) {
+        if (!notificationsEnabled) return
+        if (appInForeground && (sessionId == null || currentSessionId == sessionId)) return
+        pro.opencode.mobile.util.Notifier.show(appContext, title, text, tag, sessionId)
+    }
+
+    /** Search cached session transcripts for [query] (case-insensitive); newest hits first. */
+    suspend fun searchMessages(query: String): List<MessageSearchHit> = withContext(Dispatchers.IO) {
+        val q = query.trim()
+        if (q.length < 2) return@withContext emptyList()
+        val out = ArrayList<MessageSearchHit>()
+        val titles = sessions.associate { it.id to it.displayTitle }
+        for (key in cache.keys("messages:")) {
+            val sid = key.removePrefix("messages:")
+            val raw = cache.get(key) ?: continue
+            val msgs = runCatching { parseMessages(JSONArray(raw)) }.getOrNull() ?: continue
+            val title = titles[sid] ?: (currentSession?.takeIf { it.id == sid }?.displayTitle) ?: sid
+            for (m in msgs) {
+                val body = when {
+                    m.text.isNotBlank() -> m.text
+                    m.content.isNotEmpty() -> m.content.joinToString("\n") { p ->
+                        when (p) {
+                            is ContentPart.Text -> p.text
+                            is ContentPart.Reasoning -> p.text
+                            is ContentPart.Tool -> p.output
+                        }
+                    }
+                    else -> ""
+                }
+                val idx = body.indexOf(q, ignoreCase = true)
+                if (idx < 0) continue
+                val start = (idx - 40).coerceAtLeast(0)
+                val end = (idx + q.length + 80).coerceAtMost(body.length)
+                val snippet = body.substring(start, end).replace(Regex("\\s+"), " ").trim()
+                out.add(MessageSearchHit(sid, title, m.id, snippet, m.created))
+                break // one hit per message
+            }
+        }
+        out.sortedByDescending { it.created }.take(40)
+    }
+
+    private fun startSse() {
+        sseJob?.cancel()
+        ssePaused = false
+        sseJob = viewModelScope.launch {
+            var backoff = 800L
+            while (isActive && configured) {
+                try {
+                    var received = false
+                    api.events { type -> foregroundFlag || isBackgroundEssential(type) }.collect { event ->
+                        if (!received) {
+                            received = true
+                            backoff = 800L
+                        }
+                        onEvent(event)
+                    }
+                } catch (e: Exception) {
+                    if (!isActive) break
+                    if (connection == ConnState.ONLINE) connection = ConnState.CONNECTING
+                }
+                if (!isActive || !configured) break
+                // In the background retry gently: no point waking the radio every second.
+                val wait = if (foregroundFlag) backoff else maxOf(backoff, 15_000L)
+                delay(wait)
+                backoff = if (foregroundFlag) {
+                    (backoff * 2).coerceAtMost(8_000L)
+                } else {
+                    (backoff * 2).coerceAtMost(300_000L)
+                }
+            }
+        }
+    }
+
+    // =======================================================================
+    // Loading lists
+    // =======================================================================
+
+    fun refreshAll() {
+        if (!configured) return
+        viewModelScope.launch {
+            dataRefreshing = true
+            try {
+                refreshSessionsInternal()
+                val dir = pickDefaultDir()
+                if (dir.isNotBlank()) ensureContext(dir, force = true)
+            } catch (e: Exception) {
+                onNetworkError(e)
+            } finally {
+                dataRefreshing = false
+            }
+        }
+    }
+
+    private fun pickDefaultDir(): String {
+        settings.lastDirectory.takeIf { it.isNotBlank() }?.let { return it }
+        val active = projects.maxByOrNull { maxOf(it.active, it.updated) }
+        return active?.canonical ?: sessions.firstOrNull()?.locationDir ?: ""
+    }
+
+    private suspend fun refreshSessionsInternal(light: Boolean = false) {
+        val page = withContext(Dispatchers.IO) { api.listSessions(limit = 200, parentID = "null", order = "desc") }
+        val active = runCatching { withContext(Dispatchers.IO) { api.getActiveSessions() } }.getOrDefault(activeSessions)
+        val projs = if (light) projects else runCatching { withContext(Dispatchers.IO) { api.listProjects() } }.getOrDefault(projects)
+        val root = page.data.filter { it.parentID == null }
+        sessions = root
+        projects = projs
+        activeSessions = active
+        cache.put("sessions", root.sessionsToJson())
+        cache.put("projects", projs.projectsToJson())
+        cache.put("active", JSONArray(active.toList()).toString())
+        currentSession?.let { cur -> sessions.firstOrNull { it.id == cur.id }?.let { currentSession = it } }
+        if (connection != ConnState.ONLINE) connection = ConnState.ONLINE
+    }
+
+    fun refreshSessionsOnly() {
+        if (!configured) return
+        viewModelScope.launch {
+            try {
+                refreshSessionsInternal()
+            } catch (e: Exception) {
+                onNetworkError(e)
+            }
+        }
+    }
+
+    private fun scheduleSessionsRefresh(delayMs: Long = 700) {
+        sessionsRefreshJob?.cancel()
+        if (!appInForeground) return
+        sessionsRefreshJob = viewModelScope.launch {
+            delay(delayMs)
+            if (!configured || !appInForeground) return@launch
+            runCatching { refreshSessionsInternal() }.onFailure { onNetworkError(it) }
+        }
+    }
+
+    /**
+     * One coalesced catch-up fetch after a session finishes while the app is in background
+     * (only when "Обновлять чат в фоне" is enabled). Deltas are never processed in background,
+     * so this replaces dozens of per-event requests with a single light refresh.
+     */
+    private fun scheduleBackgroundCatchup() {
+        if (appInForeground || !configured || !backgroundSyncChat) return
+        if (backgroundCatchupJob?.isActive == true) return
+        backgroundCatchupJob = viewModelScope.launch {
+            delay(3000)
+            if (appInForeground || !configured) return@launch
+            runCatching { refreshSessionsInternal(light = true) }.onFailure { onNetworkError(it) }
+            val id = currentSessionId ?: return@launch
+            if (!appInForeground) {
+                runCatching { refreshMessagesInternal(id) }.onFailure { onNetworkError(it) }
+                runCatching { loadUsageInternal(id) }
+            }
+        }
+    }
+
+    private fun scheduleResync() {
+        resyncJob?.cancel()
+        if (!appInForeground) return
+        resyncJob = viewModelScope.launch {
+            delay(350)
+            if (!configured || !appInForeground) return@launch
+            runCatching { refreshSessionsInternal() }.onFailure { onNetworkError(it) }
+            val id = currentSessionId ?: return@launch
+            runCatching {
+                refreshMessagesInternal(id)
+                loadUsageInternal(id)
+                val dir = currentSession?.locationDir ?: ""
+                val perms = withContext(Dispatchers.IO) { api.listPermissions(dir.ifBlank { null }) }
+                if (currentSessionId == id) permissions = perms.filter { it.sessionID == id }
+                refreshFormsAndInbox(id)
+            }
+        }
+    }
+
+    /** Reload pending agent forms and the inbox queue of the open session. */
+    private suspend fun refreshFormsAndInbox(id: String) {
+        val f = runCatching { withContext(Dispatchers.IO) { api.listForms(id) } }.getOrNull()
+        val ib = runCatching { withContext(Dispatchers.IO) { api.listInbox(id) } }.getOrNull()
+        if (currentSessionId == id) {
+            if (f != null) forms = f
+            if (ib != null) inbox = ib
+        }
+    }
+
+    private fun onNetworkError(e: Throwable) {
+        if (e is IOException || e is ApiException) {
+            if (connection == ConnState.ONLINE) {
+                connection = ConnState.OFFLINE
+                connectionError = e.message
+            }
+        }
+    }
+
+    fun ensureContext(dir: String, force: Boolean = false) {
+        // Display plugins are enabled per project and live only on the phone.
+        refreshPluginsFor(dir, currentSession?.projectID)
+        if (!force && lastContextDir == dir && models.isNotEmpty()) return
+        contextLoadJob?.cancel()
+        lastContextDir = dir
+        val keyDir = dir.ifBlank { "default" }
+        if (!force) {
+            cache.get("models:$keyDir")?.let { if (it.isNotBlank()) models = parseCachedModels(it) }
+            cache.get("agents:$keyDir")?.let { if (it.isNotBlank()) agents = parseCachedAgents(it) }
+            cache.get("skills:$keyDir")?.let { if (it.isNotBlank()) skills = parseCachedSkills(it) }
+            cache.get("commands:$keyDir")?.let { if (it.isNotBlank()) commands = parseCachedCommands(it) }
+        }
+        contextLoadJob = viewModelScope.launch {
+            try {
+                val m = withContext(Dispatchers.IO) { api.listModels(dir.ifBlank { null }) }
+                val a = withContext(Dispatchers.IO) { api.listAgents(dir.ifBlank { null }) }
+                val d = runCatching { withContext(Dispatchers.IO) { api.getDefaultModel(dir.ifBlank { null }) } }.getOrNull()
+                val sk = runCatching { withContext(Dispatchers.IO) { api.listSkills(dir.ifBlank { null }) } }.getOrNull()
+                val cm = runCatching { withContext(Dispatchers.IO) { api.listCommands(dir.ifBlank { null }) } }.getOrNull()
+                if (lastContextDir != dir) return@launch
+                models = m
+                agents = a
+                if (sk != null) skills = sk
+                if (cm != null) commands = cm
+                if (d != null) defaultModel = d
+                modelsDir = dir
+                cache.put("models:$keyDir", m.modelsToJson())
+                cache.put("agents:$keyDir", a.agentsToJson())
+                sk?.let { cache.put("skills:$keyDir", it.skillsToJson()) }
+                cm?.let { cache.put("commands:$keyDir", it.commandsToJson()) }
+                d?.let { cache.put("default_model:$keyDir", it.toJson().toString()) }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    // =======================================================================
+    // Display plugins (phone-only): installed globally in the app, enabled per project
+    // =======================================================================
+
+    private fun projectKey(dir: String, projectID: String?): String =
+        projectID?.takeIf { it.isNotBlank() } ?: "dir:${dir.replace('\\', '/').trimEnd('/').lowercase()}"
+
+    private fun refreshPluginsFor(dir: String, projectID: String?) {
+        val key = projectKey(dir, projectID)
+        pluginsProjectKey = key
+        val enabled = settings.pluginsEnabled(key)
+        plugins = installedPlugins.filter { it.id in enabled }
+    }
+
+    /** Recompute enabled plugins after install/remove/toggle (uses the last opened project). */
+    private fun reapplyPlugins() {
+        val key = pluginsProjectKey
+        if (key.isEmpty()) return
+        val enabled = settings.pluginsEnabled(key)
+        plugins = installedPlugins.filter { it.id in enabled }
+    }
+
+    /** Enabled plugin ids for one project (key = projectID, or "dir:<directory>" when no project). */
+    fun enabledPluginsFor(key: String): Set<String> = settings.pluginsEnabled(key)
+
+    /**
+     * Install (or replace) a plugin from JSON into the app (globally, for all projects).
+     * When [enableForProjectKey] is given, the plugin is also enabled for that project.
+     * Returns an error message or null on success.
+     */
+    fun installPluginFor(enableForProjectKey: String?, json: String): String? {
+        return try {
+            val plugin = pluginStore.install(json)
+            installedPlugins = pluginStore.list()
+            if (!enableForProjectKey.isNullOrBlank()) {
+                settings.setPluginsEnabled(enableForProjectKey, settings.pluginsEnabled(enableForProjectKey) + plugin.id)
+            }
+            if (enableForProjectKey == pluginsProjectKey) reapplyPlugins()
+            null
+        } catch (e: Exception) {
+            e.message ?: "Не удалось установить плагин"
+        }
+    }
+
+    /** Enable or disable an installed plugin for one specific project. */
+    fun setPluginEnabledFor(projectKey: String, id: String, enabled: Boolean) {
+        if (projectKey.isBlank()) return
+        val cur = settings.pluginsEnabled(projectKey)
+        settings.setPluginsEnabled(projectKey, if (enabled) cur + id else cur - id)
+        if (projectKey == pluginsProjectKey) reapplyPlugins()
+    }
+
+    /** Remove an installed plugin from the phone (it disappears from every project). */
+    fun removePlugin(id: String) {
+        pluginStore.remove(id)
+        installedPlugins = pluginStore.list()
+        settings.removePluginFromAllProjects(id)
+        reapplyPlugins()
+    }
+
+    // =======================================================================
+    // Session actions
+    // =======================================================================
+
+    /** Parent sessions to return to when the user backs out of a subagent chat. */
+    private var sessionBackStack: List<String> = emptyList()
+
+    fun openSession(id: String) {
+        if (currentSessionId == id) return
+        sessionBackStack = emptyList()
+        openSessionInternal(id, null)
+    }
+
+    /**
+     * Opens a subagent's child session in the same chat screen; Back returns to the parent.
+     * The child is resolved against the server first (some old subagent tool calls carry a
+     * stale or deleted sessionID), with a fallback lookup among the parent's children.
+     */
+    fun openSubagentSession(id: String, hint: SessionInfo? = null) {
+        val clean = id.trim()
+        if (clean.isEmpty() || currentSessionId == clean) return
+        val parentAtClick = currentSession
+        viewModelScope.launch {
+            val fresh = withContext(Dispatchers.IO) { runCatching { api.getSession(clean) }.getOrNull() }
+            var target: SessionInfo? = fresh
+            if (target == null) {
+                val parentId = hint?.parentID ?: parentAtClick?.id
+                if (!parentId.isNullOrBlank()) {
+                    val children = withContext(Dispatchers.IO) {
+                        runCatching { api.listSessions(parentID = parentId, limit = 200) }.getOrNull()?.data.orEmpty()
+                    }
+                    target = children.firstOrNull { it.id == clean }
+                        ?: hint?.let { h ->
+                            val wanted = h.title.trim()
+                            children.firstOrNull { c ->
+                                wanted.isNotBlank() && (c.title.equals(wanted, true) || c.title.contains(wanted.take(24), true))
+                            } ?: children.firstOrNull { c -> wanted.isNotBlank() && c.agent == h.agent && c.title.contains(wanted.take(12), true) }
+                        }
+                }
+            }
+            if (target == null) {
+                notice = "Сессия субагента не найдена на сервере (ID: ${clean.take(24)}…). Возможно, она была удалена."
+                return@launch
+            }
+            if (currentSessionId == target.id) return@launch
+            // Subagent child sessions are opened in-place only: they must never be added to the
+            // root sessions list, otherwise they show up as project sessions and vanish together
+            // when the parent session is deleted (the server removes the whole subagent tree).
+            currentSessionId?.let { if (it != target.id) sessionBackStack = sessionBackStack + it }
+            openSessionInternal(target.id, target)
+        }
+    }
+
+    private fun openSessionInternal(id: String, hint: SessionInfo?) {
+        currentSessionId = id
+        chatError = null
+        runError = null
+        permissions = emptyList()
+        forms = emptyList()
+        inbox = emptyList()
+        usage = null
+        streamIndex.clear()
+        clearPendingDeltas()
+        val s = hint ?: sessions.firstOrNull { it.id == id }
+        currentSession = s
+        val cachedRaw = cache.get("messages:$id")
+        messages = if (cachedRaw != null) {
+            runCatching { parseMessages(JSONArray(cachedRaw)) }.getOrDefault(emptyList())
+        } else emptyList()
+        hasMoreOlder = false
+        olderCursor = null
+        messagesLoading = messages.isEmpty()
+        sending = false
+        val dir = s?.locationDir ?: ""
+        if (dir.isNotBlank()) ensureContext(dir)
+        viewModelScope.launch {
+            try {
+                runCatching {
+                    val fresh = withContext(Dispatchers.IO) { api.getSession(id) }
+                    if (currentSessionId == id) {
+                        currentSession = fresh
+                        if (fresh.locationDir.isNotBlank()) ensureContext(fresh.locationDir)
+                        sessions = sessions.map { if (it.id == id) fresh else it }
+                    }
+                }
+                refreshMessagesInternal(id)
+                loadUsageInternal(id)
+                val perms = withContext(Dispatchers.IO) { api.listPermissions(dir.ifBlank { null }) }
+                if (currentSessionId == id) permissions = perms.filter { it.sessionID == id }
+                refreshFormsAndInbox(id)
+            } catch (e: Exception) {
+                if (currentSessionId == id) {
+                    messagesLoading = false
+                    chatError = e.message ?: "Не удалось загрузить сообщения"
+                }
+                onNetworkError(e)
+            }
+        }
+    }
+
+    fun closeChat() {
+        val prev = sessionBackStack.lastOrNull()
+        if (prev != null) {
+            sessionBackStack = sessionBackStack.dropLast(1)
+            openSessionInternal(prev, null)
+            return
+        }
+        currentSessionId = null
+        currentSession = null
+        messages = emptyList()
+        permissions = emptyList()
+        forms = emptyList()
+        inbox = emptyList()
+        usage = null
+        chatError = null
+        runError = null
+        streamIndex.clear()
+        clearPendingDeltas()
+    }
+
+    /**
+     * Fetches enough newest-first pages to cover at least [targetUserMessages] user turns
+     * (and everything between them), starting from [startCursor].
+     * Returns raw messages in newest-first order plus the cursor for the next older page.
+     */
+    private suspend fun fetchRecentMessages(
+        id: String,
+        startCursor: String?,
+        targetUserMessages: Int = 10,
+        maxPages: Int = 12,
+    ): Pair<List<JSONObject>, String?> {
+        val raw = ArrayList<JSONObject>()
+        var cursor = startCursor
+        var users = 0
+        var pages = 0
+        var next: String? = null
+        do {
+            val page = withContext(Dispatchers.IO) {
+                api.getMessages(id, limit = 50, cursor = cursor, order = "desc")
+            }
+            raw.addAll(page.data)
+            users += page.data.count {
+                it.optString("type") == "user" &&
+                    !it.optString("text").trimStart().startsWith("<background-result")
+            }
+            next = page.nextCursor
+            cursor = next
+            pages++
+        } while (cursor != null && users < targetUserMessages && pages < maxPages)
+        return raw to next
+    }
+
+    private suspend fun refreshMessagesInternal(id: String) {
+        val (raw, next) = fetchRecentMessages(id, startCursor = null, targetUserMessages = 10)
+        if (currentSessionId != id) return
+        val asc = raw.reversed()
+        val parsed = asc.map { parseMessage(it) }
+        messages = parsed
+        // Latest pages are requested newest-first, so older messages are behind cursor.next.
+        hasMoreOlder = next != null
+        olderCursor = next
+        messagesLoading = false
+        chatError = null
+        streamIndex.clear()
+        clearPendingDeltas()
+        val rawArr = JSONArray()
+        asc.forEach { rawArr.put(it) }
+        cache.put("messages:$id", rawArr.toString())
+        cacheBytes = cache.approximateBytes()
+    }
+
+    fun loadOlder() {
+        val id = currentSessionId ?: return
+        val cursor = olderCursor ?: return
+        if (loadingOlder) return
+        loadingOlder = true
+        viewModelScope.launch {
+            try {
+                val (raw, next) = fetchRecentMessages(id, startCursor = cursor, targetUserMessages = 10)
+                if (currentSessionId != id) return@launch
+                val older = raw.reversed().map { parseMessage(it) }
+                messages = older + messages
+                olderCursor = next
+                hasMoreOlder = next != null
+            } catch (e: Exception) {
+                notice = e.message ?: "Не удалось загрузить историю"
+            } finally {
+                loadingOlder = false
+            }
+        }
+    }
+
+    private suspend fun loadUsageInternal(id: String) {
+        val u = withContext(Dispatchers.IO) { api.getUsage(id) }
+        if (currentSessionId == id) usage = u
+    }
+
+    fun refreshCurrentChat() {
+        val id = currentSessionId ?: return
+        viewModelScope.launch {
+            try {
+                refreshMessagesInternal(id)
+                loadUsageInternal(id)
+            } catch (e: Exception) {
+                chatError = e.message
+                onNetworkError(e)
+            }
+        }
+    }
+
+    /** Default agent for a new chat: build when present, otherwise the first visible primary agent. */
+    fun defaultAgentId(): String? {
+        val primary = agents.filter { it.isPrimary && !it.hidden }
+        return primary.firstOrNull { it.id == "build" }?.id ?: primary.firstOrNull()?.id
+    }
+
+    /** Creates a session right away (project "+") without asking for a project or agent. */
+    fun createSessionQuick(dir: String, onDone: (Boolean) -> Unit = {}) {
+        createSession(dir, defaultAgentId(), null, onDone)
+    }
+
+    /** Remember the last model used on this server and persist it for future new chats. */
+    private fun rememberModel(model: ModelRef?) {
+        if (model == null || model.id.isBlank() || model.providerID.isBlank()) return
+        if (lastModel == model) return
+        lastModel = model
+        settings.lastModel = model
+    }
+
+    fun createSession(dir: String, agent: String?, model: ModelRef?, onDone: (Boolean) -> Unit = {}) {
+        if (dir.isBlank()) {
+            notice = "Сначала выберите проект"
+            onDone(false)
+            return
+        }
+        val effectiveModel = model ?: lastModel
+        viewModelScope.launch {
+            try {
+                val s = withContext(Dispatchers.IO) { api.createSession(dir, agent, effectiveModel) }
+                sessions = listOf(s) + sessions.filter { it.id != s.id }
+                cache.put("sessions", sessions.sessionsToJson())
+                settings.lastDirectory = dir
+                rememberModel(effectiveModel ?: s.model)
+                sessionBackStack = emptyList()
+                currentSessionId = s.id
+                currentSession = s
+                messages = emptyList()
+                permissions = emptyList()
+                forms = emptyList()
+                inbox = emptyList()
+                usage = null
+                chatError = null
+                runError = null
+                sending = false
+                messagesLoading = false
+                hasMoreOlder = false
+                olderCursor = null
+                streamIndex.clear()
+                clearPendingDeltas()
+                ensureContext(dir)
+                onDone(true)
+            } catch (e: Exception) {
+                notice = e.message ?: "Не удалось создать сессию"
+                onDone(false)
+            }
+        }
+    }
+
+    fun renameSession(id: String, title: String) {
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.updateSession(id, title = title) }
+                sessions = sessions.map { if (it.id == id) it.copy(title = title) else it }
+                if (currentSession?.id == id) currentSession = currentSession?.copy(title = title)
+                cache.put("sessions", sessions.sessionsToJson())
+            } catch (e: Exception) {
+                notice = e.message ?: "Не удалось переименовать"
+            }
+        }
+    }
+
+    /**
+     * Ask the server's default model for a short title for [sessionId], based on the conversation
+     * (loaded messages when available, otherwise the last page fetched from the server).
+     */
+    suspend fun suggestTitle(sessionId: String): String? {
+        val msgs: List<UiMessage> = if (currentSessionId == sessionId && messages.isNotEmpty()) {
+            messages
+        } else {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    api.getMessages(sessionId, limit = 40, order = "desc").data.reversed().map { parseMessage(it) }
+                }.getOrDefault(emptyList())
+            }
+        }
+        val userTexts = msgs.filter { it.type == "user" }.map { it.text }
+        val assistantTexts = msgs.filter { it.type == "assistant" }.flatMap { m ->
+            val parts = m.content.filterIsInstance<ContentPart.Text>().map { it.text }
+            if (parts.isNotEmpty()) parts else listOf(m.text)
+        }
+        if (userTexts.none { it.isNotBlank() } && assistantTexts.none { it.isNotBlank() }) return null
+        val prompt = pro.opencode.mobile.data.TitleGen.buildPrompt(userTexts, assistantTexts)
+        val raw = withContext(Dispatchers.IO) { api.generateText(prompt) }
+        return pro.opencode.mobile.data.TitleGen.cleanTitle(raw).ifBlank { null }
+    }
+
+    /** Session-level "accept decisions automatically": allow all tool permissions for this session only. */
+    fun setAutoApprove(id: String, enabled: Boolean) {
+        val prev = sessions.firstOrNull { it.id == id }?.autoApprove
+        sessions = sessions.map { if (it.id == id) it.copy(autoApprove = enabled) else it }
+        if (currentSession?.id == id) currentSession = currentSession?.copy(autoApprove = enabled)
+        cache.put("sessions", sessions.sessionsToJson())
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.updateSession(id, autoApprove = enabled) }
+                if (enabled) {
+                    // Nothing left to ask in this session; the server will auto-allow new requests.
+                    permissions = permissions.filter { it.sessionID != id }
+                }
+                scheduleSessionsRefresh(250)
+            } catch (e: Exception) {
+                sessions = sessions.map { if (it.id == id) it.copy(autoApprove = prev ?: false) else it }
+                if (currentSession?.id == id) currentSession = currentSession?.copy(autoApprove = prev ?: false)
+                cache.put("sessions", sessions.sessionsToJson())
+                notice = e.message ?: "Не удалось изменить авто-решения"
+            }
+        }
+    }
+
+    fun setArchived(id: String, archived: Boolean) {
+        val now = System.currentTimeMillis()
+        sessions = sessions.map { if (it.id == id) it.copy(archived = if (archived) now else null) else it }
+        cache.put("sessions", sessions.sessionsToJson())
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.updateSession(id, archived = archived) }
+                scheduleSessionsRefresh(300)
+            } catch (e: Exception) {
+                notice = e.message ?: "Не удалось изменить архив"
+                scheduleSessionsRefresh(100)
+            }
+        }
+    }
+
+    fun deleteSession(id: String) {
+        val backup = sessions
+        sessions = sessions.filter { it.id != id }
+        cache.put("sessions", sessions.sessionsToJson())
+        cache.remove("messages:$id")
+        if (currentSessionId == id) closeChat()
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.deleteSession(id) }
+            } catch (e: Exception) {
+                sessions = backup
+                cache.put("sessions", sessions.sessionsToJson())
+                notice = e.message ?: "Не удалось удалить сессию"
+            }
+        }
+    }
+
+    fun forkSession(id: String) {
+        viewModelScope.launch {
+            try {
+                val s = withContext(Dispatchers.IO) { api.forkSession(id) }
+                sessions = listOf(s) + sessions
+                cache.put("sessions", sessions.sessionsToJson())
+                openSession(s.id)
+                notice = "Создано ответвление сессии"
+            } catch (e: Exception) {
+                notice = e.message ?: "Не удалось создать ответвление"
+            }
+        }
+    }
+
+    fun compactSession(id: String) {
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.compactSession(id) }
+                notice = "Сжатие сессии запущено"
+            } catch (e: Exception) {
+                notice = e.message ?: "Не удалось сжать сессию"
+            }
+        }
+    }
+
+    // ---- cost estimation ---------------------------------------------------
+
+    /**
+     * Cost of one assistant/compaction message: the server-reported cost when present,
+     * otherwise an estimate from tokens × model prices (subscription providers report 0).
+     */
+    fun messageCost(msg: UiMessage, fallbackModel: ModelRef? = null): Double {
+        val actual = msg.cost ?: 0.0
+        if (actual > 0.0) return actual
+        return estimateCost(msg.tokens, modelInfo(msg.model ?: fallbackModel) ?: defaultModel)
+    }
+
+    /** Total session cost with the same fallback based on the session's accumulated tokens. */
+    fun sessionCost(session: SessionInfo): Double {
+        if (session.cost > 0.0) return session.cost
+        val model = modelInfo(session.model) ?: defaultModel
+        return estimateCost(session.tokens, model)
+    }
+
+    fun togglePin(id: String) {
+        pinned = if (pinned.contains(id)) pinned - id else pinned + id
+        settings.pinned = pinned
+    }
+
+    fun toggleFavoriteModel(providerID: String, modelID: String) {
+        val key = "$providerID/$modelID"
+        favorites = if (favorites.contains(key)) favorites - key else favorites + key
+        settings.favorites = favorites
+    }
+
+    fun toggleProjectCollapsed(projectId: String) {
+        collapsedProjects = if (collapsedProjects.contains(projectId)) collapsedProjects - projectId else collapsedProjects + projectId
+        settings.collapsedProjects = collapsedProjects
+    }
+
+    fun setModelForCurrent(model: ModelRef) {
+        val id = currentSessionId ?: return
+        val prev = currentSession?.model
+        currentSession = currentSession?.copy(model = model)
+        sessions = sessions.map { if (it.id == id) it.copy(model = model) else it }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.setModel(id, model) }
+                rememberModel(model)
+                cache.put("sessions", sessions.sessionsToJson())
+            } catch (e: Exception) {
+                currentSession = currentSession?.copy(model = prev)
+                sessions = sessions.map { if (it.id == id) it.copy(model = prev) else it }
+                notice = e.message ?: "Не удалось сменить модель"
+            }
+        }
+    }
+
+    fun setAgentForCurrent(agentId: String) {
+        val id = currentSessionId ?: return
+        val prev = currentSession?.agent
+        currentSession = currentSession?.copy(agent = agentId)
+        sessions = sessions.map { if (it.id == id) it.copy(agent = agentId) else it }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.setAgent(id, agentId) }
+                cache.put("sessions", sessions.sessionsToJson())
+            } catch (e: Exception) {
+                currentSession = currentSession?.copy(agent = prev)
+                notice = e.message ?: "Не удалось сменить агента"
+            }
+        }
+    }
+
+    // =======================================================================
+    // Sending / interrupting
+    // =======================================================================
+
+    fun sendMessage(text: String, attachments: List<UiAttachment> = emptyList(), whileRunning: Boolean = false) {
+        val id = currentSessionId ?: return
+        if (text.isBlank() && attachments.isEmpty()) return
+        if (sending) return
+        val usedModel = currentSession?.model
+        val steering = whileRunning || activeSessions.contains(id)
+        val now = System.currentTimeMillis()
+        val local = UiMessage(
+            id = "local_${now}",
+            type = "user",
+            created = now,
+            text = text,
+            files = attachments.map { pro.opencode.mobile.data.AttachmentInfo(it.name, it.mime, it.base64, null) },
+        )
+        // A correction sent mid-run goes straight to the server as a steer message and shows up
+        // in the inbox block until delivered; the transcript reconciles it when it lands.
+        if (!steering) messages = messages + local
+        runError = null
+        chatError = null
+        sending = true
+        viewModelScope.launch {
+            try {
+                val trimmed = text.trim()
+                val cmdMatch = if (attachments.isEmpty()) Regex("^/([A-Za-z0-9_.:-]+)(?:\\s+([\\s\\S]*))?$").matchEntire(trimmed) else null
+                val command = cmdMatch?.let { m -> commands.firstOrNull { it.name == m.groupValues[1] } }
+                if (command != null) {
+                    // Built-in / plugin command: run it through the dedicated endpoint, not as plain text.
+                    val args = cmdMatch.groupValues[2].trim()
+                    withContext(Dispatchers.IO) { api.runCommand(id, command.name, args) }
+                } else {
+                    val files = attachments.map { a ->
+                        JSONObject().apply {
+                            put("uri", "data:${a.mime};base64,${a.base64}")
+                            put("name", a.name)
+                        }
+                    }
+                    // @skill and @subagent mentions: record them as attachments with their offsets.
+                    val skillAtts = ArrayList<JSONObject>()
+                    val agentAtts = ArrayList<JSONObject>()
+                    Regex("@([\\p{L}\\p{N}_.-]+)").findAll(text).forEach { m ->
+                        val token = m.groupValues[1]
+                        val mention = JSONObject()
+                            .put("start", m.range.first)
+                            .put("end", m.range.last + 1)
+                            .put("text", m.value)
+                        val skill = skills.firstOrNull { it.id == token || it.name == token }
+                        if (skill != null) {
+                            skillAtts.add(JSONObject().put("id", skill.id).put("mention", mention))
+                        } else {
+                            val ag = agents.firstOrNull { it.id == token && !it.hidden }
+                            if (ag != null) agentAtts.add(JSONObject().put("name", ag.id).put("mention", mention))
+                        }
+                    }
+                    withContext(Dispatchers.IO) {
+                        api.sendPrompt(
+                            id, text, files,
+                            delivery = if (steering) "steer" else null,
+                            agents = agentAtts, skills = skillAtts,
+                        )
+                    }
+                }
+                sending = false
+                rememberModel(usedModel)
+                activeSessions = activeSessions + id
+                scheduleSessionsRefresh(1200)
+                if (steering) {
+                    refreshFormsAndInbox(id)
+                    scheduleChatReconcile(id, 350)
+                }
+            } catch (e: Exception) {
+                // Keep the failed message in the transcript with an inline error and a retry button.
+                sending = false
+                val err = e.message ?: "Не удалось отправить сообщение"
+                if (steering) {
+                    notice = err
+                } else {
+                    messages = messages.map { if (it.id == local.id) it.copy(localError = err) else it }
+                }
+            }
+        }
+    }
+
+    /** Switch to a saved server profile (re-tests the saved URL/password and reconnects). */
+    fun switchProfile(id: String) {
+        val p = serverProfiles.firstOrNull { it.id == id } ?: return
+        val prevConnection = connection
+        connection = ConnState.CONNECTING
+        connectionError = null
+        viewModelScope.launch {
+            val res = testConnection(p.url, p.password)
+            res.onSuccess { info -> activateProfile(p, info) }
+            res.onFailure {
+                connection = prevConnection
+                notice = "Профиль «${p.name}»: " + (it.message ?: "сервер недоступен")
+            }
+        }
+    }
+
+    fun deleteProfile(id: String) {
+        val wasActive = activeProfileId == id
+        serverProfiles = serverProfiles.filter { it.id != id }
+        settings.serverProfiles = serverProfiles
+        if (wasActive) {
+            activeProfileId = ""
+            settings.activeProfileId = ""
+            val next = serverProfiles.firstOrNull()
+            if (next != null) switchProfile(next.id) else disconnectServer()
+        }
+    }
+
+    /** Remove a failed local message from the transcript. */
+    fun dismissFailedMessage(localId: String) {
+        messages = messages.filter { it.id != localId }
+    }
+
+    /** Resend a failed local message (text + its attachments). */
+    fun retryMessage(msg: UiMessage) {
+        if (msg.localError == null) return
+        val atts = msg.files.map { f ->
+            UiAttachment(f.name ?: "file", f.mime ?: "application/octet-stream", f.data ?: "")
+        }.filter { it.base64.isNotBlank() }
+        messages = messages.filter { it.id != msg.id }
+        sendMessage(msg.text, atts)
+    }
+
+    fun stopCurrent() {
+        val id = currentSessionId ?: return
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.interrupt(id) }
+                activeSessions = activeSessions - id
+            } catch (e: Exception) {
+                notice = e.message ?: "Не удалось остановить"
+            }
+        }
+    }
+
+    fun replyPermission(request: PermissionRequestInfo, decision: String) {
+        permissions = permissions.filter { it.id != request.id }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.replyPermission(request.sessionID, request.id, decision) }
+            } catch (e: Exception) {
+                notice = e.message ?: "Не удалось отправить разрешение"
+            }
+        }
+    }
+
+    // =======================================================================
+    // MCP
+    // =======================================================================
+
+    fun openMcp(dir: String? = null) {
+        val target = dir ?: mcpDir.ifBlank { pickDefaultDir() }
+        if (target != mcpDir) {
+            mcpDir = target
+            mcpServers = cache.get("mcp:${target.ifBlank { "default" }}")?.let { parseCachedMcp(it) } ?: emptyList()
+            mcpError = null
+        }
+        refreshMcp()
+    }
+
+    fun changeMcpDir(dir: String) {
+        if (dir == mcpDir) return
+        mcpDir = dir
+        mcpServers = cache.get("mcp:${dir.ifBlank { "default" }}")?.let { parseCachedMcp(it) } ?: emptyList()
+        mcpError = null
+        refreshMcp()
+    }
+
+    fun refreshMcp() {
+        val dir = mcpDir
+        viewModelScope.launch {
+            mcpLoading = true
+            mcpError = null
+            try {
+                val list = withContext(Dispatchers.IO) { api.listMcp(dir.ifBlank { null }) }
+                if (mcpDir == dir) {
+                    mcpServers = list
+                    cache.put("mcp:${dir.ifBlank { "default" }}", list.mcpToJson())
+                }
+            } catch (e: Exception) {
+                if (mcpDir == dir) mcpError = e.message ?: "Не удалось загрузить MCP"
+            } finally {
+                if (mcpDir == dir) mcpLoading = false
+            }
+        }
+    }
+
+    fun toggleMcp(server: McpServer, enable: Boolean) {
+        val dir = mcpDir
+        val name = server.name
+        mcpBusy = mcpBusy + name
+        mcpError = null
+        mcpServers = mcpServers.map {
+            if (it.name == name) it.copy(status = "pending", error = null) else it
+        }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    if (enable) api.mcpConnect(name, dir.ifBlank { null }) else api.mcpDisconnect(name, dir.ifBlank { null })
+                }
+                // The server connects/disconnects asynchronously; poll a few times to reflect the final state.
+                for (delayMs in listOf(350L, 900L, 1800L, 3000L)) {
+                    delay(delayMs)
+                    val list = runCatching { withContext(Dispatchers.IO) { api.listMcp(dir.ifBlank { null }) } }.getOrNull() ?: continue
+                    if (mcpDir == dir) {
+                        mcpServers = list
+                        cache.put("mcp:${dir.ifBlank { "default" }}", list.mcpToJson())
+                    }
+                    val cur = list.firstOrNull { it.name == name }
+                    if (cur != null && cur.status != "pending") break
+                }
+            } catch (e: Exception) {
+                mcpError = e.message ?: "Ошибка переключения MCP"
+                runCatching {
+                    val list = withContext(Dispatchers.IO) { api.listMcp(dir.ifBlank { null }) }
+                    if (mcpDir == dir) mcpServers = list
+                }
+            } finally {
+                mcpBusy = mcpBusy - name
+            }
+        }
+    }
+
+    fun addMcpServer(name: String, config: JSONObject) {
+        val dir = mcpDir
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.mcpAdd(name, config, dir.ifBlank { null }) }
+                notice = "MCP-сервер «$name» добавлен"
+                refreshMcp()
+            } catch (e: Exception) {
+                mcpError = e.message ?: "Не удалось добавить MCP-сервер"
+            }
+        }
+    }
+
+    fun removeMcpServer(server: McpServer) {
+        val dir = mcpDir
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.mcpRemove(server.name, dir.ifBlank { null }) }
+                mcpServers = mcpServers.filter { it.name != server.name }
+                cache.put("mcp:${dir.ifBlank { "default" }}", mcpServers.mcpToJson())
+                notice = "MCP-сервер «${server.name}» удалён из конфигурации"
+            } catch (e: Exception) {
+                mcpError = e.message ?: "Не удалось удалить MCP-сервер"
+            }
+        }
+    }
+
+    // =======================================================================
+    // Chat images (user attachments are decoded in the UI; assistant markdown
+    // images and local files are loaded here, through the PC relay when local)
+    // =======================================================================
+
+    /**
+     * True when the server is reached through a public address (tunnel / internet) rather than a
+     * local/private one. Remote mode saves traffic: sent photos are re-encoded and viewed images
+     * are compressed on the PC before transfer; in local mode everything goes without re-encoding.
+     */
+    val networkRemote: Boolean
+        get() = LocalSites.isRemoteServer(settings.serverUrl)
+
+    private val imageCache = java.util.concurrent.ConcurrentHashMap<String, Bitmap>()
+    private val imageHttp: okhttp3.OkHttpClient = okhttp3.OkHttpClient.Builder()
+        .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(25, java.util.concurrent.TimeUnit.SECONDS)
+        .build()
+
+    fun cachedImage(src: String): Bitmap? = imageCache[src]
+
+    private fun directHttpBytes(url: String): ByteArray {
+        val req = okhttp3.Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 OCV2/2.0").build()
+        return imageHttp.newCall(req).execute().use { r -> if (r.isSuccessful) r.body?.bytes() ?: ByteArray(0) else ByteArray(0) }
+    }
+
+    /**
+     * Load an image for chat. [full] = false gives a preview: on a remote connection it is
+     * compressed on the PC first (less mobile traffic). [full] = true is used by the fullscreen
+     * viewer and always fetches the original quality.
+     */
+    suspend fun loadImage(src: String, full: Boolean = false): Bitmap? {
+        val s = src.trim()
+        if (s.isEmpty()) return null
+        val key = (if (full) "full|" else "preview|") + s
+        imageCache[key]?.let { return it }
+        val remote = networkRemote
+        val compressPreview = remote && !full
+        val bmp = withContext(Dispatchers.IO) {
+            runCatching {
+                val bytes: ByteArray = when {
+                    s.startsWith("data:image", true) -> {
+                        val b64 = s.substringAfter("base64,", "")
+                        if (b64.isBlank()) ByteArray(0) else Base64.decode(b64, Base64.DEFAULT)
+                    }
+                    s.startsWith("http://", true) || s.startsWith("https://", true) -> {
+                        if (localSitesRelay && LocalSites.shouldRelay(s)) {
+                            // Local site on the PC: the phone cannot reach it directly.
+                            if (compressPreview) {
+                                relay.fetchImageCompressed(s)?.takeIf { it.isNotEmpty() }
+                                    ?: relay.fetch(s, "GET", emptyMap()).body
+                            } else {
+                                relay.fetch(s, "GET", emptyMap()).body
+                            }
+                        } else if (compressPreview) {
+                            // Remote phone preview: let the PC download and downscale the picture.
+                            relay.fetchImageCompressed(s)?.takeIf { it.isNotEmpty() } ?: directHttpBytes(s)
+                        } else {
+                            // Local network or fullscreen view: full quality straight from the source.
+                            directHttpBytes(s)
+                        }
+                    }
+                    else -> {
+                        val path = s.removePrefix("file:///").removePrefix("file://")
+                        if (path.isBlank()) ByteArray(0)
+                        else if (compressPreview) {
+                            relay.readImageFileCompressed(path)?.takeIf { it.isNotEmpty() } ?: relay.readFile(path)
+                        } else {
+                            relay.readFile(path)
+                        }
+                    }
+                }
+                if (bytes.isEmpty()) return@runCatching null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                val cap = when {
+                    full -> 4096
+                    compressPreview -> 1280
+                    else -> 2048
+                }
+                var sample = 1
+                while (bounds.outWidth / sample > cap || bounds.outHeight / sample > cap) sample *= 2
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+            }.getOrNull()
+        }
+        if (bmp != null) {
+            if (imageCache.size > 48) imageCache.clear()
+            imageCache[key] = bmp
+        }
+        return bmp
+    }
+
+    // =======================================================================
+    // Settings actions
+    // =======================================================================
+
+    fun changeThemeMode(mode: String) {
+        themeMode = mode
+        settings.themeMode = mode
+    }
+
+    fun changeShowReasoning(v: Boolean) {
+        showReasoning = v
+        settings.showReasoning = v
+    }
+
+    fun changeAutoExpandTools(v: Boolean) {
+        autoExpandTools = v
+        settings.autoExpandTools = v
+    }
+
+    fun changeBuiltinBrowser(v: Boolean) {
+        builtinBrowser = v
+        settings.builtinBrowser = v
+    }
+
+    fun changeLocalSitesRelay(v: Boolean) {
+        localSitesRelay = v
+        settings.localSitesRelay = v
+    }
+
+    fun changeSendOnEnter(v: Boolean) {
+        sendOnEnter = v
+        settings.sendOnEnter = v
+    }
+
+    fun changeVoiceInputEnabled(v: Boolean) {
+        voiceInputEnabled = v
+        settings.voiceInputEnabled = v
+    }
+
+    fun changeReasoningMetric(v: String) {
+        val normalized = if (v == "tokens") "tokens" else "chars"
+        reasoningMetric = normalized
+        settings.reasoningMetric = normalized
+    }
+
+    /** Saves the speech-to-text provider choice, keys and Google language in one step. */
+    fun saveVoiceSettings(provider: String, deepseekKey: String, googleKey: String, googleLanguage: String) {
+        val p = pro.opencode.mobile.data.VoiceProviders.normalize(provider)
+        voiceProvider = p
+        settings.voiceProvider = p
+        deepseekApiKey = deepseekKey.trim()
+        settings.deepseekApiKey = deepseekApiKey
+        googleApiKey = googleKey.trim()
+        settings.googleApiKey = googleApiKey
+        googleSpeechLanguage = googleLanguage.trim().ifBlank { "ru-RU" }
+        settings.googleSpeechLanguage = googleSpeechLanguage
+    }
+
+    fun clearCache() {
+        cache.clear()
+        cacheBytes = cache.approximateBytes()
+        notice = "Кэш очищен"
+    }
+
+    // =======================================================================
+    // Helpers for UI
+    // =======================================================================
+
+    fun modelName(ref: ModelRef?): String {
+        if (ref == null) return "Модель не выбрана"
+        val info = models.firstOrNull { it.modelID == ref.id && it.providerID == ref.providerID }
+            ?: models.firstOrNull { it.modelID == ref.id }
+        return info?.name ?: ref.id
+    }
+
+    fun modelProvider(ref: ModelRef?): String {
+        if (ref == null) return ""
+        val info = models.firstOrNull { it.modelID == ref.id && it.providerID == ref.providerID }
+        return info?.providerName ?: ref.providerID
+    }
+
+    fun modelInfo(ref: ModelRef?): ModelInfo? {
+        if (ref == null) return null
+        return models.firstOrNull { it.modelID == ref.id && it.providerID == ref.providerID }
+            ?: models.firstOrNull { it.modelID == ref.id }
+    }
+
+    fun agentName(id: String?): String {
+        if (id == null) return "Агент"
+        return agents.firstOrNull { it.id == id }?.name ?: id
+    }
+
+    fun projectFor(session: SessionInfo): ProjectInfo? = projects.firstOrNull { it.id == session.projectID }
+
+    fun projectNameFor(session: SessionInfo): String {
+        projectFor(session)?.name?.let { return it }
+        return session.locationDir.trimEnd('\\', '/').substringAfterLast('\\').substringAfterLast('/').ifBlank { "Без проекта" }
+    }
+
+    // =======================================================================
+    // SSE events
+    // =======================================================================
+
+    private fun onEvent(e: JSONObject) {
+        val type = e.optString("type")
+        val data = e.optJSONObject("data") ?: JSONObject()
+        // In the background the SSE reader already filters to notification-critical types.
+        // Safeguard for a foreground/background race: never run UI sync work for other events.
+        if (!appInForeground && !isBackgroundEssential(type)) return
+        when (type) {
+            "server.connected" -> {
+                connection = ConnState.ONLINE
+                connectionError = null
+                if (appInForeground) scheduleResync() else scheduleBackgroundCatchup()
+            }
+            "session.created", "session.forked" -> scheduleSessionsRefresh(250)
+            "skill.updated", "command.updated" -> {
+                val dir = currentSession?.locationDir
+                if (!dir.isNullOrBlank()) ensureContext(dir, force = true)
+            }
+            "session.renamed" -> {
+                val id = data.optString("sessionID")
+                val title = data.optString("title")
+                sessions = sessions.map { if (it.id == id) it.copy(title = title) else it }
+                if (currentSession?.id == id) currentSession = currentSession?.copy(title = title)
+                cache.put("sessions", sessions.sessionsToJson())
+            }
+            "session.deleted" -> {
+                val id = data.optString("sessionID")
+                sessions = sessions.filter { it.id != id }
+                if (currentSessionId == id) closeChat()
+                cache.put("sessions", sessions.sessionsToJson())
+            }
+            "session.archived", "session.unarchived", "session.moved" -> scheduleSessionsRefresh(300)
+            "session.model.selected" -> {
+                val id = data.optString("sessionID")
+                val model = ModelRef.parse(data.optJSONObject("model"))
+                if (model != null) {
+                    sessions = sessions.map { if (it.id == id) it.copy(model = model) else it }
+                    if (currentSession?.id == id) currentSession = currentSession?.copy(model = model)
+                }
+            }
+            "session.agent.selected" -> {
+                val id = data.optString("sessionID")
+                val agent = data.optString("agent")
+                sessions = sessions.map { if (it.id == id) it.copy(agent = agent) else it }
+                if (currentSession?.id == id) currentSession = currentSession?.copy(agent = agent)
+            }
+            "session.usage.updated" -> {
+                val id = data.optString("sessionID")
+                val tokens = TokenUsage.parse(data.optJSONObject("tokens"))
+                val cost = data.optDouble("cost", 0.0)
+                sessions = sessions.map { if (it.id == id) it.copy(tokens = tokens, cost = cost) else it }
+                if (currentSession?.id == id) currentSession = currentSession?.copy(tokens = tokens, cost = cost)
+            }
+            "session.status" -> {
+                val id = data.optString("sessionID")
+                val st = data.optJSONObject("status")?.optString("type") ?: "idle"
+                if (st == "idle") activeSessions = activeSessions - id else activeSessions = activeSessions + id
+                pauseSseIfIdleInBackground()
+            }
+            "session.execution.started" -> {
+                val id = data.optString("sessionID")
+                activeSessions = activeSessions + id
+                if (currentSessionId == id) runError = null
+                if (appInForeground) scheduleSessionsRefresh(500)
+            }
+            "session.execution.succeeded" -> {
+                val sid = data.optString("sessionID")
+                finishExecution(sid)
+                notifySessionFinished(sid, failed = false)
+            }
+            "session.execution.failed" -> {
+                val id = data.optString("sessionID")
+                val msg = data.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
+                    ?: data.optJSONObject("error")?.optString("type") ?: "Выполнение завершилось с ошибкой"
+                if (currentSessionId == id) runError = msg
+                finishExecution(id)
+                notifySessionFinished(id, failed = true, errorText = msg)
+            }
+            "session.execution.interrupted" -> finishExecution(data.optString("sessionID"))
+            "session.idle" -> finishExecution(data.optString("sessionID"))
+            "session.step.started" -> {
+                val sid = data.optString("sessionID")
+                activeSessions = activeSessions + sid
+                if (sid == currentSessionId) {
+                    ensureAssistant(
+                        msgId = data.optString("assistantMessageID"),
+                        agent = data.optString("agent").takeIf { it.isNotBlank() },
+                        model = ModelRef.parse(data.optJSONObject("model")),
+                        started = data.optLong("started", System.currentTimeMillis()),
+                    )
+                }
+            }
+            "session.step.first-token" -> if (data.optString("sessionID") == currentSessionId) {
+                val msgId = data.optString("assistantMessageID")
+                val at = e.optLong("created", System.currentTimeMillis())
+                updateMessage(msgId) { m -> if (m.firstTokenAt == null) m.copy(firstTokenAt = at) else m }
+            }
+            "session.step.ended" -> if (data.optString("sessionID") == currentSessionId) {
+                flushPendingDeltasNow()
+                val msgId = data.optString("assistantMessageID")
+                val tokens = data.optJSONObject("tokens")?.let(TokenUsage::parse)
+                val cost = if (data.has("cost")) data.optDouble("cost", 0.0) else null
+                val finish = data.optString("finish").takeIf { it.isNotBlank() }
+                val endedAt = e.optLong("created", System.currentTimeMillis())
+                updateMessage(msgId) { m ->
+                    val completed = m.completedAt ?: endedAt
+                    m.copy(
+                        tokens = tokens ?: m.tokens,
+                        cost = cost ?: m.cost,
+                        finish = finish ?: m.finish,
+                        completedAt = completed,
+                        durationMs = if (m.created > 0) (completed - m.created).coerceAtLeast(0) else m.durationMs,
+                    )
+                }
+            }
+            "session.text.started" -> if (data.optString("sessionID") == currentSessionId) {
+                startPart(data.optString("assistantMessageID"), "text", data.optInt("ordinal", 0))
+            }
+            "session.text.delta" -> if (data.optString("sessionID") == currentSessionId) {
+                queuePartDelta(data.optString("assistantMessageID"), "text", data.optInt("ordinal", 0), data.optString("delta"))
+            }
+            "session.text.ended" -> if (data.optString("sessionID") == currentSessionId) {
+                endPart(data.optString("assistantMessageID"), "text", data.optInt("ordinal", 0), data.optString("text"))
+            }
+            "session.reasoning.started" -> if (data.optString("sessionID") == currentSessionId) {
+                startPart(data.optString("assistantMessageID"), "reasoning", data.optInt("ordinal", 0))
+            }
+            "session.reasoning.delta" -> if (data.optString("sessionID") == currentSessionId) {
+                queuePartDelta(data.optString("assistantMessageID"), "reasoning", data.optInt("ordinal", 0), data.optString("delta"))
+            }
+            "session.reasoning.ended" -> if (data.optString("sessionID") == currentSessionId) {
+                endPart(data.optString("assistantMessageID"), "reasoning", data.optInt("ordinal", 0), data.optString("text"))
+            }
+            "session.tool.input.started" -> if (data.optString("sessionID") == currentSessionId) {
+                startTool(data.optString("assistantMessageID"), data.optString("id"), data.optString("name"))
+            }
+            "session.tool.input.delta" -> if (data.optString("sessionID") == currentSessionId) {
+                queueToolInputDelta(data.optString("assistantMessageID"), data.optString("id"), data.optString("delta"))
+            }
+            "session.tool.input.ended" -> if (data.optString("sessionID") == currentSessionId) {
+                endToolInput(data.optString("assistantMessageID"), data.optString("id"), data.optString("text"))
+            }
+            "session.tool.called" -> if (data.optString("sessionID") == currentSessionId) {
+                toolCalled(
+                    data.optString("assistantMessageID"), data.optString("id"),
+                    data.optJSONObject("input"), data.optBoolean("executed", false),
+                )
+            }
+            "session.tool.progress" -> if (data.optString("sessionID") == currentSessionId) {
+                updateTool(data.optString("assistantMessageID"), data.optString("id")) { t ->
+                    t.copy(metadata = data.optJSONObject("metadata") ?: t.metadata)
+                }
+            }
+            "session.tool.success" -> if (data.optString("sessionID") == currentSessionId) {
+                val metadata = data.optJSONObject("metadata")
+                toolFinished(
+                    data.optString("assistantMessageID"), data.optString("id"), "completed",
+                    output = toolContentText(data.optJSONArray("content")),
+                    error = null, metadata = metadata, files = FileDiff.listFromMetadata(metadata),
+                )
+            }
+            "session.tool.failed" -> if (data.optString("sessionID") == currentSessionId) {
+                val metadata = data.optJSONObject("metadata")
+                val err = data.optJSONObject("error")
+                toolFinished(
+                    data.optString("assistantMessageID"), data.optString("id"), "error",
+                    output = toolContentText(data.optJSONArray("content")),
+                    error = err?.optString("message") ?: err?.optString("type") ?: "Ошибка инструмента",
+                    metadata = metadata, files = FileDiff.listFromMetadata(metadata),
+                )
+            }
+            "session.retry.scheduled" -> if (data.optString("sessionID") == currentSessionId) {
+                val msg = data.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
+                if (msg != null) runError = "Повтор после ошибки: $msg"
+            }
+            "session.compaction.started" -> if (data.optString("sessionID") == currentSessionId) {
+                scheduleChatReconcile(data.optString("sessionID"), 100)
+            }
+            "session.compaction.ended", "session.compaction.failed" -> {
+                val sid = data.optString("sessionID")
+                if (sid == currentSessionId) scheduleChatReconcile(sid, 200)
+                scheduleSessionsRefresh(400)
+            }
+            "session.inbox.delivered", "session.inbox.cancelled", "session.message.content.updated" -> {
+                val sid = data.optString("sessionID")
+                if (sid == currentSessionId) {
+                    scheduleChatReconcile(sid, 150)
+                    viewModelScope.launch { refreshFormsAndInbox(sid) }
+                }
+            }
+            "session.inbox.enqueued" -> {
+                val sid = data.optString("sessionID")
+                if (sid == currentSessionId) {
+                    scheduleChatReconcile(sid, 150)
+                    viewModelScope.launch { refreshFormsAndInbox(sid) }
+                }
+                scheduleSessionsRefresh(500)
+            }
+            "permission.asked" -> {
+                val req = PermissionRequestInfo.parse(data)
+                if (req.sessionID == currentSessionId && permissions.none { it.id == req.id }) {
+                    permissions = permissions + req
+                }
+                val title = sessions.firstOrNull { it.id == req.sessionID }?.displayTitle ?: "Сессия"
+                notifyBackground("Запрос разрешения", "$title: ${req.action}", "perm_${req.id}", req.sessionID)
+            }
+            "permission.replied" -> {
+                val rid = data.optString("requestID")
+                permissions = permissions.filter { it.id != rid }
+            }
+            "form.created" -> {
+                val form = data.optJSONObject("form")?.let(::parseFormInfo)
+                if (form != null) {
+                    if (form.sessionID == currentSessionId && forms.none { it.id == form.id }) forms = forms + form
+                    val title = sessions.firstOrNull { it.id == form.sessionID }?.displayTitle ?: "Сессия"
+                    notifyBackground("Вопрос агента", "$title: ${form.title}", "form_${form.id}", form.sessionID)
+                }
+            }
+            "form.replied", "form.cancelled" -> {
+                val fid = data.optString("id")
+                forms = forms.filter { it.id != fid }
+            }
+            "mcp.status.changed" -> if (mcpDir.isNotBlank() || mcpServers.isNotEmpty()) {
+                mcpPollJob?.cancel()
+                mcpPollJob = viewModelScope.launch {
+                    delay(250)
+                    val dir = mcpDir
+                    runCatching { withContext(Dispatchers.IO) { api.listMcp(dir.ifBlank { null }) } }.getOrNull()?.let { list ->
+                        if (mcpDir == dir) {
+                            mcpServers = list
+                            cache.put("mcp:${dir.ifBlank { "default" }}", list.mcpToJson())
+                        }
+                    }
+                }
+            }
+            else -> if (type.startsWith("session.")) scheduleSessionsRefresh(900)
+        }
+    }
+
+    private fun isBackgroundEssential(type: String): Boolean = when (type) {
+        "server.connected",
+        "session.execution.started", "session.execution.succeeded", "session.execution.failed",
+        "session.execution.interrupted", "session.idle", "session.status",
+        "permission.asked", "permission.requested", "permission.replied",
+        "form.created", "form.replied", "form.cancelled",
+        -> true
+        else -> false
+    }
+
+    private fun finishExecution(id: String) {
+        if (id.isBlank()) return
+        flushPendingDeltasNow()
+        activeSessions = activeSessions - id
+        if (!appInForeground) {
+            // Keep battery cost to a single coalesced catch-up (or none) when hidden.
+            scheduleBackgroundCatchup()
+            pauseSseIfIdleInBackground()
+            return
+        }
+        if (currentSessionId == id) {
+            messages = messages.map { m ->
+                val needsCleanup = m.type == "assistant" && (m.streaming || m.content.any {
+                    (it is ContentPart.Text && it.streaming) || (it is ContentPart.Reasoning && it.streaming) ||
+                        (it is ContentPart.Tool && (it.status == "streaming" || it.status == "running"))
+                })
+                if (needsCleanup) {
+                    val now = System.currentTimeMillis()
+                    val completed = m.completedAt ?: now
+                    m.copy(
+                        streaming = false,
+                        completedAt = completed,
+                        durationMs = if (m.created > 0) (completed - m.created).coerceAtLeast(0) else m.durationMs,
+                        content = m.content.map { p ->
+                            when (p) {
+                                is ContentPart.Text -> if (p.streaming) p.copy(streaming = false) else p
+                                is ContentPart.Reasoning -> if (p.streaming) p.copy(streaming = false) else p
+                                is ContentPart.Tool -> if (p.status == "streaming") p.copy(status = "completed") else p
+                                else -> p
+                            }
+                        },
+                    )
+                } else m
+            }
+            scheduleChatReconcile(id, 300)
+        }
+        if (appInForeground) scheduleSessionsRefresh(500)
+    }
+
+    private fun scheduleChatReconcile(id: String, delayMs: Long) {
+        if (!appInForeground) return
+        viewModelScope.launch {
+            delay(delayMs)
+            if (currentSessionId != id || !appInForeground) return@launch
+            runCatching {
+                refreshMessagesInternal(id)
+                loadUsageInternal(id)
+            }
+        }
+    }
+
+    // ---- message mutation helpers (main thread) ---------------------------
+
+    private fun updateMessage(id: String, transform: (UiMessage) -> UiMessage) {
+        val idx = messages.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        val copy = messages.toMutableList()
+        copy[idx] = transform(copy[idx])
+        messages = copy
+    }
+
+    private fun ensureAssistant(msgId: String, agent: String?, model: ModelRef?, started: Long) {
+        if (msgId.isBlank()) return
+        if (messages.any { it.id == msgId }) {
+            updateMessage(msgId) { it.copy(streaming = true) }
+            return
+        }
+        messages = messages + UiMessage(
+            id = msgId, type = "assistant", created = started,
+            agent = agent, model = model, content = emptyList(), streaming = true,
+        )
+    }
+
+    private fun startPart(msgId: String, kind: String, ordinal: Int) {
+        ensureAssistant(msgId, currentSession?.agent, currentSession?.model, System.currentTimeMillis())
+        val key = "$msgId|$kind|$ordinal"
+        if (streamIndex.containsKey(key)) return
+        val idx = messages.indexOfFirst { it.id == msgId }
+        if (idx < 0) return
+        val m = messages[idx]
+        val part: ContentPart = if (kind == "text") ContentPart.Text("", streaming = true) else ContentPart.Reasoning("", streaming = true)
+        val newContent = m.content + part
+        streamIndex[key] = newContent.lastIndex
+        val copy = messages.toMutableList()
+        copy[idx] = m.copy(content = newContent, streaming = true)
+        messages = copy
+    }
+
+    /** Buffers a text/reasoning delta; the UI is updated at most ~30 times per second. */
+    private fun queuePartDelta(msgId: String, kind: String, ordinal: Int, delta: String) {
+        if (delta.isEmpty() || msgId.isBlank()) return
+        enqueueDelta("p|$msgId|$kind|$ordinal", delta)
+    }
+
+    private fun queueToolInputDelta(msgId: String, callId: String, delta: String) {
+        if (delta.isEmpty() || msgId.isBlank() || callId.isBlank()) return
+        enqueueDelta("t|$msgId|$callId", delta)
+    }
+
+    private fun enqueueDelta(key: String, delta: String) {
+        pendingDeltaBuffers.getOrPut(key) { StringBuilder() }.append(delta)
+        if (deltaFlushJob?.isActive != true) {
+            deltaFlushJob = viewModelScope.launch {
+                delay(33L)
+                deltaFlushJob = null
+                flushPendingDeltas()
+            }
+        }
+    }
+
+    private fun flushPendingDeltasNow() {
+        deltaFlushJob?.cancel()
+        deltaFlushJob = null
+        flushPendingDeltas()
+    }
+
+    private fun clearPendingDeltas() {
+        deltaFlushJob?.cancel()
+        deltaFlushJob = null
+        pendingDeltaBuffers.clear()
+    }
+
+    /** Applies all buffered deltas with at most one `messages` state update per message. */
+    private fun flushPendingDeltas() {
+        if (pendingDeltaBuffers.isEmpty()) return
+        val batch = ArrayList<Pair<String, String>>(pendingDeltaBuffers.size)
+        for ((k, sb) in pendingDeltaBuffers) batch.add(k to sb.toString())
+        pendingDeltaBuffers.clear()
+
+        // Text / reasoning deltas, grouped per assistant message.
+        val byMsg = LinkedHashMap<String, MutableList<Pair<Int, String>>>()
+        for ((key, delta) in batch) {
+            if (!key.startsWith("p|")) continue
+            val parts = key.split("|", limit = 4)
+            if (parts.size < 4) continue
+            val msgId = parts[1]
+            val kind = parts[2]
+            val ordinal = parts[3].toIntOrNull() ?: continue
+            val streamKey = "$msgId|$kind|$ordinal"
+            if (!streamIndex.containsKey(streamKey)) startPart(msgId, kind, ordinal)
+            val partIdx = streamIndex[streamKey] ?: continue
+            byMsg.getOrPut(msgId) { ArrayList() }.add(partIdx to delta)
+        }
+        for ((msgId, additions) in byMsg) {
+            val idx = messages.indexOfFirst { it.id == msgId }
+            if (idx < 0) continue
+            val m = messages[idx]
+            val newContent = m.content.toMutableList()
+            for ((partIdx, delta) in additions) {
+                if (partIdx !in newContent.indices) continue
+                when (val p = newContent[partIdx]) {
+                    is ContentPart.Text -> newContent[partIdx] = p.copy(text = p.text + delta, streaming = true)
+                    is ContentPart.Reasoning -> newContent[partIdx] = p.copy(text = p.text + delta, streaming = true)
+                    else -> Unit
+                }
+            }
+            val copy = messages.toMutableList()
+            copy[idx] = m.copy(content = newContent, streaming = true)
+            messages = copy
+        }
+
+        // Tool input streaming deltas.
+        for ((key, delta) in batch) {
+            if (!key.startsWith("t|")) continue
+            val parts = key.split("|", limit = 3)
+            if (parts.size == 3) appendToolInput(parts[1], parts[2], delta)
+        }
+    }
+
+    private fun endPart(msgId: String, kind: String, ordinal: Int, finalText: String) {
+        flushPendingDeltasNow()
+        val key = "$msgId|$kind|$ordinal"
+        if (!streamIndex.containsKey(key)) startPart(msgId, kind, ordinal)
+        val idx = messages.indexOfFirst { it.id == msgId }
+        if (idx < 0) return
+        val m = messages[idx]
+        val partIdx = streamIndex[key] ?: return
+        if (partIdx !in m.content.indices) return
+        val newContent = m.content.toMutableList()
+        when (val p = newContent[partIdx]) {
+            is ContentPart.Text -> newContent[partIdx] = p.copy(text = finalText.ifEmpty { p.text }, streaming = false)
+            is ContentPart.Reasoning -> newContent[partIdx] = p.copy(text = finalText.ifEmpty { p.text }, streaming = false)
+            else -> return
+        }
+        val copy = messages.toMutableList()
+        copy[idx] = m.copy(content = newContent)
+        messages = copy
+    }
+
+    private fun findTool(m: UiMessage, callId: String): Int =
+        m.content.indexOfFirst { it is ContentPart.Tool && it.callId == callId }
+
+    private fun startTool(msgId: String, callId: String, name: String) {
+        if (callId.isBlank()) return
+        ensureAssistant(msgId, currentSession?.agent, currentSession?.model, System.currentTimeMillis())
+        val idx = messages.indexOfFirst { it.id == msgId }
+        if (idx < 0) return
+        val m = messages[idx]
+        if (findTool(m, callId) >= 0) return
+        val newContent = m.content + ContentPart.Tool(
+            callId = callId, name = name.ifBlank { "tool" }, status = "streaming",
+            created = System.currentTimeMillis(),
+        )
+        val copy = messages.toMutableList()
+        copy[idx] = m.copy(content = newContent, streaming = true)
+        messages = copy
+    }
+
+    private fun appendToolInput(msgId: String, callId: String, delta: String) {
+        if (delta.isEmpty()) return
+        val idx = messages.indexOfFirst { it.id == msgId }
+        if (idx < 0) return
+        val m = messages[idx]
+        var tIdx = findTool(m, callId)
+        if (tIdx < 0) {
+            startTool(msgId, callId, "tool")
+            val m2 = messages.firstOrNull { it.id == msgId } ?: return
+            tIdx = findTool(m2, callId)
+            if (tIdx < 0) return
+        }
+        val cur = messages[idx]
+        val newContent = cur.content.toMutableList()
+        val t = newContent[tIdx] as ContentPart.Tool
+        newContent[tIdx] = t.copy(inputText = t.inputText + delta)
+        val copy = messages.toMutableList()
+        copy[idx] = cur.copy(content = newContent)
+        messages = copy
+    }
+
+    private fun endToolInput(msgId: String, callId: String, text: String) {
+        flushPendingDeltasNow()
+        val idx = messages.indexOfFirst { it.id == msgId }
+        if (idx < 0) return
+        val m = messages[idx]
+        val tIdx = findTool(m, callId)
+        if (tIdx < 0) {
+            startTool(msgId, callId, "tool")
+            endToolInput(msgId, callId, text)
+            return
+        }
+        val parsed = runCatching { JSONObject(text) }.getOrNull()
+        val newContent = m.content.toMutableList()
+        val t = newContent[tIdx] as ContentPart.Tool
+        newContent[tIdx] = t.copy(inputText = text, input = parsed ?: t.input)
+        val copy = messages.toMutableList()
+        copy[idx] = m.copy(content = newContent)
+        messages = copy
+    }
+
+    private fun toolCalled(msgId: String, callId: String, input: JSONObject?, executed: Boolean) {
+        if (callId.isBlank()) return
+        ensureAssistant(msgId, currentSession?.agent, currentSession?.model, System.currentTimeMillis())
+        val idx = messages.indexOfFirst { it.id == msgId }
+        if (idx < 0) return
+        val m = messages[idx]
+        val tIdx = findTool(m, callId)
+        val newContent = m.content.toMutableList()
+        if (tIdx < 0) {
+            newContent.add(ContentPart.Tool(callId = callId, name = "tool", status = "running", input = input, inputText = input?.toString() ?: "", created = System.currentTimeMillis()))
+        } else {
+            val t = newContent[tIdx] as ContentPart.Tool
+            newContent[tIdx] = t.copy(
+                status = "running",
+                input = input ?: t.input,
+                inputText = input?.toString() ?: t.inputText,
+                ran = System.currentTimeMillis(),
+            )
+        }
+        val copy = messages.toMutableList()
+        copy[idx] = m.copy(content = newContent, streaming = true)
+        messages = copy
+    }
+
+    private fun updateTool(msgId: String, callId: String, transform: (ContentPart.Tool) -> ContentPart.Tool) {
+        val idx = messages.indexOfFirst { it.id == msgId }
+        if (idx < 0) return
+        val m = messages[idx]
+        val tIdx = findTool(m, callId)
+        if (tIdx < 0) return
+        val newContent = m.content.toMutableList()
+        newContent[tIdx] = transform(newContent[tIdx] as ContentPart.Tool)
+        val copy = messages.toMutableList()
+        copy[idx] = m.copy(content = newContent)
+        messages = copy
+    }
+
+    private fun toolFinished(
+        msgId: String, callId: String, status: String,
+        output: String, error: String?, metadata: JSONObject?, files: List<FileDiff>,
+    ) {
+        val idx = messages.indexOfFirst { it.id == msgId }
+        if (idx < 0) return
+        val m = messages[idx]
+        val tIdx = findTool(m, callId)
+        val newContent = m.content.toMutableList()
+        if (tIdx < 0) {
+            newContent.add(
+                ContentPart.Tool(
+                    callId = callId, name = "tool", status = status, output = output, error = error,
+                    metadata = metadata, files = files, created = System.currentTimeMillis(), completed = System.currentTimeMillis(),
+                )
+            )
+        } else {
+            val t = newContent[tIdx] as ContentPart.Tool
+            newContent[tIdx] = t.copy(
+                status = status,
+                output = output.ifEmpty { t.output },
+                error = error,
+                metadata = metadata ?: t.metadata,
+                files = if (files.isNotEmpty()) files else t.files,
+                completed = System.currentTimeMillis(),
+            )
+        }
+        val copy = messages.toMutableList()
+        copy[idx] = m.copy(content = newContent)
+        messages = copy
+    }
+}
+
+enum class ConnState { DISCONNECTED, CONNECTING, ONLINE, OFFLINE }
+
+data class UiAttachment(val name: String, val mime: String, val base64: String)

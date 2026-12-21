@@ -1,0 +1,25 @@
+{
+  "id": "rea",
+  "name": "REA",
+  "description": "Реверс-инжиниринг: нативные бинари, Android, Web, Electron и трассировка поведения",
+  "server": "rea",
+  "tools": ["open_binary", "close_binary", "binary_overview", "analyze_function", "batch_decompile", "get_call_graph", "search_procedures", "search_strings", "rea_*", "mcp__rea__*", "mcp__rea-agents__*", "mcp__rea_agents__*", "*_native_*", "inspect_adb_*", "capture_web_*", "compare_web_*"],
+  "accent": "violet",
+  "icon": "search",
+  "title": "{input.procedure|input.query|input.path|input.class_name|input.action|input.address|input.executable_path|REA}",
+  "subtitle": "REA · {input.document|input.application|анализ и трассировка}",
+  "badge": "rea",
+  "fields": [
+    {"label": "Путь", "path": "input.path"},
+    {"label": "Процедура", "path": "input.procedure"},
+    {"label": "Адрес", "path": "input.address"},
+    {"label": "Запрос", "path": "input.query"},
+    {"label": "Класс", "path": "input.class_name"},
+    {"label": "Метод", "path": "input.method_name"}
+  ],
+  "sample": {
+    "tool": "binary_overview",
+    "input": {},
+    "output": "{\"format\":\"ELF64\",\"arch\":\"x86_64\",\"functions\":1842,\"strings\":3176,\"sections\":28}"
+  }
+}

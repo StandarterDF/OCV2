@@ -1,0 +1,30 @@
+{
+  "id": "freecad",
+  "name": "FreeCAD",
+  "description": "3D-моделирование FreeCAD: документы, примитивы, эскизы, PartDesign и параметры",
+  "server": "freecad",
+  "tools": [
+    "create_document", "create_box", "create_cylinder", "create_sphere", "create_cone",
+    "create_wedge", "list_objects", "edit_object", "get_selection", "clear_selection",
+    "create_partdesign_body", "fit_all", "set_view_angle", "undo_if_invalid",
+    "part_*", "partdesign_*", "sketcher_*", "spreadsheet_*", "freecad_*", "mcp__freecad__*"
+  ],
+  "accent": "clay",
+  "icon": "tool",
+  "title": "{input.name|input.label|input.output_path|input.type|input.operation|FreeCAD}",
+  "subtitle": "FreeCAD · {input.mode|3D-модель}",
+  "badge": "cad",
+  "fields": [
+    {"label": "Объект", "path": "input.name"},
+    {"label": "Подпись", "path": "input.label"},
+    {"label": "Тип", "path": "input.type"},
+    {"label": "Операция", "path": "input.operation"},
+    {"label": "Значение", "path": "input.value"},
+    {"label": "Документ", "path": "input.document"}
+  ],
+  "sample": {
+    "tool": "create_box",
+    "input": {"name": "BaseBox", "length": 80, "width": 40, "height": 12, "document": "Bracket"},
+    "output": "Created Box 'BaseBox' in document 'Bracket' (80 × 40 × 12 mm)."
+  }
+}

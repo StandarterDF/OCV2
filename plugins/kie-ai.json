@@ -1,0 +1,34 @@
+{
+  "id": "kie-ai",
+  "name": "KIE AI",
+  "description": "Каталог моделей, цены, баланс кредитов, генерация и статус задач KIE AI",
+  "server": "kie",
+  "tools": ["kie_*", "mcp__kie__*"],
+  "accent": "amber",
+  "icon": "cloud",
+  "title": "{input.model|input.taskId|input.q|input.keyword|input.task|KIE AI}",
+  "subtitle": "KIE · {input.provider|медиа-генерация}",
+  "badge": "{output.state|kie}",
+  "fields": [
+    {"label": "Модель", "path": "input.model"},
+    {"label": "Провайдер", "path": "input.provider"},
+    {"label": "Поиск", "path": "input.q"},
+    {"label": "Ключевое слово", "path": "input.keyword"},
+    {"label": "Task ID", "path": "input.taskId"},
+    {"label": "Статус", "path": "output.state"},
+    {"label": "Кредиты", "path": "output.creditsConsumed"},
+    {"label": "Баланс", "path": "output.credits"},
+    {"label": "Файл", "path": "output.savedFile"}
+  ],
+  "list": {
+    "path": "output|output.urls",
+    "title": "{model|modelName|name|title}",
+    "subtitle": "{provider|pricingDesc|price|}",
+    "badge": "{taskType|}"
+  },
+  "sample": {
+    "tool": "kie_list_models",
+    "input": {"task": "Text to Image", "provider": "Google", "q": "banana"},
+    "output": "[{\"model\":\"google/nano-banana-3\",\"title\":\"Nano Banana 3\",\"provider\":\"Google\",\"taskType\":[\"Text to Image\"],\"pricingDesc\":\"A 1K image costs 8 credits\"},{\"model\":\"google/nano-banana-pro\",\"title\":\"Nano Banana Pro\",\"provider\":\"Google\",\"taskType\":[\"Text to Image\",\"Image to Image\"],\"pricingDesc\":\"A 1K image costs 20 credits\"},{\"model\":\"kling/v2-1-master-text-to-video\",\"title\":\"Kling 2.1 Master\",\"provider\":\"Kling\",\"taskType\":[\"Text to Video\"],\"pricingDesc\":\"A 5-second video costs 160 credits\"}]"
+  }
+}

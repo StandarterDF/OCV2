@@ -1,0 +1,25 @@
+{
+  "id": "wireshark",
+  "name": "Wireshark",
+  "description": "Анализ pcap: пакеты, статистика, поиск, расшифровка и детекторы аномалий",
+  "server": "wireshark",
+  "tools": ["wireshark_*", "mcp__wireshark__*"],
+  "accent": "blue",
+  "icon": "search",
+  "title": "{input.match_pattern|input.frame_number|input.display_filter|input.protocol|input.action|input.pcap_file|input.input_file|Wireshark}",
+  "subtitle": "Wireshark · {input.pcap_file|анализ трафика}",
+  "badge": "pcap",
+  "fields": [
+    {"label": "Файл", "path": "input.pcap_file"},
+    {"label": "Входной файл", "path": "input.input_file"},
+    {"label": "Фильтр", "path": "input.display_filter"},
+    {"label": "Кадр", "path": "input.frame_number"},
+    {"label": "Протокол", "path": "input.protocol"},
+    {"label": "Шаблон", "path": "input.match_pattern"}
+  ],
+  "sample": {
+    "tool": "wireshark_quick_analysis",
+    "input": {"pcap_file": "capture.pcapng"},
+    "output": "Quick analysis: 1 284 packets, 42 conversations, top protocol DNS (31%), TLS (27%), HTTP (18%). 2 expert warnings."
+  }
+}
