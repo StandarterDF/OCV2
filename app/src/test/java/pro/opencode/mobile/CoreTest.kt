@@ -11,9 +11,12 @@ import org.junit.Test
 import pro.opencode.mobile.data.AgentInfo
 import pro.opencode.mobile.data.cleanOverviewPreview
 import pro.opencode.mobile.data.activeRootSessions
+import pro.opencode.mobile.data.autoFormAnswer
 import pro.opencode.mobile.data.overviewPreviewFromRaw
 import pro.opencode.mobile.data.sessionsToAutoArchive
 import pro.opencode.mobile.data.unreadOverviewSessions
+import pro.opencode.mobile.ui.insertImageMarker
+import pro.opencode.mobile.ui.removeImageMarker
 import pro.opencode.mobile.data.AnsiTerminal
 import pro.opencode.mobile.data.AppPlugin
 import pro.opencode.mobile.data.CommandInfo
@@ -1716,5 +1719,66 @@ class CoreTest {
         // Unknown active ids still count as roots; empty parent values are ignored.
         assertEquals(setOf("root"), activeRootSessions(setOf("root"), mapOf("root" to "")))
         assertTrue(activeRootSessions(emptySet(), parents).isEmpty())
+    }
+
+    @Test
+    fun autoFormAnswerUsesDefaultsAndFirstChoices() {
+        val form = pro.opencode.mobile.data.parseFormInfo(JSONObject().apply {
+            put("id", "frm_test")
+            put("sessionID", "ses_test")
+            put("title", "Подтвердить")
+            put("fields", org.json.JSONArray().apply {
+                put(JSONObject().apply {
+                    put("key", "run_tests")
+                    put("type", "boolean")
+                })
+                put(JSONObject().apply {
+                    put("key", "scope")
+                    put("type", "string")
+                    put("options", org.json.JSONArray().apply {
+                        put(JSONObject().put("value", "all").put("label", "Всё"))
+                        put(JSONObject().put("value", "core").put("label", "Только core"))
+                    })
+                })
+                put(JSONObject().apply {
+                    put("key", "comment")
+                    put("type", "string")
+                    put("required", true)
+                })
+                put(JSONObject().apply {
+                    put("key", "secret")
+                    put("type", "boolean")
+                    put("hidden", true)
+                })
+            })
+        })
+        val answer = autoFormAnswer(form)!!
+        assertEquals(true, answer.getBoolean("run_tests"))
+        assertEquals("all", answer.getString("scope"))
+        assertEquals("На усмотрение агента", answer.getString("comment"))
+        assertTrue(!answer.has("secret"))
+
+        val external = pro.opencode.mobile.data.parseFormInfo(JSONObject().apply {
+            put("id", "frm_ext")
+            put("sessionID", "ses_test")
+            put("fields", org.json.JSONArray().put(JSONObject().apply {
+                put("key", "login")
+                put("type", "external")
+                put("url", "https://example.test")
+            }))
+        })
+        assertNull(autoFormAnswer(external))
+    }
+
+    @Test
+    fun imageMarkersInsertAndRenumber() {
+        val (text, cursor) = insertImageMarker("Посмотри", 8, 1)
+        assertEquals("Посмотри [Image 1]", text)
+        assertEquals(text.length, cursor)
+        val (second, _) = insertImageMarker(text, cursor, 2)
+        assertEquals("Посмотри [Image 1] [Image 2]", second)
+        assertEquals("Посмотри [Image 1]", removeImageMarker(second, 2))
+        assertEquals("Посмотри [Image 1]", removeImageMarker("Посмотри [Image 1] [Image 2]", 1))
+        assertEquals("", removeImageMarker("[Image 1]", 1))
     }
 }

@@ -394,7 +394,18 @@ fun CommandsSheet(vm: AppViewModel, directory: String, onDismiss: () -> Unit) {
     var command by remember { mutableStateOf("") }
     var output by remember { mutableStateOf("") }
     var running by remember { mutableStateOf(false) }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+    var shellId by remember { mutableStateOf<String?>(null) }
+    var runJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    fun cancelRunning() {
+        val id = shellId
+        runJob?.cancel()
+        runJob = null
+        shellId = null
+        running = false
+        if (id != null) scope.launch { withContext(Dispatchers.IO) { vm.api.deleteShell(id) } }
+        output = (if (output.isBlank()) "" else output + "\n") + "— Отменено —"
+    }
+    ModalBottomSheet(onDismissRequest = { if (running) cancelRunning(); onDismiss() }, sheetState = sheetState, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -416,14 +427,44 @@ fun CommandsSheet(vm: AppViewModel, directory: String, onDismiss: () -> Unit) {
                         if (running || command.isBlank()) return@Surface
                         running = true
                         output = ""
-                        scope.launch {
-                            val dirQuoted = directory.replace("'", "''")
-                            val cmd = if (directory.isNotBlank()) "Set-Location -LiteralPath '$dirQuoted'; $command" else command
-                            val res = runCatching {
-                                withContext(Dispatchers.IO) { vm.api.shellExec(cmd, timeoutMs = 60000, waitMs = 65000) }
+                        shellId = null
+                        val dirQuoted = directory.replace("'", "''")
+                        val cmd = if (directory.isNotBlank()) "Set-Location -LiteralPath '$dirQuoted'; $command" else command
+                        runJob = scope.launch {
+                            var id: String? = null
+                            try {
+                                id = withContext(Dispatchers.IO) { vm.api.createShell(cmd, timeoutMs = 60000) }
+                                shellId = id
+                                val deadline = System.currentTimeMillis() + 65000
+                                var job = withContext(Dispatchers.IO) { vm.api.getShell(id) }
+                                while (job.status == "running" && System.currentTimeMillis() < deadline) {
+                                    kotlinx.coroutines.delay(60)
+                                    job = withContext(Dispatchers.IO) { vm.api.getShell(id) }
+                                }
+                                if (job.status == "running") throw IllegalStateException("Команда не завершилась вовремя")
+                                val sb = StringBuilder()
+                                var cursor = 0L
+                                var guard = 0
+                                while (guard++ < 60) {
+                                    val page = withContext(Dispatchers.IO) { vm.api.getShellOutput(id, cursor) }
+                                    if (page.output.isNotEmpty()) sb.append(page.output)
+                                    if (page.cursor <= cursor || page.cursor >= page.size) break
+                                    cursor = page.cursor
+                                }
+                                output = sb.toString().ifBlank { "(пустой вывод)" }
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                output = e.message ?: "Ошибка выполнения"
+                            } finally {
+                                val doneId = id
+                                shellId = null
+                                running = false
+                                runJob = null
+                                if (doneId != null) {
+                                    scope.launch { withContext(Dispatchers.IO) { vm.api.deleteShell(doneId) } }
+                                }
                             }
-                            output = res.getOrElse { it.message ?: "Ошибка выполнения" }.ifBlank { "(пустой вывод)" }
-                            running = false
                         }
                     },
                     shape = RoundedCornerShape(6.dp),
@@ -434,6 +475,20 @@ fun CommandsSheet(vm: AppViewModel, directory: String, onDismiss: () -> Unit) {
                         else Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(5.dp))
                         Text(if (running) "Выполняется…" else "Выполнить", style = MaterialTheme.typography.labelMedium, color = if (running) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                if (running) {
+                    Surface(
+                        onClick = { cancelRunning() },
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, AccentRed.copy(alpha = 0.5f)),
+                    ) {
+                        Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Close, contentDescription = null, tint = AccentRed, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Отменить", style = MaterialTheme.typography.labelMedium, color = AccentRed, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
                 TextButton(onClick = { output = "" }, enabled = output.isNotBlank() && !running) { Text("Очистить") }

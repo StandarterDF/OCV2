@@ -117,6 +117,11 @@ class SettingsStore(context: Context) {
         get() = readSet("favorite_projects")
         set(v) = writeSet("favorite_projects", v)
 
+    /** Sessions where agent questions (forms) are answered automatically with defaults. */
+    var autoAnswerForms: Set<String>
+        get() = readSet("auto_answer_forms")
+        set(v) = writeSet("auto_answer_forms", v)
+
     var chatFontScale: Float
         get() = prefs.getFloat("chat_font_scale", 1f)
         set(v) = prefs.edit().putFloat("chat_font_scale", v).apply()

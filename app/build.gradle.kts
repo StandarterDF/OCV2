@@ -20,8 +20,8 @@ android {
         applicationId = "pro.opencode.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.0.2"
+        versionCode = 4
+        versionName = "2.0.3"
         vectorDrawables { useSupportLibrary = true }
     }
 

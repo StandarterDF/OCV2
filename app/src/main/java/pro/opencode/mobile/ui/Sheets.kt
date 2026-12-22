@@ -47,6 +47,8 @@ import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -550,7 +552,8 @@ fun SessionInfoSheet(
                 InfoAction(Icons.Rounded.Delete, "Удалить", AccentRed, Modifier.weight(1f)) { onDismiss(); onDelete() }
             }
 
-            // Session-only auto-approve of tool permission requests.
+            // Session-only auto-approve of tool permission requests, with an optional
+            // sub-option that also answers agent questions with defaults.
             SectionCard {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
@@ -565,13 +568,13 @@ fun SessionInfoSheet(
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Принимать решения автоматически",
+                            text = "Инструменты разрешаются без подтверждения",
                             style = MaterialTheme.typography.bodyMedium,
                             color = if (session.autoApprove) AccentAmber else MaterialTheme.colorScheme.onSurface,
                             fontWeight = if (session.autoApprove) FontWeight.SemiBold else FontWeight.Normal,
                         )
                         Text(
-                            text = "Только для этой сессии: инструменты разрешаются без подтверждения.",
+                            text = "Только для этой сессии.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -588,6 +591,31 @@ fun SessionInfoSheet(
                             uncheckedBorderColor = MaterialTheme.colorScheme.outlineVariant,
                         ),
                     )
+                }
+                if (session.autoApprove) {
+                    val formsAuto = vm.sessionAutoAnswersForms(session.id)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { vm.setAutoAnswerForms(session.id, !formsAuto) }
+                            .padding(start = 16.dp, end = 14.dp, top = 2.dp, bottom = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = formsAuto,
+                            onCheckedChange = { vm.setAutoAnswerForms(session.id, it) },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = MaterialTheme.colorScheme.primary,
+                                uncheckedColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            ),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Вопросы агента получают ответ по умолчанию",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
                 }
             }
 

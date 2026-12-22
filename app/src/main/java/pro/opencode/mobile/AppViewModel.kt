@@ -50,6 +50,7 @@ import pro.opencode.mobile.data.SkillInfo
 import pro.opencode.mobile.data.TokenUsage
 import pro.opencode.mobile.data.UiMessage
 import pro.opencode.mobile.data.activeRootSessions as resolveActiveRootSessions
+import pro.opencode.mobile.data.autoFormAnswer
 import pro.opencode.mobile.data.unreadOverviewSessions
 import pro.opencode.mobile.data.agentsToJson
 import pro.opencode.mobile.data.overviewPreviewFromRaw
@@ -261,6 +262,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         settings.chatFontScale = v
     }
     var favoriteProjects by mutableStateOf(settings.favoriteProjects)
+        private set
+    /** Sessions where agent questions are answered automatically (second checkbox under auto-approve). */
+    var autoAnswerForms by mutableStateOf(settings.autoAnswerForms)
         private set
     var hiddenModels by mutableStateOf(settings.hiddenModels)
         private set
@@ -1414,11 +1418,75 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Reload pending agent forms and the inbox queue of the open session. */
+    /** True when the session (or an ancestor) has auto-approve enabled. */
+    fun isAutoApproveFor(sessionId: String): Boolean {
+        var cur: String? = sessionId
+        val seen = HashSet<String>()
+        while (cur != null && seen.add(cur)) {
+            val auto = sessions.firstOrNull { it.id == cur }?.autoApprove
+                ?: currentSession?.takeIf { it.id == cur }?.autoApprove
+            if (auto == true) return true
+            cur = sessionParents[cur]
+        }
+        return false
+    }
+
+    /** True when the session (or an ancestor) answers agent questions automatically. */
+    fun sessionAutoAnswersForms(sessionId: String): Boolean {
+        if (!isAutoApproveFor(sessionId)) return false
+        var cur: String? = sessionId
+        val seen = HashSet<String>()
+        while (cur != null && seen.add(cur)) {
+            if (cur in autoAnswerForms) return true
+            cur = sessionParents[cur]
+        }
+        return false
+    }
+
+    fun setAutoAnswerForms(id: String, enabled: Boolean) {
+        autoAnswerForms = if (enabled) autoAnswerForms + id else autoAnswerForms - id
+        settings.autoAnswerForms = autoAnswerForms
+        if (enabled) {
+            forms.filter { it.sessionID == id || isAutoApproveFor(it.sessionID) && sessionAutoAnswersForms(it.sessionID) }
+                .forEach { form -> autoFormAnswer(form)?.let { autoReplyForm(form, it) } }
+        }
+    }
+
+    private val autoReplyingForms = HashSet<String>()
+
+    private fun autoReplyForm(form: FormInfo, answer: JSONObject) {
+        if (!autoReplyingForms.add(form.id)) return
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.replyForm(form.sessionID, form.id, answer) }
+                forms = forms.filter { it.id != form.id }
+            } catch (e: Exception) {
+                if (form.sessionID == currentSessionId && forms.none { it.id == form.id }) forms = forms + form
+                notice = e.message ?: "Не удалось ответить на вопрос автоматически"
+            } finally {
+                autoReplyingForms.remove(form.id)
+            }
+        }
+    }
+
+    private fun autoReplyFormIfEnabled(form: FormInfo): Boolean {
+        if (!sessionAutoAnswersForms(form.sessionID)) return false
+        val answer = autoFormAnswer(form) ?: return false
+        autoReplyForm(form, answer)
+        return true
+    }
+
     private suspend fun refreshFormsAndInbox(id: String) {
         val f = runCatching { withContext(Dispatchers.IO) { api.listForms(id) } }.getOrNull()
         val ib = runCatching { withContext(Dispatchers.IO) { api.listInbox(id) } }.getOrNull()
         if (currentSessionId == id) {
-            if (f != null) forms = f
+            if (f != null) {
+                val manual = ArrayList<FormInfo>()
+                for (form in f) {
+                    if (!autoReplyFormIfEnabled(form)) manual.add(form)
+                }
+                forms = manual
+            }
             if (ib != null) inbox = ib
         }
     }
@@ -2081,6 +2149,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (enabled) {
                     // Nothing left to ask in this session; the server will auto-allow new requests.
                     permissions = permissions.filter { it.sessionID != id }
+                } else {
+                    // The questions checkbox is shown only under the tool-permission switch.
+                    setAutoAnswerForms(id, false)
                 }
                 scheduleSessionsRefresh(250)
             } catch (e: Exception) {
@@ -2892,6 +2963,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             "form.created" -> {
                 val form = data.optJSONObject("form")?.let(::parseFormInfo)
                 if (form != null) {
+                    if (autoReplyFormIfEnabled(form)) return
                     if (form.sessionID == currentSessionId && forms.none { it.id == form.id }) forms = forms + form
                     val title = sessions.firstOrNull { it.id == form.sessionID }?.displayTitle ?: "Сессия"
                     notifyBackground("Вопрос агента", "$title: ${form.title}", "form_${form.id}", form.sessionID)

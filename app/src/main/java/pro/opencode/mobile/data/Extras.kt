@@ -74,6 +74,61 @@ fun parseFormInfo(o: JSONObject): FormInfo {
     )
 }
 
+/**
+ * Automatic answer for an agent question when "decide automatically" is on.
+ * Fields use their defaults; choices without a default pick the first option, booleans
+ * default to true, free text falls back to the placeholder or a neutral reply.
+ * Returns null if the form has an external field that cannot be answered automatically.
+ */
+fun autoFormAnswer(form: FormInfo): JSONObject? {
+    if (form.fields.any { !it.hidden && it.type == "external" }) return null
+    val answer = JSONObject()
+    var hasValue = false
+    form.fields.filterNot { it.hidden }.forEach { f ->
+        when (f.type) {
+            "boolean" -> {
+                val value = if (f.defaultText.isNotBlank()) f.defaultBool else true
+                answer.put(f.key, value)
+                hasValue = true
+            }
+            "multiselect" -> {
+                val values: List<String> = when {
+                    f.defaultList.isNotEmpty() -> f.defaultList
+                    f.options.isNotEmpty() && f.required -> listOf(f.options.first().value)
+                    else -> emptyList()
+                }
+                if (values.isNotEmpty()) {
+                    answer.put(f.key, JSONArray(values))
+                    hasValue = true
+                }
+            }
+            "number", "integer" -> {
+                val raw = f.defaultText.ifBlank { f.options.firstOrNull()?.value.orEmpty() }
+                val num: Number? = if (f.type == "integer") raw.toLongOrNull() else raw.toDoubleOrNull()
+                if (num != null) {
+                    answer.put(f.key, num)
+                    hasValue = true
+                }
+            }
+            else -> {
+                val value = if (f.type == "string" && f.options.isNotEmpty()) {
+                    val def = f.defaultText
+                    if (def.isNotBlank() && f.options.any { it.value == def }) def else f.options.first().value
+                } else {
+                    f.defaultText.ifBlank {
+                        f.placeholder ?: if (f.required) "На усмотрение агента" else ""
+                    }
+                }
+                if (value.isNotBlank()) {
+                    answer.put(f.key, value)
+                    hasValue = true
+                }
+            }
+        }
+    }
+    return if (hasValue) answer else null
+}
+
 fun parseForms(o: JSONObject): List<FormInfo> {
     val arr = o.optJSONArray("data") ?: return emptyList()
     return (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let(::parseFormInfo) }

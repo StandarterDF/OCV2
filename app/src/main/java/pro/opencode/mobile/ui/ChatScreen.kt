@@ -308,11 +308,23 @@ fun ChatScreen(vm: AppViewModel) {
     // Draft is restored per session and saved on every edit.
     var composerValue by remember(sessionId) { mutableStateOf(TextFieldValue(vm.draftFor(sessionId ?: ""))) }
     val input = composerValue.text
+    var attachments by remember(sessionId) { mutableStateOf<List<UiAttachment>>(emptyList()) }
     fun updateInput(v: String) {
         composerValue = TextFieldValue(v, TextRange(v.length))
         sessionId?.let { vm.saveDraft(it, v) }
     }
-    var attachments by remember(sessionId) { mutableStateOf<List<UiAttachment>>(emptyList()) }
+    fun addImageAttachment(a: UiAttachment) {
+        if (!a.mime.startsWith("image/", ignoreCase = true)) {
+            attachments = attachments + a
+            return
+        }
+        val number = attachments.count { it.mime.startsWith("image/", ignoreCase = true) } + 1
+        attachments = attachments + a
+        val cur = composerValue
+        val (text, cursor) = insertImageMarker(cur.text, cur.selection.start, number)
+        composerValue = TextFieldValue(text, TextRange(cursor))
+        sessionId?.let { vm.saveDraft(it, text) }
+    }
     val composerTrigger = remember(input) { findComposerTrigger(input) }
     val composerSuggestions = remember(input, vm.commands, vm.skills, vm.agents) {
         buildComposerSuggestions(input, vm.commands, vm.skills, vm.agents)
@@ -353,7 +365,7 @@ fun ChatScreen(vm: AppViewModel) {
         if (uris.isNotEmpty()) {
             scope.launch {
                 val loaded = uris.mapNotNull { uri -> loadImageAttachment(context, uri, compress = vm.networkRemote) }
-                if (loaded.isNotEmpty()) attachments = attachments + loaded
+                loaded.forEach { addImageAttachment(it) }
                 if (loaded.size < uris.size) vm.notice = "Не удалось прикрепить ${uris.size - loaded.size} изображений"
             }
         }
@@ -364,7 +376,7 @@ fun ChatScreen(vm: AppViewModel) {
         if (ok && uri != null) {
             scope.launch {
                 val a = loadImageAttachment(context, uri, compress = vm.networkRemote)
-                if (a != null) attachments = attachments + a else vm.notice = "Не удалось прикрепить фото"
+                if (a != null) addImageAttachment(a) else vm.notice = "Не удалось прикрепить фото"
             }
         }
     }
@@ -380,7 +392,7 @@ fun ChatScreen(vm: AppViewModel) {
         if (uri != null) {
             scope.launch {
                 val a = loadFileAttachment(context, uri, compress = vm.networkRemote)
-                if (a != null) attachments = attachments + a else vm.notice = "Файл слишком большой (максимум 10 МБ)"
+                if (a != null) addImageAttachment(a) else vm.notice = "Файл слишком большой (максимум 10 МБ)"
             }
         }
     }
@@ -445,7 +457,7 @@ fun ChatScreen(vm: AppViewModel) {
 
     fun attachBitmap(bmp: Bitmap) {
         val a = bitmapToAttachment(bmp, "image_${System.currentTimeMillis()}.jpg", compress = vm.networkRemote)
-        attachments = attachments + a
+        addImageAttachment(a)
         vm.notice = "Изображение добавлено в поле ввода"
     }
 
@@ -698,7 +710,18 @@ fun ChatScreen(vm: AppViewModel) {
                             attachments.forEachIndexed { i, a ->
                                 AttachmentChip(
                                     a = a,
-                                    onRemove = { attachments = attachments.filterIndexed { idx, _ -> idx != i } },
+                                    onRemove = {
+                                        val imageNumber = attachments.take(i).count { it.mime.startsWith("image/", ignoreCase = true) } + 1
+                                        val wasImage = a.mime.startsWith("image/", ignoreCase = true)
+                                        attachments = attachments.filterIndexed { idx, _ -> idx != i }
+                                        if (wasImage) {
+                                            val cur = composerValue
+                                            val text = removeImageMarker(cur.text, imageNumber)
+                                            val cursor = cur.selection.start.coerceAtMost(text.length)
+                                            composerValue = TextFieldValue(text, TextRange(cursor))
+                                            sessionId?.let { vm.saveDraft(it, text) }
+                                        }
+                                    },
                                     onEdited = { edited -> attachments = attachments.mapIndexed { idx, cur -> if (idx == i) edited else cur } },
                                 )
                             }
