@@ -104,6 +104,11 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean("background_sync_chat", true)
         set(v) = prefs.edit().putBoolean("background_sync_chat", v).apply()
 
+    /** Auto-archive root sessions untouched for more than N days; 0 = never. */
+    var autoArchiveDays: Int
+        get() = prefs.getInt("auto_archive_days", 0).let { if (it in AUTO_ARCHIVE_DAY_OPTIONS) it else 0 }
+        set(v) = prefs.edit().putInt("auto_archive_days", if (v in AUTO_ARCHIVE_DAY_OPTIONS) v else 0).apply()
+
     var hideEmptyProjects: Boolean
         get() = prefs.getBoolean("hide_empty_projects", false)
         set(v) = prefs.edit().putBoolean("hide_empty_projects", v).apply()
@@ -196,5 +201,10 @@ class SettingsStore(context: Context) {
 
     fun clearConnection() {
         prefs.edit().remove("server_url").remove("password").apply()
+    }
+
+    companion object {
+        /** Allowed auto-archive thresholds in days (0 = disabled). */
+        val AUTO_ARCHIVE_DAY_OPTIONS = setOf(0, 3, 7, 30)
     }
 }

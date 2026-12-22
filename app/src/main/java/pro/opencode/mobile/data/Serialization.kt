@@ -22,6 +22,8 @@ fun SessionInfo.toJson(): JSONObject = JSONObject().apply {
     put("time", JSONObject().apply {
         put("created", created)
         put("updated", updated)
+        if (idle != null) put("idle", idle)
+        if (viewed != null) put("viewed", viewed)
         if (archived != null) put("archived", archived)
     })
     put("location", JSONObject().put("directory", locationDir))

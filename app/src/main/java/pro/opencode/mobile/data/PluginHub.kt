@@ -104,6 +104,26 @@ fun resolvePluginSource(rawUrl: String): PluginSourceRef? {
     return PluginSourceRef.Direct(url)
 }
 
+/** jsDelivr CDN URL for a file in a GitHub repository (used as a mirror when raw GitHub is blocked). */
+fun jsDelivrGithubRawUrl(owner: String, repo: String, ref: String, path: String): String {
+    val cleanPath = path.trim('/').split('/').filter { it.isNotBlank() }.joinToString("/") {
+        java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20")
+    }
+    val o = java.net.URLEncoder.encode(owner, "UTF-8").replace("+", "%20")
+    val r = java.net.URLEncoder.encode(repo, "UTF-8").replace("+", "%20")
+    val v = java.net.URLEncoder.encode(ref, "UTF-8").replace("+", "%20")
+    return "https://cdn.jsdelivr.net/gh/$o/$r@$v/$cleanPath"
+}
+
+/** Convert a `raw.githubusercontent.com` link to its jsDelivr mirror, or null for other hosts. */
+fun jsDelivrGithubRawUrl(rawUrl: String): String? {
+    val uri = runCatching { URI(rawUrl) }.getOrNull() ?: return null
+    if (!uri.host.equals("raw.githubusercontent.com", ignoreCase = true)) return null
+    val segs = uri.path.orEmpty().trim('/').split('/').filter { it.isNotBlank() }
+    if (segs.size < 4) return null
+    return jsDelivrGithubRawUrl(segs[0], segs[1], segs[2], segs.drop(3).joinToString("/"))
+}
+
 /** Default human name for a newly added source: repo name for GitHub, file/host otherwise. */
 fun defaultSourceName(currentUrl: String): String {
     val ref = resolvePluginSource(currentUrl) ?: return "Источник"

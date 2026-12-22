@@ -1,5 +1,9 @@
-package pro.opencode.mobile.ui
+﻿package pro.opencode.mobile.ui
 
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +27,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Visibility
@@ -32,12 +37,10 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -61,6 +64,7 @@ import pro.opencode.mobile.data.ContentPart
 import pro.opencode.mobile.data.OFFICIAL_SOURCE_URL
 import pro.opencode.mobile.data.PluginSource
 import pro.opencode.mobile.data.filterCatalogPlugins
+import org.json.JSONObject
 
 /**
  * Full plugin manager: pull catalogs from any number of repositories/URLs, search across them,
@@ -74,6 +78,7 @@ fun PluginHubSheet(vm: AppViewModel, onDismiss: () -> Unit) {
     var query by remember { mutableStateOf("") }
     var sourceFilter by remember { mutableStateOf<String?>(null) }
     var addOpen by remember { mutableStateOf(false) }
+    var customOpen by remember { mutableStateOf(false) }
     var editSource by remember { mutableStateOf<PluginSource?>(null) }
     var deleteSource by remember { mutableStateOf<PluginSource?>(null) }
     var aliasTarget by remember { mutableStateOf<AppPlugin?>(null) }
@@ -159,6 +164,30 @@ fun PluginHubSheet(vm: AppViewModel, onDismiss: () -> Unit) {
                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(5.dp))
                     Text("Вернуть источник OC V2", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                }
+            }
+
+            // Custom plugin JSON from a file or clipboard (not tied to a repository).
+            Surface(
+                onClick = { customOpen = true },
+                shape = RoundedCornerShape(6.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(vertical = 10.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Rounded.FileUpload, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "Загрузить свой JSON-плагин",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             }
 
@@ -280,6 +309,13 @@ fun PluginHubSheet(vm: AppViewModel, onDismiss: () -> Unit) {
             initial = null,
             onDismiss = { addOpen = false },
             onSaved = { vm.notice = "Источник добавлен — загружаем каталог" },
+        )
+    }
+    if (customOpen) {
+        CustomPluginDialog(
+            vm = vm,
+            onDismiss = { customOpen = false },
+            onInstalled = { name -> vm.notice = "Плагин «$name» установлен" },
         )
     }
     editSource?.let { src ->
@@ -691,6 +727,123 @@ private fun SourceEditorDialog(
                 },
                 enabled = url.isNotBlank(),
             ) { Text(if (editing) "Сохранить" else "Добавить") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } },
+    )
+}
+
+@Composable
+private fun CustomPluginDialog(
+    vm: AppViewModel,
+    onDismiss: () -> Unit,
+    onInstalled: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    var text by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var fileName by remember { mutableStateOf<String?>(null) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val loaded = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    val sb = StringBuilder()
+                    val reader = input.bufferedReader(Charsets.UTF_8)
+                    val buf = CharArray(4096)
+                    while (sb.length < 200_000) {
+                        val n = reader.read(buf)
+                        if (n < 0) break
+                        sb.append(buf, 0, minOf(n, 200_000 - sb.length))
+                    }
+                    sb.toString()
+                }.orEmpty()
+            }.getOrNull()
+            if (loaded.isNullOrBlank()) {
+                error = "Не удалось прочитать JSON из файла"
+            } else {
+                text = loaded.trim()
+                fileName = uri.lastPathSegment?.substringAfterLast('/')
+                error = null
+            }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        title = { Text("Свой JSON-плагин") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Выберите JSON-файл плагина или вставьте JSON вручную. Плагин установится в приложение; включить его для конкретного проекта можно в «Проекты» → пазл у проекта.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (!fileName.isNullOrBlank()) {
+                    Text(
+                        "Файл: $fileName",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it; error = null },
+                    placeholder = {
+                        Text(
+                            "{\"id\": \"my-mcp\", \"name\": \"My MCP\", \"tools\": [\"my_*\"], \"title\": \"{input.action|вызов}\"}",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                        )
+                    },
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
+                    shape = RoundedCornerShape(6.dp),
+                    colors = fieldColors(),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 130.dp, max = 220.dp),
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    TextButton(onClick = {
+                        picker.launch(arrayOf("application/json", "text/plain", "*/*"))
+                    }) { Text("Выбрать файл", style = MaterialTheme.typography.labelSmall) }
+                    TextButton(onClick = {
+                        val clip = runCatching {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                        }.getOrNull()
+                        if (!clip.isNullOrBlank()) {
+                            text = clip.trim()
+                            fileName = null
+                            error = null
+                        } else {
+                            error = "Буфер обмена пуст"
+                        }
+                    }) { Text("Вставить из буфера", style = MaterialTheme.typography.labelSmall) }
+                }
+                if (error != null) {
+                    Text(error ?: "", style = MaterialTheme.typography.bodySmall, color = AccentRed)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val err = vm.installPluginFor(null, text)
+                    if (err == null) {
+                        val name = runCatching {
+                            val o = JSONObject(text.trim())
+                            o.optString("name").ifBlank { o.optString("id") }
+                        }.getOrDefault("")
+                        onInstalled(name.ifBlank { "без имени" })
+                        onDismiss()
+                    } else {
+                        error = err
+                    }
+                },
+                enabled = text.isNotBlank(),
+            ) { Text("Установить") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } },
     )

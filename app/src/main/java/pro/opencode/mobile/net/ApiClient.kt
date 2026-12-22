@@ -269,6 +269,11 @@ class ApiClient(private val baseUrlProvider: () -> String, private val passwordP
 
     suspend fun getSession(id: String): SessionInfo = SessionInfo.parse(JSONObject(get("/api/session/${enc(id)}")).getJSONObject("data"))
 
+    /** Marks the idle transition the viewer has seen as read (clears the unread reply). */
+    suspend fun viewSession(id: String, idle: Long) {
+        send("POST", "/api/session/${enc(id)}/view", emptyList(), JSONObject().put("idle", idle))
+    }
+
     suspend fun createSession(dir: String, agent: String? = null, model: ModelRef? = null, title: String? = null): SessionInfo {
         val body = JSONObject()
         body.put("location", JSONObject().put("directory", dir))

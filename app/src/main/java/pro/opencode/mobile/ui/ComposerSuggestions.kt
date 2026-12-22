@@ -93,3 +93,61 @@ fun applyComposerSuggestion(text: String, trigger: ComposerTrigger, suggestion: 
     val end = trigger.end.coerceIn(start, text.length)
     return text.substring(0, start) + suggestion.insert + text.substring(end)
 }
+
+enum class ComposerTokenKind { Command, Skill, Subagent }
+
+/** A finished "/command" or "@skill"/"@subagent" token inside the composer text. */
+data class ComposerToken(val start: Int, val end: Int, val kind: ComposerTokenKind, val id: String)
+
+private val tokenRegex = Regex("(?:^|\\s)([/@])([\\p{L}\\p{N}_.-]+)")
+
+/** Finds known command and mention tokens in [text] so the composer can highlight them. */
+fun findComposerTokens(
+    text: String,
+    commands: List<CommandInfo>,
+    skills: List<SkillInfo>,
+    agents: List<AgentInfo>,
+): List<ComposerToken> {
+    val out = ArrayList<ComposerToken>()
+    tokenRegex.findAll(text).forEach { m ->
+        val sigil = m.groupValues[1][0]
+        val token = m.groupValues[2]
+        val start = m.groups[1]?.range?.first ?: return@forEach
+        val end = start + 1 + token.length
+        if (sigil == '/') {
+            if (start == 0 && commands.any { it.name == token }) {
+                out.add(ComposerToken(start, end, ComposerTokenKind.Command, token))
+            }
+        } else {
+            val skill = skills.firstOrNull { it.id == token || it.name == token }
+            if (skill != null) {
+                out.add(ComposerToken(start, end, ComposerTokenKind.Skill, skill.id))
+            } else {
+                val ag = agents.firstOrNull { it.id == token && !it.hidden }
+                if (ag != null) out.add(ComposerToken(start, end, ComposerTokenKind.Subagent, ag.id))
+            }
+        }
+    }
+    return out
+}
+
+/** Result of collapsing a deletion that touched a mention token. */
+data class ComposerDeletion(val text: String, val cursor: Int)
+
+/**
+ * Deleting any character of a finished mention/command token removes the whole token
+ * instead of leaving a broken "@brows" fragment. Returns null for ordinary edits.
+ */
+fun wholeTokenDeletion(oldText: String, newText: String, tokens: List<ComposerToken>): ComposerDeletion? {
+    if (newText.length >= oldText.length) return null
+    var prefix = 0
+    while (prefix < oldText.length && prefix < newText.length && oldText[prefix] == newText[prefix]) prefix++
+    var suffix = 0
+    while (suffix < oldText.length - prefix && suffix < newText.length - prefix &&
+        oldText[oldText.length - 1 - suffix] == newText[newText.length - 1 - suffix]
+    ) suffix++
+    val delStart = prefix
+    val delEnd = oldText.length - suffix
+    val token = tokens.firstOrNull { delStart < it.end && delEnd > it.start } ?: return null
+    return ComposerDeletion(oldText.removeRange(token.start, token.end), token.start)
+}

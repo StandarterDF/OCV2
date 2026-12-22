@@ -23,19 +23,37 @@ fun formatRelativeTime(ts: Long, now: Long = System.currentTimeMillis()): String
     }
 }
 
-/** Compact timestamp for the ledger gutter: 14:02 / вчера / 3 дек. */
+/** Compact relative time for feed rows: "сейчас", "1 мин", "3 ч", "2 дн". */
+fun formatShortRelativeTime(ts: Long, now: Long = System.currentTimeMillis()): String {
+    if (ts <= 0L) return ""
+    val diff = (now - ts).coerceAtLeast(0L)
+    val min = diff / 60_000L
+    val hours = diff / 3_600_000L
+    val days = diff / 86_400_000L
+    return when {
+        min < 1 -> "сейчас"
+        min < 60 -> "$min мин"
+        hours < 24 -> "$hours ч"
+        else -> "$days дн"
+    }
+}
+
+/** Compact timestamp for the ledger gutter: 14:02 / вчера / 19.01 / 19.01.25. */
 fun formatLedgerTime(ts: Long, now: Long = System.currentTimeMillis()): String {
     if (ts <= 0L) return ""
     val calNow = Calendar.getInstance().apply { timeInMillis = now }
     val calTs = Calendar.getInstance().apply { timeInMillis = ts }
     val sameDay = calNow.get(Calendar.YEAR) == calTs.get(Calendar.YEAR) && calNow.get(Calendar.DAY_OF_YEAR) == calTs.get(Calendar.DAY_OF_YEAR)
     if (sameDay) return SimpleDateFormat("HH:mm", Locale("ru")).format(Date(ts))
-    val diff = now - ts
-    return when {
-        diff < 48 * 3_600_000L -> "вчера"
-        diff < 365L * 86_400_000L -> SimpleDateFormat("d MMM", Locale("ru")).format(Date(ts)).lowercase()
-        else -> SimpleDateFormat("d MMM yy", Locale("ru")).format(Date(ts)).lowercase()
+    val calYesterday = Calendar.getInstance().apply {
+        timeInMillis = now
+        add(Calendar.DAY_OF_YEAR, -1)
     }
+    val isYesterday = calYesterday.get(Calendar.YEAR) == calTs.get(Calendar.YEAR) &&
+        calYesterday.get(Calendar.DAY_OF_YEAR) == calTs.get(Calendar.DAY_OF_YEAR)
+    if (isYesterday) return "вчера"
+    val sameYear = calNow.get(Calendar.YEAR) == calTs.get(Calendar.YEAR)
+    return SimpleDateFormat(if (sameYear) "dd.MM" else "dd.MM.yy", Locale("ru")).format(Date(ts))
 }
 
 fun formatClock(ts: Long): String {
@@ -60,6 +78,7 @@ fun formatDuration(ms: Long?): String {
 fun formatCount(n: Long): String = String.format(Locale.US, "%,d", n).replace(',', '\u00A0')
 
 fun formatTokens(n: Long): String = when {
+    n >= 1_000_000_000 -> String.format(Locale.US, "%.1fB", n / 1_000_000_000.0)
     n >= 1_000_000 -> String.format(Locale.US, "%.1fM", n / 1_000_000.0)
     n >= 10_000 -> String.format(Locale.US, "%.0fK", n / 1_000.0)
     n >= 1_000 -> String.format(Locale.US, "%.1fK", n / 1_000.0)

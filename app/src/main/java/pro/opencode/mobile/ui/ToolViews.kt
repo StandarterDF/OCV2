@@ -1,4 +1,4 @@
-@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+﻿@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 
 package pro.opencode.mobile.ui
 
@@ -49,11 +49,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -155,6 +153,9 @@ fun toolImageSources(tool: ContentPart.Tool): List<String> {
     }
     return emptyList()
 }
+
+/** True for a tool call that returns a picture (read/image/view of a raster file or data URL). */
+fun isImageReadTool(tool: ContentPart.Tool): Boolean = toolImageSources(tool).isNotEmpty()
 
 fun toolSummary(tool: ContentPart.Tool): String {
     val input = tool.input

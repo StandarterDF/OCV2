@@ -241,6 +241,17 @@ fun turnSubagents(turn: List<UiMessage>): List<Pair<Int, ContentPart.Tool>> {
 
 private fun specialTool(p: ContentPart): Boolean = isSkillTool(p) || isSubagentTool(p)
 
+/** Image-read tool calls: shown inline in the turn (outside the collapsed group) with the picture open. */
+fun turnImageTools(turn: List<UiMessage>): List<Pair<Int, ContentPart.Tool>> {
+    val out = ArrayList<Pair<Int, ContentPart.Tool>>()
+    turn.forEachIndexed { msgIdx, m ->
+        m.content.forEach { p ->
+            if (p is ContentPart.Tool && !specialTool(p) && isImageReadTool(p)) out.add(msgIdx to p)
+        }
+    }
+    return out
+}
+
 /**
  * Tool calls of a turn that a display plugin renders inline (like skills and subagents): they are
  * taken out of the collapsible tools group and shown as plugin cards in the chat flow.

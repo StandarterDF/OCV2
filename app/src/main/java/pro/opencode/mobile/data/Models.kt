@@ -251,9 +251,16 @@ data class SessionInfo(
     val subpath: String?,
     /** True when the session ruleset allows everything: tool permission requests are auto-approved. */
     val autoApprove: Boolean = false,
+    /** Last idle transition (turn finished) reported by the server. */
+    val idle: Long? = null,
+    /** Idle transition the viewer has already marked as viewed. */
+    val viewed: Long? = null,
 ) {
     val displayTitle: String get() = title.ifBlank { "Без названия" }
     val isArchived: Boolean get() = archived != null && archived > 0
+    /** A finished turn newer than the last viewed idle transition is an unread reply. */
+    val hasUnreadReply: Boolean
+        get() = parentID == null && !isArchived && idle != null && idle > (viewed ?: 0L)
 
     companion object {
         /**
@@ -291,6 +298,8 @@ data class SessionInfo(
                 outcome = o.str("outcome"),
                 subpath = o.str("subpath"),
                 autoApprove = parseAutoApprove(o),
+                idle = time?.let { if (it.has("idle") && !it.isNull("idle")) it.longOr("idle") else null },
+                viewed = time?.let { if (it.has("viewed") && !it.isNull("viewed")) it.longOr("viewed") else null },
             )
         }
     }

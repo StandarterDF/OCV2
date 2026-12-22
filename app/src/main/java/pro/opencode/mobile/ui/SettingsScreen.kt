@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.FormatSize
 import androidx.compose.material.icons.rounded.Storage
@@ -513,6 +514,28 @@ fun SettingsScreen(vm: AppViewModel) {
                             icon = Icons.Rounded.FolderOpen,
                             checked = vm.hideEmptyProjects,
                             onCheckedChange = { vm.changeHideEmptyProjects(it) },
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                        Row(modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Archive, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Автоархивация сессий", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+                                Text(
+                                    when (vm.autoArchiveDays) {
+                                        0 -> "Выключено — сессии остаются в списке, пока вы не отправите их в архив вручную"
+                                        else -> "В архив уходят сессии без активности дольше ${vm.autoArchiveDays} дн. · закреплённые и запущенные не трогаются"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        SegmentedControl(
+                            options = listOf("0" to "Выкл", "3" to "3 дня", "7" to "7 дней", "30" to "30 дней"),
+                            selected = vm.autoArchiveDays.toString(),
+                            onSelect = { vm.changeAutoArchiveDays(it.toInt()) },
+                            modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 12.dp),
                         )
                     }
                 }

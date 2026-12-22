@@ -9,6 +9,11 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import pro.opencode.mobile.data.AgentInfo
+import pro.opencode.mobile.data.cleanOverviewPreview
+import pro.opencode.mobile.data.activeRootSessions
+import pro.opencode.mobile.data.overviewPreviewFromRaw
+import pro.opencode.mobile.data.sessionsToAutoArchive
+import pro.opencode.mobile.data.unreadOverviewSessions
 import pro.opencode.mobile.data.AnsiTerminal
 import pro.opencode.mobile.data.AppPlugin
 import pro.opencode.mobile.data.CommandInfo
@@ -32,10 +37,13 @@ import pro.opencode.mobile.data.isTodoToolName
 import pro.opencode.mobile.data.parseTodoItems
 import pro.opencode.mobile.ui.ChatRow
 import pro.opencode.mobile.ui.ComposerSuggestion
+import pro.opencode.mobile.ui.ComposerTokenKind
 import pro.opencode.mobile.ui.agentColor
 import pro.opencode.mobile.ui.applyComposerSuggestion
 import pro.opencode.mobile.ui.buildComposerSuggestions
+import pro.opencode.mobile.ui.findComposerTokens
 import pro.opencode.mobile.ui.findComposerTrigger
+import pro.opencode.mobile.ui.wholeTokenDeletion
 import pro.opencode.mobile.ui.backgroundResultPreview
 import pro.opencode.mobile.ui.buildChatRows
 import pro.opencode.mobile.ui.collectActiveSubagents
@@ -64,6 +72,7 @@ import pro.opencode.mobile.data.applyPluginAlias
 import pro.opencode.mobile.data.defaultPluginSources
 import pro.opencode.mobile.data.defaultSourceName
 import pro.opencode.mobile.data.filterCatalogPlugins
+import pro.opencode.mobile.data.jsDelivrGithubRawUrl
 import pro.opencode.mobile.data.normalizePluginSourceUrl
 import pro.opencode.mobile.data.parsePluginAliases
 import pro.opencode.mobile.data.parsePluginSources
@@ -84,6 +93,7 @@ import pro.opencode.mobile.net.longToIpv4
 import pro.opencode.mobile.ui.MdBlock
 import pro.opencode.mobile.ui.mathToUnicode
 import pro.opencode.mobile.ui.formatLedgerTime
+import pro.opencode.mobile.ui.formatShortRelativeTime
 import pro.opencode.mobile.ui.formatRelativeTime
 import pro.opencode.mobile.ui.formatTokens
 import pro.opencode.mobile.ui.parseMarkdown
@@ -650,6 +660,15 @@ class CoreTest {
         assertEquals(listOf("E:/p/photo.JPG"), pro.opencode.mobile.ui.toolImageSources(pathOnly))
         assertTrue(pro.opencode.mobile.ui.isImagePath("E:/p/a.webp"))
         assertFalse(pro.opencode.mobile.ui.isImagePath("E:/p/a.kt"))
+
+        // Image reads are promoted inline (outside the collapsed group) and shown expanded.
+        val imgMsg = UiMessage(id = "a1", type = "assistant", created = 1, content = listOf(part, pathOnly))
+        val inline = pro.opencode.mobile.ui.turnImageTools(listOf(imgMsg))
+        assertEquals(listOf("call_1", "c2"), inline.map { it.second.callId })
+        assertTrue(pro.opencode.mobile.ui.isImageReadTool(part))
+        val plain = ContentPart.Tool(callId = "c3", name = "read", status = "completed", input = JSONObject("""{"path":"E:/p/Main.kt"}"""))
+        assertFalse(pro.opencode.mobile.ui.isImageReadTool(plain))
+        assertTrue(pro.opencode.mobile.ui.turnGroupParts(listOf(imgMsg), true, setOf("call_1", "c2")).isEmpty())
     }
 
     @Test
@@ -944,6 +963,25 @@ class CoreTest {
         assertEquals("привет @browser ", applyComposerSuggestion("привет @br", trigger, ComposerSuggestion.Skill(skills[2])))
         val tCmd = findComposerTrigger("/rev")!!
         assertEquals("/review ", applyComposerSuggestion("/rev", tCmd, ComposerSuggestion.Command(commands[0])))
+
+        // finished tokens are detected for highlighting
+        val tokens = findComposerTokens("сделай @browser и @reviewer", commands, skills, agents)
+        assertEquals(listOf(ComposerTokenKind.Skill, ComposerTokenKind.Subagent), tokens.map { it.kind })
+        assertEquals(listOf("@browser", "@reviewer"), tokens.map { "сделай @browser и @reviewer".substring(it.start, it.end) })
+        assertEquals(ComposerTokenKind.Command, findComposerTokens("/review всё", commands, skills, agents).single().kind)
+        assertTrue(findComposerTokens("обычный mail@example.com", commands, skills, agents).isEmpty())
+
+        // deleting any character inside a mention removes the whole mention
+        val full = "привет @browser"
+        val fullTokens = findComposerTokens(full, commands, skills, agents)
+        val broken = wholeTokenDeletion(full, "привет @browse", fullTokens)
+        assertEquals("привет ", broken?.text)
+        assertEquals(7, broken?.cursor)
+        // deleting the separator space is a normal edit
+        val withSpace = "привет @browser "
+        assertNull(wholeTokenDeletion(withSpace, "привет @browser", findComposerTokens(withSpace, commands, skills, agents)))
+        // normal text edits are untouched
+        assertNull(wholeTokenDeletion("привет", "приве", emptyList()))
     }
 
     @Test
@@ -1240,6 +1278,8 @@ class CoreTest {
     fun formattingHelpers() {
         assertEquals("1.2K", formatTokens(1234))
         assertEquals("1.5M", formatTokens(1_500_000))
+        assertEquals("2.4B", formatTokens(2_400_000_000))
+        assertEquals("2.5B", formatTokens(2_472_700_000))
         assertEquals("—", formatCost(0.0))
         assertEquals("$0.0012", formatCost(0.0012))
         assertEquals("$0.01", formatCost(0.012))
@@ -1251,7 +1291,8 @@ class CoreTest {
         // ledger gutter: HH:mm for today, compact date otherwise
         assertEquals(5, formatLedgerTime(now - 60_000, now).length)
         assertEquals("вчера", formatLedgerTime(now - 26 * 3_600_000, now))
-        assertTrue(formatLedgerTime(now - 10 * 86_400_000L, now).contains(" "))
+        val olderDate = formatLedgerTime(now - 10 * 86_400_000L, now)
+        assertTrue(Regex("\\d{2}\\.\\d{2}(\\.\\d{2})?").matches(olderDate))
     }
 
     @Test
@@ -1519,6 +1560,17 @@ class CoreTest {
         assertEquals("repo", defaultSourceName("https://github.com/user/repo"))
         assertEquals("x", defaultSourceName("https://example.com/plugins/x.json"))
 
+        // CDN mirror URLs for raw GitHub files (fallback when raw.githubusercontent is blocked).
+        assertEquals(
+            "https://cdn.jsdelivr.net/gh/user/repo@main/plugins/x.json",
+            jsDelivrGithubRawUrl("user", "repo", "main", "plugins/x.json"),
+        )
+        assertEquals(
+            "https://cdn.jsdelivr.net/gh/user/repo@dev/plugins/x.json",
+            jsDelivrGithubRawUrl("https://raw.githubusercontent.com/user/repo/dev/plugins/x.json"),
+        )
+        assertNull(jsDelivrGithubRawUrl("https://example.com/plugins/x.json"))
+
         // Sources and aliases round-trip through JSON.
         val sources = listOf(
             PluginSource("official", "OC V2", OFFICIAL_SOURCE_URL),
@@ -1552,5 +1604,117 @@ class CoreTest {
         assertTrue(filterCatalogPlugins(items, "нет такого", null).isEmpty())
         assertTrue(pro.opencode.mobile.data.jsonEquivalent(JSONObject("""{"a":1,"b":[1,2]}"""), JSONObject("""{"b":[1,2],"a":1}""")))
         assertFalse(pro.opencode.mobile.data.jsonEquivalent(JSONObject("""{"a":1}"""), JSONObject("""{"a":2}""")))
+    }
+
+    @Test
+    fun overviewShowsOnlySessionsWithUnreadReplyAndBuildsPreview() {
+        val now = 1_000_000_000_000L
+        val hour = 3_600_000L
+        fun session(
+            id: String,
+            updated: Long,
+            idle: Long? = null,
+            viewed: Long? = null,
+            parent: String? = null,
+            archived: Long? = null,
+        ) = SessionInfo.parse(JSONObject().apply {
+            put("id", id)
+            put("title", id)
+            put("time", JSONObject().apply {
+                put("updated", updated)
+                if (idle != null) put("idle", idle)
+                if (viewed != null) put("viewed", viewed)
+                if (archived != null) put("archived", archived)
+            })
+            if (parent != null) put("parentID", parent)
+        })
+        val list = listOf(
+            session("read", now - hour, idle = now - hour, viewed = now - hour),
+            session("unread-old", now - 10 * 60_000L, idle = now - 10 * 60_000L),
+            session("unread-new", now - 5 * 60_000L, idle = now - 5 * 60_000L, viewed = now - 2 * hour),
+            session("running-no-idle", now, idle = null, viewed = null),
+            session("child", now - 3 * 60_000L, idle = now - 3 * 60_000L, parent = "unread-new"),
+            session("archived", now - 2 * 60_000L, idle = now - 2 * 60_000L, archived = now - 60_000L),
+        )
+        val unread = unreadOverviewSessions(list, setOf("unread-old"))
+        assertEquals(listOf("unread-new", "unread-old"), unread.map { it.id })
+        assertTrue(unread.all { it.hasUnreadReply })
+        assertTrue(list.first { it.id == "read" }.hasUnreadReply.not())
+        // Very old unread replies still stay until viewed (no time-window duplication).
+        val old = session("old-unread", now - 100 * hour, idle = now - 100 * hour)
+        assertEquals(listOf("old-unread"), unreadOverviewSessions(listOf(old)).map { it.id })
+        // `idle` / `viewed` survive the local cache serialization.
+        val round = SessionInfo.parse(unread.first().toJson())
+        assertEquals(unread.first().idle, round.idle)
+        assertEquals(unread.first().viewed, round.viewed)
+        assertTrue(round.hasUnreadReply)
+
+        // Preview prefers the newest readable assistant text, skipping tool-only steps.
+        val raw = listOf(
+            JSONObject("""{"type":"assistant","content":[{"type":"tool","name":"edit","state":{"status":"completed"}}]}"""),
+            JSONObject("""{"type":"assistant","content":[{"type":"reasoning","text":"думаю"},{"type":"text","text":"**Готово**: [файл](https://x)\n\nвторая строка"}]}"""),
+            JSONObject("""{"type":"user","text":"старый вопрос"}"""),
+        )
+        assertEquals("Готово: файл вторая строка", overviewPreviewFromRaw(raw))
+        // User text is used while the agent has not produced an answer yet.
+        assertEquals(
+            "Новый вопрос",
+            overviewPreviewFromRaw(listOf(JSONObject("""{"type":"user","text":"Новый вопрос"}"""))),
+        )
+        // Background results and system rows are never previews.
+        assertEquals("", overviewPreviewFromRaw(listOf(JSONObject("""{"type":"user","text":"<background-result kind=\"subagent\">ok</background-result>"}"""))))
+        assertEquals("", cleanOverviewPreview("  \n  "))
+        assertEquals("сейчас", formatShortRelativeTime(now - 10_000L, now))
+        assertEquals("5 мин", formatShortRelativeTime(now - 5 * 60_000L, now))
+        assertEquals("3 ч", formatShortRelativeTime(now - 3 * hour, now))
+    }
+
+    @Test
+    fun autoArchivePicksOnlyStaleUnpinnedIdleRootSessions() {
+        val day = 24 * 3_600_000L
+        val now = 1_000_000_000_000L
+        fun session(id: String, updated: Long, archived: Long? = null, parent: String? = null) =
+            SessionInfo.parse(JSONObject().apply {
+                put("id", id)
+                put("title", id)
+                put("time", JSONObject().apply {
+                    put("updated", updated)
+                    if (archived != null) put("archived", archived)
+                })
+                if (parent != null) put("parentID", parent)
+            })
+        val list = listOf(
+            session("stale", now - 4 * day),
+            session("fresh", now - 2 * day),
+            session("pinned", now - 10 * day),
+            session("running", now - 10 * day),
+            session("archived", now - 10 * day, archived = now - day),
+            session("child", now - 10 * day, parent = "fresh"),
+            session("current", now - 10 * day),
+        )
+        val picked = sessionsToAutoArchive(
+            sessions = list,
+            pinnedIds = setOf("pinned"),
+            activeIds = setOf("running"),
+            now = now,
+            days = 3,
+            keepSessionId = "current",
+        )
+        assertEquals(listOf("stale"), picked.map { it.id })
+        assertTrue(sessionsToAutoArchive(list, now = now, days = 0).isEmpty())
+        // A 7-day threshold leaves the 4-day-old session alone.
+        assertTrue(sessionsToAutoArchive(listOf(session("stale", now - 4 * day)), now = now, days = 7).isEmpty())
+    }
+
+    @Test
+    fun activeRootSessionsIncludesParentsOfRunningSubagents() {
+        val parents = mapOf("child" to "root", "grandchild" to "child")
+        assertEquals(
+            setOf("root", "other"),
+            activeRootSessions(setOf("child", "grandchild", "other"), parents),
+        )
+        // Unknown active ids still count as roots; empty parent values are ignored.
+        assertEquals(setOf("root"), activeRootSessions(setOf("root"), mapOf("root" to "")))
+        assertTrue(activeRootSessions(emptySet(), parents).isEmpty())
     }
 }

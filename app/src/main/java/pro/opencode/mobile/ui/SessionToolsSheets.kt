@@ -1,4 +1,4 @@
-package pro.opencode.mobile.ui
+﻿package pro.opencode.mobile.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -38,12 +38,10 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -332,7 +330,7 @@ fun StatsSheet(vm: AppViewModel, onDismiss: () -> Unit) {
             val outTok = sessions.sumOf { it.tokens.output }
             val reasoning = sessions.sumOf { it.tokens.reasoning }
             val cacheRead = sessions.sumOf { it.tokens.cacheRead }
-            val active = sessions.count { vm.activeSessions.contains(it.id) }
+            val active = sessions.count { vm.activeRootSessions.contains(it.id) }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 StatTile("СТОИМОСТЬ", formatCost(totalCost), Modifier.weight(1f))
                 StatTile("СЕССИЙ", sessions.size.toString(), Modifier.weight(1f))

@@ -1,4 +1,4 @@
-package pro.opencode.mobile
+﻿package pro.opencode.mobile
 
 import android.app.Application
 import android.graphics.Bitmap
@@ -14,7 +14,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -46,7 +49,11 @@ import pro.opencode.mobile.data.SettingsStore
 import pro.opencode.mobile.data.SkillInfo
 import pro.opencode.mobile.data.TokenUsage
 import pro.opencode.mobile.data.UiMessage
+import pro.opencode.mobile.data.activeRootSessions as resolveActiveRootSessions
+import pro.opencode.mobile.data.unreadOverviewSessions
 import pro.opencode.mobile.data.agentsToJson
+import pro.opencode.mobile.data.overviewPreviewFromRaw
+import pro.opencode.mobile.data.sessionsToAutoArchive
 import pro.opencode.mobile.data.applyPluginAlias
 import pro.opencode.mobile.data.commandsToJson
 import pro.opencode.mobile.data.defaultSourceName
@@ -111,6 +118,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var activeSessions by mutableStateOf<Set<String>>(emptySet())
         private set
+    /** Child subagent session id -> its parent session id, learned from SSE and API lookups. */
+    var sessionParents by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+    private val sessionParentChecked = HashSet<String>()
+
+    /**
+     * Root sessions that are busy right now: directly active or having an active descendant
+     * (a running subagent child keeps its root session shown as working).
+     */
+    val activeRootSessions: Set<String>
+        get() = resolveActiveRootSessions(activeSessions, sessionParents)
+
+    /** True when the session itself is running or is a root with a running subagent. */
+    fun isSessionActive(id: String): Boolean = id in activeSessions || id in activeRootSessions
+
+    private fun rememberSessionParent(childId: String, parentId: String?) {
+        if (childId.isBlank() || parentId.isNullOrBlank()) return
+        subagentSessionIds += childId
+        if (sessionParents[childId] == parentId) return
+        sessionParents = sessionParents + (childId to parentId)
+        sessionParentChecked += childId
+    }
+
+    private fun recordParentFromData(data: JSONObject) {
+        val nested = data.optJSONObject("session")
+        val child = data.optString("sessionID")
+            .ifBlank { data.optString("id") }
+            .ifBlank { nested?.optString("id").orEmpty() }
+        val parent = data.optString("parentID").ifBlank { nested?.optString("parentID").orEmpty() }
+        if (child.isNotBlank() && parent.isNotBlank()) rememberSessionParent(child, parent)
+    }
     var models by mutableStateOf<List<ModelInfo>>(emptyList())
         private set
     var agents by mutableStateOf<List<AgentInfo>>(emptyList())
@@ -205,11 +243,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ---- settings-backed additions -----------------------------------------
     var notificationsEnabled by mutableStateOf(settings.notificationsEnabled)
         private set
+
+    /** Known subagent child sessions; they never post finish notifications (the root session does). */
+    private val subagentSessionIds = HashSet<String>()
     var backgroundWorkMinutes by mutableStateOf(settings.backgroundWorkMinutes)
         private set
     var backgroundSyncChat by mutableStateOf(settings.backgroundSyncChat)
         private set
     var hideEmptyProjects by mutableStateOf(settings.hideEmptyProjects)
+        private set
+    var autoArchiveDays by mutableStateOf(settings.autoArchiveDays)
         private set
     var chatFontScale by mutableStateOf(settings.chatFontScale)
         private set
@@ -276,6 +319,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    // ---- overview ----------------------------------------------------------
+    /** "Обзор обновлений" screen is open (full-screen overlay). */
+    var overviewOpen by mutableStateOf(false)
+        private set
+    /** Latest readable message preview per unread session. */
+    var overviewPreviews by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+    var overviewLoading by mutableStateOf(false)
+        private set
+    private var overviewJob: Job? = null
+    private var autoArchiveJob: Job? = null
 
     // ---- transient UI ------------------------------------------------------
     var notice by mutableStateOf<String?>(null)
@@ -988,6 +1043,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         settings.hideEmptyProjects = v
     }
 
+    fun changeAutoArchiveDays(days: Int) {
+        val n = if (days in SettingsStore.AUTO_ARCHIVE_DAY_OPTIONS) days else 0
+        autoArchiveDays = n
+        settings.autoArchiveDays = n
+        if (n > 0) autoArchiveOldSessions()
+    }
+
     fun toggleFavoriteProject(id: String) {
         favoriteProjects = if (favoriteProjects.contains(id)) favoriteProjects - id else favoriteProjects + id
         settings.favoriteProjects = favoriteProjects
@@ -1068,16 +1130,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun notifySessionFinished(sessionId: String, failed: Boolean, errorText: String? = null) {
         if (!notificationsEnabled || sessionId.isBlank()) return
+        if (sessionId in subagentSessionIds) return
         if (appInForeground && currentSessionId == sessionId) return
         val known = sessions.firstOrNull { it.id == sessionId } ?: currentSession?.takeIf { it.id == sessionId }
         if (known != null) {
-            if (known.parentID != null) return
+            if (known.parentID != null) {
+                subagentSessionIds += sessionId
+                return
+            }
             showFinishedNotification(known, failed, errorText)
             return
         }
         viewModelScope.launch {
             val fetched = withContext(Dispatchers.IO) { runCatching { api.getSession(sessionId) }.getOrNull() }
-            if (fetched?.parentID != null) return@launch
+            if (fetched == null) return@launch
+            if (fetched.parentID != null) {
+                subagentSessionIds += sessionId
+                return@launch
+            }
             if (!notificationsEnabled) return@launch
             if (appInForeground && currentSessionId == sessionId) return@launch
             showFinishedNotification(fetched, failed, errorText, sessionId)
@@ -1211,6 +1281,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val active = runCatching { withContext(Dispatchers.IO) { api.getActiveSessions() } }.getOrDefault(activeSessions)
         val projs = if (light) projects else runCatching { withContext(Dispatchers.IO) { api.listProjects() } }.getOrDefault(projects)
         val root = page.data.filter { it.parentID == null }
+        // Resolve active session ids that are not root rows (running subagent children) to their
+        // parent, so the root session is still shown as working while its subagents run.
+        val rootIds = root.mapTo(HashSet()) { it.id }
+        val unknownActive = active.filter { it !in rootIds && it !in sessionParents && sessionParentChecked.add(it) }
+        if (unknownActive.isNotEmpty()) {
+            val discovered = withContext(Dispatchers.IO) {
+                unknownActive.mapNotNull { id ->
+                    val s = runCatching { api.getSession(id) }.getOrNull() ?: return@mapNotNull null
+                    val pid = s.parentID
+                    if (!pid.isNullOrBlank()) id to pid else null
+                }.toMap()
+            }
+            if (discovered.isNotEmpty()) {
+                sessionParents = sessionParents + discovered
+                subagentSessionIds += discovered.keys
+            }
+        }
         sessions = root
         projects = projs
         activeSessions = active
@@ -1219,6 +1306,51 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         cache.put("active", JSONArray(active.toList()).toString())
         currentSession?.let { cur -> sessions.firstOrNull { it.id == cur.id }?.let { currentSession = it } }
         if (connection != ConnState.ONLINE) connection = ConnState.ONLINE
+        // The open chat in the foreground counts as read: mark its latest idle turn viewed.
+        if (appInForeground && !overviewOpen) {
+            currentSessionId?.let { sid ->
+                sessions.firstOrNull { it.id == sid }?.takeIf { it.hasUnreadReply }?.let { cur ->
+                    markSessionViewed(sid, cur.idle)
+                }
+            }
+        }
+        autoArchiveOldSessions()
+    }
+
+    /**
+     * Archives (on the server) root sessions untouched longer than the configured
+     * auto-archive threshold. Pinned, running and the currently open session are kept.
+     */
+    private fun autoArchiveOldSessions() {
+        val days = autoArchiveDays
+        if (days <= 0 || !appInForeground || !configured) return
+        if (autoArchiveJob?.isActive == true) return
+        val targets = sessionsToAutoArchive(
+            sessions = sessions,
+            pinnedIds = pinned,
+            activeIds = activeRootSessions,
+            now = System.currentTimeMillis(),
+            days = days,
+            keepSessionId = currentSessionId,
+        )
+        if (targets.isEmpty()) return
+        autoArchiveJob = viewModelScope.launch {
+            var archived = 0
+            for (s in targets) {
+                val ok = runCatching {
+                    withContext(Dispatchers.IO) { api.updateSession(s.id, archived = true) }
+                }.isSuccess
+                if (ok) {
+                    val now = System.currentTimeMillis()
+                    sessions = sessions.map { if (it.id == s.id) it.copy(archived = now) else it }
+                    archived++
+                }
+            }
+            if (archived > 0) {
+                cache.put("sessions", sessions.sessionsToJson())
+                notice = "В архив отправлено: $archived"
+            }
+        }
     }
 
     fun refreshSessionsOnly() {
@@ -1499,9 +1631,100 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var sessionBackStack: List<String> = emptyList()
 
     fun openSession(id: String) {
+        overviewOpen = false
         if (currentSessionId == id) return
         sessionBackStack = emptyList()
         openSessionInternal(id, null)
+    }
+
+    // ---- "Обзор обновлений": only unread replies ---------------------------
+
+    /**
+     * Marks [id]'s idle transition (the latest finished reply) as viewed, both locally
+     * and on the server so the unread item disappears from the overview.
+     */
+    fun markSessionViewed(id: String, idle: Long? = null) {
+        val s = sessions.firstOrNull { it.id == id } ?: currentSession?.takeIf { it.id == id } ?: return
+        val targetIdle = idle ?: s.idle ?: return
+        if (targetIdle <= (s.viewed ?: 0L)) return
+        val viewed = maxOf(s.viewed ?: 0L, targetIdle)
+        sessions = sessions.map { if (it.id == id) it.copy(viewed = viewed) else it }
+        if (currentSession?.id == id) currentSession = currentSession?.copy(viewed = viewed)
+        cache.put("sessions", sessions.sessionsToJson())
+        if (!configured) return
+        viewModelScope.launch {
+            runCatching { withContext(Dispatchers.IO) { api.viewSession(id, targetIdle) } }
+        }
+    }
+
+    fun openOverview() {
+        overviewOpen = true
+        if (configured) refreshSessionsOnly()
+        refreshOverview()
+    }
+
+    fun closeOverview() {
+        overviewOpen = false
+    }
+
+    /** Loads/refreshes last-message previews for unread sessions. */
+    fun refreshOverview(force: Boolean = false) {
+        if (!configured) return
+        if (overviewJob?.isActive == true) return
+        overviewJob = viewModelScope.launch {
+            overviewLoading = true
+            try {
+                loadOverviewPreviews(force)
+            } finally {
+                overviewLoading = false
+            }
+        }
+    }
+
+    private fun cachedOverviewPreview(id: String): Pair<Long, String>? =
+        cache.get("overview_preview:$id")?.let { raw ->
+            runCatching {
+                val o = JSONObject(raw)
+                o.optLong("updated") to o.optString("text")
+            }.getOrNull()
+        }
+
+    private suspend fun loadOverviewPreviews(force: Boolean) {
+        val targets = unreadOverviewSessions(sessions, activeRootSessions)
+        val targetIds = targets.map { it.id }.toSet()
+        val result = HashMap<String, String>()
+        val stale = ArrayList<SessionInfo>()
+        for (s in targets) {
+            val cached = cachedOverviewPreview(s.id)
+            if (!force && cached != null && cached.first == s.updated) {
+                result[s.id] = cached.second
+            } else {
+                overviewPreviews[s.id]?.let { result[s.id] = it }
+                stale.add(s)
+            }
+        }
+        overviewPreviews = result
+        if (stale.isEmpty() || connection != ConnState.ONLINE) return
+        val sem = Semaphore(4)
+        val fetched = coroutineScope {
+            stale.map { s ->
+                async(Dispatchers.IO) {
+                    sem.withPermit {
+                        val page = runCatching { api.getMessages(s.id, limit = 20, order = "desc") }.getOrNull()
+                            ?: return@withPermit null
+                        Triple(s.id, s.updated, overviewPreviewFromRaw(page.data))
+                    }
+                }
+            }.awaitAll()
+        }
+        val merged = HashMap(result)
+        for (item in fetched.filterNotNull()) {
+            val (id, updated, text) = item
+            cache.put("overview_preview:$id", JSONObject().put("updated", updated).put("text", text).toString())
+            merged[id] = text
+        }
+        overviewPreviews = merged.filterKeys { it in targetIds }
+        cacheBytes = cache.approximateBytes()
     }
 
     /**
@@ -1536,6 +1759,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             if (currentSessionId == target.id) return@launch
+            rememberSessionParent(target.id, target.parentID)
             // Subagent child sessions are opened in-place only: they must never be added to the
             // root sessions list, otherwise they show up as project sessions and vanish together
             // when the parent session is deleted (the server removes the whole subagent tree).
@@ -1558,6 +1782,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     runCatching { api.listSessions(limit = 200, parentID = parentId) }.getOrNull()?.data.orEmpty()
                 }
             } else emptyList()
+            children.forEach { rememberSessionParent(it.id, it.parentID) }
             val wanted = result.description?.trim().orEmpty()
             val agent = result.agent?.trim().orEmpty()
             fun norm(s: String) = s.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
@@ -1589,6 +1814,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun openSessionInternal(id: String, hint: SessionInfo?) {
+        overviewOpen = false
         currentSessionId = id
         chatError = null
         runError = null
@@ -1600,6 +1826,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         clearPendingDeltas()
         val s = hint ?: sessions.firstOrNull { it.id == id }
         currentSession = s
+        if (s != null && s.hasUnreadReply) markSessionViewed(id, s.idle)
         val cachedRaw = cache.get("messages:$id")
         messages = if (cachedRaw != null) {
             runCatching { parseMessages(JSONArray(cachedRaw)) }.getOrDefault(emptyList())
@@ -1618,6 +1845,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         currentSession = fresh
                         if (fresh.locationDir.isNotBlank()) ensureContext(fresh.locationDir)
                         sessions = sessions.map { if (it.id == id) fresh else it }
+                        if (fresh.hasUnreadReply && !overviewOpen) markSessionViewed(id, fresh.idle)
                     }
                 }
                 refreshMessagesInternal(id)
@@ -1999,7 +2227,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (text.isBlank() && attachments.isEmpty()) return
         if (sending) return
         val usedModel = currentSession?.model
-        val steering = whileRunning || activeSessions.contains(id)
+        val steering = whileRunning || isSessionActive(id)
         val now = System.currentTimeMillis()
         val local = UiMessage(
             id = "local_${now}",
@@ -2398,6 +2626,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearCache() {
         cache.clear()
+        overviewPreviews = emptyMap()
         cacheBytes = cache.approximateBytes()
         notice = "Кэш очищен"
     }
@@ -2444,6 +2673,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun onEvent(e: JSONObject) {
         val type = e.optString("type")
         val data = e.optJSONObject("data") ?: JSONObject()
+        runCatching { recordParentFromData(data) }
         // In the background the SSE reader already filters to notification-critical types.
         // Safeguard for a foreground/background race: never run UI sync work for other events.
         if (!appInForeground && !isBackgroundEssential(type)) return
@@ -2453,7 +2683,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 connectionError = null
                 if (appInForeground) scheduleResync() else scheduleBackgroundCatchup()
             }
-            "session.created", "session.forked" -> scheduleSessionsRefresh(250)
+            "session.created", "session.forked" -> {
+                val sid = data.optString("sessionID").ifBlank { data.optString("id") }
+                val nested = data.optJSONObject("session")
+                val parent = data.optString("parentID").ifBlank { nested?.optString("parentID").orEmpty() }
+                val childId = sid.ifBlank { nested?.optString("id").orEmpty() }
+                if (parent.isNotBlank() && childId.isNotBlank()) subagentSessionIds += childId
+                scheduleSessionsRefresh(250)
+            }
             "skill.updated", "command.updated" -> {
                 val dir = currentSession?.locationDir
                 if (!dir.isNullOrBlank()) ensureContext(dir, force = true)
@@ -2507,11 +2744,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             "session.execution.succeeded" -> {
                 val sid = data.optString("sessionID")
+                if (data.optString("parentID").isNotBlank()) subagentSessionIds += sid
                 finishExecution(sid)
                 notifySessionFinished(sid, failed = false)
             }
             "session.execution.failed" -> {
                 val id = data.optString("sessionID")
+                if (data.optString("parentID").isNotBlank()) subagentSessionIds += id
                 val msg = data.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
                     ?: data.optJSONObject("error")?.optString("type") ?: "Выполнение завершилось с ошибкой"
                 if (currentSessionId == id) runError = msg

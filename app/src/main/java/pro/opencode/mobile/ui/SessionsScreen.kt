@@ -1,4 +1,4 @@
-package pro.opencode.mobile.ui
+﻿package pro.opencode.mobile.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
@@ -78,6 +79,7 @@ import kotlinx.coroutines.withContext
 import pro.opencode.mobile.AppViewModel
 import pro.opencode.mobile.ConnState
 import pro.opencode.mobile.data.SessionInfo
+import pro.opencode.mobile.data.unreadOverviewSessions
 
 /** Underlined text tab used instead of pill chips. */
 @Composable
@@ -139,7 +141,7 @@ fun SessionsScreen(vm: AppViewModel, onNewChat: (String?) -> Unit) {
     }
 
     val filterProject = vm.projectFilter
-    val filtered = remember(vm.sessions, vm.pinned, vm.activeSessions, vm.projects, search, filter, sort, filterProject) {
+    val filtered = remember(vm.sessions, vm.pinned, vm.activeRootSessions, vm.projects, search, filter, sort, filterProject) {
         val list = vm.sessions.filter { s ->
             // Subagent child sessions are never separate rows in the project list.
             if (s.parentID != null) return@filter false
@@ -149,7 +151,7 @@ fun SessionsScreen(vm: AppViewModel, onNewChat: (String?) -> Unit) {
                 vm.projectNameFor(s).contains(search, true) ||
                 s.locationDir.contains(search, true)
             val matchesTab = when (filter) {
-                "active" -> vm.activeSessions.contains(s.id)
+                "active" -> vm.activeRootSessions.contains(s.id)
                 "pinned" -> vm.pinned.contains(s.id)
                 "archived" -> s.isArchived
                 else -> !s.isArchived
@@ -178,6 +180,9 @@ fun SessionsScreen(vm: AppViewModel, onNewChat: (String?) -> Unit) {
     val pinnedList = filtered.first
     val groups = filtered.second
     val totalFiltered = filtered.third.size
+    val overviewCount = remember(vm.sessions, vm.activeRootSessions) {
+        unreadOverviewSessions(vm.sessions, vm.activeRootSessions).size
+    }
     val filterOrder = listOf("all", "active", "pinned", "archived")
     val swipeThreshold = with(androidx.compose.ui.platform.LocalDensity.current) { 64.dp.toPx() }
 
@@ -240,7 +245,7 @@ fun SessionsScreen(vm: AppViewModel, onNewChat: (String?) -> Unit) {
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            if (vm.activeSessions.isNotEmpty()) {
+                            if (vm.activeRootSessions.isNotEmpty()) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.padding(top = 2.dp).clickable { filter = "active" },
@@ -248,7 +253,7 @@ fun SessionsScreen(vm: AppViewModel, onNewChat: (String?) -> Unit) {
                                     Dot(color = AccentAmber, size = 5.dp)
                                     Spacer(Modifier.width(6.dp))
                                     Text(
-                                        "РАБОТАЕТ ${vm.activeSessions.size} · ПОКАЗАТЬ".uppercase(),
+                                        "РАБОТАЕТ ${vm.activeRootSessions.size} · ПОКАЗАТЬ".uppercase(),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = AccentAmber,
                                         fontWeight = FontWeight.SemiBold,
@@ -279,7 +284,45 @@ fun SessionsScreen(vm: AppViewModel, onNewChat: (String?) -> Unit) {
                             }
                         }
                     }
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(2.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { vm.openOverview() }
+                            .padding(horizontal = 18.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            Icons.Rounded.Layers,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            text = "Обзор обновлений",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = overviewCount.toString(),
+                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = Mono),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Icon(
+                            Icons.Rounded.ChevronRight,
+                            contentDescription = "Открыть",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(start = 18.dp, end = 14.dp))
+                    Spacer(Modifier.height(6.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         SearchField(value = search, onValueChange = { search = it }, placeholder = "Поиск сессий и проектов", modifier = Modifier.weight(1f))
                         Box {
@@ -519,7 +562,7 @@ private fun SessionLedgerRow(
     onRename: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val running = vm.activeSessions.contains(session.id)
+    val running = vm.activeRootSessions.contains(session.id)
     val pinned = vm.pinned.contains(session.id)
     val active = vm.currentSessionId == session.id
     var menu by remember { mutableStateOf(false) }
@@ -539,7 +582,7 @@ private fun SessionLedgerRow(
             verticalAlignment = Alignment.Top,
         ) {
             // left gutter: time + running signal
-            Column(modifier = Modifier.width(44.dp).padding(top = 2.dp)) {
+            Column(modifier = Modifier.width(58.dp).padding(top = 2.dp)) {
                 Text(
                     text = formatLedgerTime(session.updated),
                     style = MaterialTheme.typography.labelSmall,
@@ -633,7 +676,7 @@ fun ProjectsScreen(vm: AppViewModel, onOpenChats: () -> Unit, onNewChat: (String
     var showProviders by remember { mutableStateOf(false) }
     var showBlobs by remember { mutableStateOf(false) }
     var showArtifacts by remember { mutableStateOf(false) }
-    val projects = remember(vm.projects, vm.sessions, vm.activeSessions, search, vm.hideEmptyProjects, vm.favoriteProjects) {
+    val projects = remember(vm.projects, vm.sessions, vm.activeRootSessions, search, vm.hideEmptyProjects, vm.favoriteProjects) {
         vm.projects
             .filter { search.isBlank() || it.name.contains(search, true) || it.canonical.contains(search, true) }
             .filter { !vm.hideEmptyProjects || vm.sessions.any { s -> s.projectID == it.id } }
@@ -682,7 +725,7 @@ fun ProjectsScreen(vm: AppViewModel, onOpenChats: () -> Unit, onNewChat: (String
         }
         items(projects, key = { it.id }) { p ->
             val projectSessions = vm.sessions.filter { it.parentID == null && it.projectID == p.id }
-            val running = projectSessions.count { vm.activeSessions.contains(it.id) }
+            val running = projectSessions.count { vm.activeRootSessions.contains(it.id) }
             val last = projectSessions.maxOfOrNull { it.updated } ?: maxOf(p.active, p.updated)
             Column {
                 Row(

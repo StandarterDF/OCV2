@@ -1,4 +1,4 @@
-@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+﻿@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 
 package pro.opencode.mobile.ui
 
@@ -103,13 +103,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -150,6 +148,11 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.DpOffset
@@ -280,7 +283,7 @@ fun ChatScreen(vm: AppViewModel) {
     val session = vm.currentSession
     val sessionId = vm.currentSessionId
     val listState = rememberLazyListState()
-    val running = sessionId != null && vm.activeSessions.contains(sessionId)
+    val running = sessionId != null && vm.isSessionActive(sessionId)
     val todos = remember(vm.messages) { extractTodos(vm.messages) }
     val todosActive = todos.isNotEmpty() && todos.any { !it.isDone }
     val rows = remember(vm.messages) { buildChatRows(vm.messages) }
@@ -303,15 +306,47 @@ fun ChatScreen(vm: AppViewModel) {
     var renameOpen by remember { mutableStateOf(false) }
     var deleteOpen by remember { mutableStateOf(false) }
     // Draft is restored per session and saved on every edit.
-    var input by remember(sessionId) { mutableStateOf(vm.draftFor(sessionId ?: "")) }
+    var composerValue by remember(sessionId) { mutableStateOf(TextFieldValue(vm.draftFor(sessionId ?: ""))) }
+    val input = composerValue.text
     fun updateInput(v: String) {
-        input = v
+        composerValue = TextFieldValue(v, TextRange(v.length))
         sessionId?.let { vm.saveDraft(it, v) }
     }
     var attachments by remember(sessionId) { mutableStateOf<List<UiAttachment>>(emptyList()) }
     val composerTrigger = remember(input) { findComposerTrigger(input) }
     val composerSuggestions = remember(input, vm.commands, vm.skills, vm.agents) {
         buildComposerSuggestions(input, vm.commands, vm.skills, vm.agents)
+    }
+    // "@skill" / "@subagent" / "/command" tokens are tinted like the desktop composer.
+    val composerHighlight = remember(vm.commands, vm.skills, vm.agents) {
+        VisualTransformation { text ->
+            val tokens = findComposerTokens(text.text, vm.commands, vm.skills, vm.agents)
+            val annotated = buildAnnotatedString {
+                var cursor = 0
+                tokens.forEach { tok ->
+                    val start = tok.start.coerceIn(cursor, text.text.length)
+                    val end = tok.end.coerceIn(start, text.text.length)
+                    if (start > cursor) append(text.text.substring(cursor, start))
+                    val color = when (tok.kind) {
+                        ComposerTokenKind.Command -> AccentAmber
+                        ComposerTokenKind.Skill -> AccentViolet
+                        ComposerTokenKind.Subagent -> agentColor(tok.id)
+                    }
+                    withStyle(
+                        SpanStyle(
+                            color = color,
+                            background = color.copy(alpha = 0.18f),
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    ) {
+                        append(text.text.substring(start, end))
+                    }
+                    cursor = end
+                }
+                if (cursor < text.text.length) append(text.text.substring(cursor))
+            }
+            TransformedText(annotated, OffsetMapping.Identity)
+        }
     }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(20)) { uris: List<Uri> ->
@@ -351,55 +386,51 @@ fun ChatScreen(vm: AppViewModel) {
     }
 
     var recording by remember { mutableStateOf(false) }
-    var recorder by remember { mutableStateOf<android.media.MediaRecorder?>(null) }
+    var capture by remember { mutableStateOf<pro.opencode.mobile.data.VoiceCapture?>(null) }
     var voiceFile by remember { mutableStateOf<java.io.File?>(null) }
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         vm.notice = if (granted) "Нажмите микрофон ещё раз, чтобы записать" else "Нет доступа к микрофону"
     }
     fun startRecording() {
         runCatching {
-            val f = java.io.File(context.cacheDir, "voice_input.m4a")
+            val f = java.io.File(context.cacheDir, "voice_input.wav")
             runCatching { f.delete() }
-            @Suppress("DEPRECATION")
-            val r = android.media.MediaRecorder()
-            r.setAudioSource(android.media.MediaRecorder.AudioSource.MIC)
-            r.setOutputFormat(android.media.MediaRecorder.OutputFormat.MPEG_4)
-            r.setAudioEncoder(android.media.MediaRecorder.AudioEncoder.AAC)
-            r.setAudioEncodingBitRate(96_000)
-            r.setAudioSamplingRate(44_100)
-            r.setOutputFile(f.absolutePath)
-            r.prepare()
-            r.start()
-            recorder = r
+            val cap = pro.opencode.mobile.data.VoiceCapture(f)
+            if (!cap.start()) throw IllegalStateException("микрофон недоступен")
+            capture = cap
             voiceFile = f
             recording = true
         }.onFailure {
             vm.notice = "Не удалось начать запись: ${it.message ?: "ошибка"}"
-            runCatching { recorder?.release() }
-            recorder = null
+            capture?.cancel()
+            capture = null
             recording = false
         }
     }
     fun stopRecording(transcribe: Boolean) {
-        val r = recorder ?: return
-        recorder = null
+        val cap = capture ?: return
+        capture = null
         recording = false
-        runCatching { r.stop() }
-        runCatching { r.release() }
         val f = voiceFile
         voiceFile = null
-        if (!transcribe || f == null || !f.exists() || f.length() < 800) {
+        if (!transcribe) {
+            cap.cancel()
             runCatching { f?.delete() }
             return
         }
-        // The provider chosen in Settings decides what happens to the file:
-        // OpenCode gets the original M4A, DeepSeek/Google get a 16 kHz WAV prepared locally.
-        vm.transcribeAudio(f.absolutePath, "audio/mp4") { text ->
+        val ok = cap.stop()
+        if (!ok || f == null || !f.exists() || f.length() < 800) {
+            runCatching { f?.delete() }
+            return
+        }
+        // The provider chosen in Settings decides what happens with the WAV:
+        // OpenCode gets the file itself, DeepSeek/Google receive the same 16 kHz mono WAV.
+        vm.transcribeAudio(f.absolutePath, "audio/wav") { text ->
             if (!text.isNullOrBlank()) updateInput(if (input.isBlank()) text else input.trimEnd() + " " + text)
         }
     }
     androidx.compose.runtime.DisposableEffect(Unit) {
-        onDispose { runCatching { recorder?.release() } }
+        onDispose { capture?.cancel() }
     }
     fun toggleMic() {
         if (vm.transcribing) return
@@ -696,7 +727,7 @@ fun ChatScreen(vm: AppViewModel) {
                     }
                     if (recording) {
                         VoiceRecordingPanel(
-                            recorder = recorder,
+                            capture = capture,
                             providerLabel = vm.voiceProviderLabel,
                             maxDurationMs = vm.voiceMaxRecordingMs,
                             onCancel = { stopRecording(false) },
@@ -722,8 +753,19 @@ fun ChatScreen(vm: AppViewModel) {
                                     Text("Сообщение", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 BasicTextField(
-                                    value = input,
-                                    onValueChange = { updateInput(it) },
+                                    value = composerValue,
+                                    onValueChange = { next ->
+                                        val tokens = findComposerTokens(composerValue.text, vm.commands, vm.skills, vm.agents)
+                                        val deletion = if (next.text.length < composerValue.text.length) {
+                                            wholeTokenDeletion(composerValue.text, next.text, tokens)
+                                        } else null
+                                        val updated = if (deletion != null) {
+                                            TextFieldValue(deletion.text, TextRange(deletion.cursor))
+                                        } else next
+                                        composerValue = updated
+                                        if (updated.text != input) sessionId?.let { vm.saveDraft(it, updated.text) }
+                                    },
+                                    visualTransformation = composerHighlight,
                                     textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
                                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                                     maxLines = 7,
@@ -737,15 +779,6 @@ fun ChatScreen(vm: AppViewModel) {
                                 IconButton(onClick = { showAttachSheet = true }, modifier = Modifier.size(38.dp)) {
                                     Icon(Icons.Rounded.Add, contentDescription = "Прикрепить", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(21.dp))
                                 }
-                                if (vm.voiceInputEnabled) {
-                                    IconButton(onClick = { toggleMic() }, modifier = Modifier.size(36.dp)) {
-                                        if (vm.transcribing) {
-                                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = AccentAmber)
-                                        } else {
-                                            Icon(Icons.Rounded.MicNone, contentDescription = "Голосовой ввод", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
-                                        }
-                                    }
-                                }
                                 ComposerSelector(
                                     text = vm.agentName(session?.agent).uppercase() + " ▾",
                                     color = agentColor(session?.agent),
@@ -756,6 +789,16 @@ fun ChatScreen(vm: AppViewModel) {
                                     color = if (session?.model == null) AccentAmber else MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.weight(1f),
                                 ) { showModelPicker = true }
+                                if (vm.voiceInputEnabled) {
+                                    Spacer(Modifier.width(2.dp))
+                                    IconButton(onClick = { toggleMic() }, modifier = Modifier.size(36.dp)) {
+                                        if (vm.transcribing) {
+                                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = AccentAmber)
+                                        } else {
+                                            Icon(Icons.Rounded.MicNone, contentDescription = "Голосовой ввод", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+                                        }
+                                    }
+                                }
                                 Spacer(Modifier.width(6.dp))
                                 val canSend = (input.isNotBlank() || attachments.isNotEmpty()) && !vm.sending
                                 if (running) {
@@ -1235,6 +1278,13 @@ private fun PermissionCard(req: PermissionRequestInfo, onReply: (String) -> Unit
 
 @Composable
 private fun ErrorBanner(text: String, onDismiss: () -> Unit) {
+    var visible by remember(text) { mutableStateOf(true) }
+    LaunchedEffect(text) {
+        delay(10_000)
+        visible = false
+        onDismiss()
+    }
+    if (!visible) return
     Row(modifier = Modifier.fillMaxWidth().background(AccentRed.copy(alpha = 0.08f)), verticalAlignment = Alignment.CenterVertically) {
         Box(modifier = Modifier.width(3.dp).height(40.dp).background(AccentRed))
         Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = AccentRed, modifier = Modifier.padding(start = 9.dp).size(16.dp))
@@ -1550,13 +1600,36 @@ private fun shareText(context: Context, text: String) {
  */
 @Composable
 private fun FormCard(form: FormInfo, onReply: (JSONObject) -> Unit, onCancel: () -> Unit) {
+    val visible = remember(form.id, form.fields) { form.fields.filter { !it.hidden } }
     val state = remember(form.id) { mutableStateMapOf<String, Any?>() }
     var error by remember(form.id) { mutableStateOf<String?>(null) }
+    var step by remember(form.id) { mutableStateOf(0) }
+    val safeStep = if (visible.isEmpty()) 0 else step.coerceIn(0, visible.lastIndex)
+    val scroll = rememberScrollState()
+    LaunchedEffect(form.id, safeStep) { scroll.scrollTo(0) }
+
     fun valueOf(f: FormField): Any? = state[f.key] ?: when (f.type) {
         "boolean" -> f.defaultBool
         "multiselect" -> f.defaultList
         else -> f.defaultText.ifBlank { null }
     }
+    fun isEmpty(v: Any?): Boolean = v == null || (v is String && v.isBlank()) || (v is List<*> && v.isEmpty())
+    fun submit() {
+        val missingIdx = visible.indexOfFirst { f -> f.required && isEmpty(valueOf(f)) }
+        if (missingIdx >= 0) {
+            error = "Заполните: ${visible[missingIdx].title}"
+            step = missingIdx
+            return
+        }
+        val answer = JSONObject()
+        visible.forEach { f ->
+            val v = valueOf(f)
+            if (!isEmpty(v)) answer.put(f.key, v)
+        }
+        error = null
+        onReply(answer)
+    }
+
     Row(modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer)) {
         Box(modifier = Modifier.width(3.dp).height(IntrinsicSize.Max).background(AccentAmber))
         Column(modifier = Modifier.weight(1f).padding(start = 11.dp, end = 10.dp, top = 10.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1564,125 +1637,149 @@ private fun FormCard(form: FormInfo, onReply: (JSONObject) -> Unit, onCancel: ()
                 Icon(Icons.Rounded.HelpOutline, contentDescription = null, tint = AccentAmber, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("ВОПРОС АГЕНТА", style = MaterialTheme.typography.labelSmall, color = AccentAmber, fontWeight = FontWeight.Bold)
+                if (visible.size > 1) {
+                    Spacer(Modifier.width(8.dp))
+                    Text("${safeStep + 1}/${visible.size}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 Spacer(Modifier.weight(1f))
                 Text("Отмена", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.clickable { onCancel() })
             }
-            Text(form.title, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold)
-            form.fields.filter { !it.hidden }.forEach { f ->
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(f.title + if (f.required) " *" else "", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface)
-                    if (f.description.isNotBlank()) {
-                        Text(f.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    when (f.type) {
-                        "boolean" -> {
-                            val cur = valueOf(f) as? Boolean ?: false
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { state[f.key] = !cur }) {
-                                Box(
-                                    modifier = Modifier.size(20.dp).clip(RoundedCornerShape(4.dp))
-                                        .background(if (cur) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest)
-                                        .border(1.dp, if (cur) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(4.dp)),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    if (cur) Icon(Icons.Rounded.Check, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(15.dp))
-                                }
-                                Spacer(Modifier.width(8.dp))
-                                Text(if (cur) "Да" else "Нет", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
-                            }
+            Column(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(scroll),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (safeStep == 0 && form.title.isNotBlank()) {
+                    Text(form.title, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold)
+                }
+                val f = visible.getOrNull(safeStep)
+                if (f != null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(f.title + if (f.required) " *" else "", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface)
+                        if (f.description.isNotBlank()) {
+                            Text(f.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        "multiselect" -> {
-                            @Suppress("UNCHECKED_CAST")
-                            val sel = (valueOf(f) as? List<String> ?: emptyList()).toSet()
-                            f.options.chunked(2).forEach { rowOpts ->
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                                    rowOpts.forEach { op ->
-                                        val on = op.value in sel
-                                        Surface(
-                                            onClick = { state[f.key] = if (on) sel - op.value else sel + op.value },
-                                            shape = RoundedCornerShape(4.dp),
-                                            color = if (on) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-                                            border = BorderStroke(1.dp, if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
-                                            modifier = Modifier.weight(1f),
-                                        ) {
-                                            Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
-                                                Text(op.label, style = MaterialTheme.typography.labelMedium, color = if (on) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                                if (op.description.isNotBlank()) {
-                                                    Text(op.description, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        when (f.type) {
+                            "boolean" -> {
+                                val cur = valueOf(f) as? Boolean ?: false
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { state[f.key] = !cur }) {
+                                    Box(
+                                        modifier = Modifier.size(20.dp).clip(RoundedCornerShape(4.dp))
+                                            .background(if (cur) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest)
+                                            .border(1.dp, if (cur) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(4.dp)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        if (cur) Icon(Icons.Rounded.Check, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(15.dp))
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(if (cur) "Да" else "Нет", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
+                                }
+                            }
+                            "multiselect" -> {
+                                @Suppress("UNCHECKED_CAST")
+                                val sel = (valueOf(f) as? List<String> ?: emptyList()).toSet()
+                                f.options.chunked(2).forEach { rowOpts ->
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                        rowOpts.forEach { op ->
+                                            val on = op.value in sel
+                                            Surface(
+                                                onClick = { state[f.key] = if (on) sel - op.value else sel + op.value },
+                                                shape = RoundedCornerShape(4.dp),
+                                                color = if (on) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                                border = BorderStroke(1.dp, if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
+                                                modifier = Modifier.weight(1f),
+                                            ) {
+                                                Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+                                                    Text(op.label, style = MaterialTheme.typography.labelMedium, color = if (on) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                    if (op.description.isNotBlank()) {
+                                                        Text(op.description, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    }
                                                 }
                                             }
                                         }
+                                        if (rowOpts.size == 1) Spacer(Modifier.weight(1f))
                                     }
-                                    if (rowOpts.size == 1) Spacer(Modifier.weight(1f))
                                 }
                             }
-                        }
-                        else -> {
-                            if (f.options.isNotEmpty() && f.type == "string") {
-                                // string with options behaves like a single choice
-                                f.options.forEach { op ->
-                                    val on = (state[f.key] as? String ?: f.defaultText) == op.value
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)).clickable { state[f.key] = op.value }
-                                            .background(if (on) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f) else Color.Transparent)
-                                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier.size(15.dp).clip(RoundedCornerShape(50))
-                                                .border(1.5.dp, if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, RoundedCornerShape(50)),
-                                            contentAlignment = Alignment.Center,
+                            else -> {
+                                if (f.options.isNotEmpty() && f.type == "string") {
+                                    // string with options behaves like a single choice
+                                    f.options.forEach { op ->
+                                        val on = (state[f.key] as? String ?: f.defaultText) == op.value
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)).clickable { state[f.key] = op.value }
+                                                .background(if (on) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f) else Color.Transparent)
+                                                .padding(horizontal = 8.dp, vertical = 6.dp),
                                         ) {
-                                            if (on) Box(modifier = Modifier.size(8.dp).clip(RoundedCornerShape(50)).background(MaterialTheme.colorScheme.primary))
-                                        }
-                                        Spacer(Modifier.width(8.dp))
-                                        Column {
-                                            Text(op.label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
-                                            if (op.description.isNotBlank()) Text(op.description, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            Box(
+                                                modifier = Modifier.size(15.dp).clip(RoundedCornerShape(50))
+                                                    .border(1.5.dp, if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, RoundedCornerShape(50)),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                if (on) Box(modifier = Modifier.size(8.dp).clip(RoundedCornerShape(50)).background(MaterialTheme.colorScheme.primary))
+                                            }
+                                            Spacer(Modifier.width(8.dp))
+                                            Column {
+                                                Text(op.label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
+                                                if (op.description.isNotBlank()) Text(op.description, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            }
                                         }
                                     }
+                                } else {
+                                    val cur = state[f.key] as? String ?: f.defaultText
+                                    OutlinedTextField(
+                                        value = cur,
+                                        onValueChange = { state[f.key] = it },
+                                        singleLine = true,
+                                        placeholder = f.placeholder?.let { ph -> { Text(ph, style = MaterialTheme.typography.bodySmall) } },
+                                        textStyle = MaterialTheme.typography.bodySmall,
+                                        shape = RoundedCornerShape(6.dp),
+                                        colors = fieldColors(),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
                                 }
-                            } else {
-                                val cur = state[f.key] as? String ?: f.defaultText
-                                OutlinedTextField(
-                                    value = cur,
-                                    onValueChange = { state[f.key] = it },
-                                    singleLine = true,
-                                    placeholder = f.placeholder?.let { ph -> { Text(ph, style = MaterialTheme.typography.bodySmall) } },
-                                    textStyle = MaterialTheme.typography.bodySmall,
-                                    shape = RoundedCornerShape(6.dp),
-                                    colors = fieldColors(),
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
                             }
                         }
                     }
                 }
             }
             if (error != null) Text(error ?: "", style = MaterialTheme.typography.bodySmall, color = AccentRed)
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                Surface(
-                    onClick = {
-                        val answer = JSONObject()
-                        var missing: String? = null
-                        form.fields.filter { !it.hidden }.forEach { f ->
-                            val v = valueOf(f)
-                            val empty = v == null || (v is String && v.isBlank()) || (v is List<*> && v.isEmpty())
-                            if (empty) {
-                                if (f.required) missing = f.title
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                if (safeStep > 0) {
+                    Surface(
+                        onClick = { error = null; step = safeStep - 1 },
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color.Transparent,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Text("Назад", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                if (safeStep < visible.lastIndex) {
+                    val curField = visible[safeStep]
+                    Surface(
+                        onClick = {
+                            if (curField.required && isEmpty(valueOf(curField))) {
+                                error = "Заполните: ${curField.title}"
                             } else {
-                                answer.put(f.key, v)
+                                error = null
+                                step = safeStep + 1
                             }
-                        }
-                        if (missing != null) error = "Заполните: $missing"
-                        else {
-                            error = null
-                            onReply(answer)
-                        }
-                    },
-                    shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.primary,
-                ) {
-                    Text("Ответить", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
+                        },
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                    ) {
+                        Text("Далее", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
+                    }
+                } else {
+                    Surface(
+                        onClick = { submit() },
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                    ) {
+                        Text("Ответить", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
+                    }
                 }
             }
         }
@@ -1899,8 +1996,10 @@ internal fun ImageViewerDialog(
                         }
                     }
                     // Bottom action bar: edit marker, save, share, attach to chat.
+                    // Extra bottom margin keeps the tools visible above gesture bars even when
+                    // dialog windows do not report system insets (common on Android 11–15).
                     Surface(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 56.dp),
                         shape = RoundedCornerShape(8.dp),
                         color = Color(0xDD101113),
                         border = BorderStroke(1.dp, Color(0x33FFFFFF)),
@@ -2014,7 +2113,7 @@ internal fun ImageViewerDialog(
                         }
                     }
                     Surface(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 56.dp),
                         shape = RoundedCornerShape(8.dp),
                         color = Color(0xDD101113),
                         border = BorderStroke(1.dp, Color(0x33FFFFFF)),
@@ -2293,7 +2392,11 @@ private fun AssistantTurn(
     val plugins = LocalPlugins.current
     // MCP tools rendered by display plugins live inline in the turn, outside the collapsed group.
     val pluginTools = remember(turn, plugins) { turnPluginTools(turn, plugins) }
-    val inlineIds = remember(pluginTools) { pluginTools.map { it.second.callId }.toSet() }
+    // Image reads stay inline too: the picture is visible immediately, without expanding anything.
+    val imageTools = remember(turn) { turnImageTools(turn) }
+    val inlineIds = remember(pluginTools, imageTools) {
+        (pluginTools.map { it.second.callId } + imageTools.map { it.second.callId }).toSet()
+    }
     val groupParts = remember(turn, showReasoning, inlineIds) { turnGroupParts(turn, showReasoning, inlineIds) }
     val visibleTexts = remember(turn, showReasoning, inlineIds) { turnVisibleTexts(turn, showReasoning, inlineIds) }
     val visibleStreaming = turn.lastOrNull { m -> m.content.any { it is ContentPart.Text && it.text.isNotBlank() } }
@@ -2419,6 +2522,18 @@ private fun AssistantTurn(
                     onToggleExpanded = { vm.toggleChatNodeExpanded(stateKey, false) },
                 )
             }
+        }
+        // Image-read tools: the picture is expanded by default right in the turn flow.
+        imageTools.forEach { (_, tool) ->
+            val stateKey = statePrefix + "image:" + tool.callId
+            ToolCard(
+                tool = tool,
+                defaultExpanded = true,
+                onOpenDetail = onOpenTool,
+                onLink = onLink,
+                expanded = vm.isChatNodeExpanded(stateKey, true),
+                onToggleExpanded = { vm.toggleChatNodeExpanded(stateKey, true) },
+            )
         }
         if (groupParts.isNotEmpty()) {
             TurnGroup(
@@ -3006,3 +3121,4 @@ private fun DividerNotice(text: String) {
         HorizontalDivider(modifier = Modifier.weight(1f), color = MaterialTheme.colorScheme.outlineVariant)
     }
 }
+

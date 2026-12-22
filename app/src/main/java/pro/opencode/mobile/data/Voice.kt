@@ -110,6 +110,91 @@ fun resamplePcm16Mono(pcm: ByteArray, fromRate: Int, toRate: Int): ByteArray {
     return out
 }
 
+/**
+ * RMS level of a mono 16-bit PCM chunk (0..1), mapped from the useful speech dBFS range
+ * (-55..-12 dB) with a smoothstep curve. Works on live AudioRecord chunks, so the
+ * waveform reflects real microphone loudness instead of MediaRecorder's flaky maxAmplitude.
+ */
+fun pcm16RmsLevel(pcm: ByteArray, length: Int = pcm.size): Float {
+    val frames = (length.coerceAtMost(pcm.size)) / 2
+    if (frames <= 0) return 0f
+    var sum = 0.0
+    for (i in 0 until frames) {
+        val s = ((pcm[i * 2].toInt() and 0xFF) or (pcm[i * 2 + 1].toInt() shl 8)).toShort().toInt()
+        sum += s.toDouble() * s.toDouble()
+    }
+    val rms = kotlin.math.sqrt(sum / frames) / 32768.0
+    return rmsToLevel(rms)
+}
+
+/** Maps linear RMS (0..1 of full scale) to a 0..1 visual level. */
+fun rmsToLevel(rms: Double): Float {
+    if (rms <= 0.0) return 0f
+    val db = 20.0 * kotlin.math.log10(rms.coerceAtLeast(1e-5))
+    val norm = ((db + 55.0) / 43.0).coerceIn(0.0, 1.0)
+    return (norm * norm * (3.0 - 2.0 * norm)).toFloat()
+}
+
+/**
+ * Parses a RIFF/WAVE PCM16 file and returns a 16 kHz mono WAV (resampling/downmixing when
+ * needed). Returns null if the bytes are not a PCM16 WAV.
+ */
+fun decodeWavTo16k(bytes: ByteArray): WavAudio? {
+    if (bytes.size < 44) return null
+    if (String(bytes, 0, 4, Charsets.US_ASCII) != "RIFF") return null
+    if (String(bytes, 8, 4, Charsets.US_ASCII) != "WAVE") return null
+    var pos = 12
+    var channels = 1
+    var sampleRate = VOICE_WAV_SAMPLE_RATE
+    var bits = 16
+    var dataOffset = -1
+    var dataSize = 0
+    while (pos + 8 <= bytes.size) {
+        val id = String(bytes, pos, 4, Charsets.US_ASCII)
+        val size = (bytes[pos + 4].toInt() and 0xFF) or
+            ((bytes[pos + 5].toInt() and 0xFF) shl 8) or
+            ((bytes[pos + 6].toInt() and 0xFF) shl 16) or
+            ((bytes[pos + 7].toInt() and 0xFF) shl 24)
+        val body = pos + 8
+        if (id == "fmt " && body + 16 <= bytes.size) {
+            val format = (bytes[body].toInt() and 0xFF) or ((bytes[body + 1].toInt() and 0xFF) shl 8)
+            if (format != 1) return null
+            channels = ((bytes[body + 2].toInt() and 0xFF) or ((bytes[body + 3].toInt() and 0xFF) shl 8)).coerceAtLeast(1)
+            sampleRate = ((bytes[body + 4].toInt() and 0xFF) or
+                ((bytes[body + 5].toInt() and 0xFF) shl 8) or
+                ((bytes[body + 6].toInt() and 0xFF) shl 16) or
+                ((bytes[body + 7].toInt() and 0xFF) shl 24)).coerceAtLeast(1)
+            bits = ((bytes[body + 14].toInt() and 0xFF) or ((bytes[body + 15].toInt() and 0xFF) shl 8))
+        } else if (id == "data") {
+            dataOffset = body
+            dataSize = size.coerceAtMost(bytes.size - body)
+            break
+        }
+        pos = body + size + (size and 1)
+    }
+    if (dataOffset < 0 || dataSize <= 0 || bits != 16) return null
+    var pcm = bytes.copyOfRange(dataOffset, dataOffset + dataSize)
+    if (channels > 1) {
+        val frames = pcm.size / (2 * channels)
+        val mono = ByteArray(frames * 2)
+        for (f in 0 until frames) {
+            var sum = 0
+            for (c in 0 until channels) {
+                val idx = (f * channels + c) * 2
+                sum += ((pcm[idx].toInt() and 0xFF) or (pcm[idx + 1].toInt() shl 8)).toShort().toInt()
+            }
+            val v = (sum / channels).coerceIn(-32768, 32767)
+            mono[f * 2] = (v and 0xFF).toByte()
+            mono[f * 2 + 1] = ((v ushr 8) and 0xFF).toByte()
+        }
+        pcm = mono
+    }
+    if (sampleRate == VOICE_WAV_SAMPLE_RATE) return WavAudio(pcm16ToWav(pcm, VOICE_WAV_SAMPLE_RATE), VOICE_WAV_SAMPLE_RATE)
+    val mono16k = resamplePcm16Mono(pcm, sampleRate, VOICE_WAV_SAMPLE_RATE)
+    if (mono16k.isEmpty()) return null
+    return WavAudio(pcm16ToWav(mono16k, VOICE_WAV_SAMPLE_RATE), VOICE_WAV_SAMPLE_RATE)
+}
+
 /** DeepSeek ASR response: {"request_id":"…","text":"…","duration_ms":3200}. */
 fun parseDeepSeekAsr(raw: String): String {
     if (raw.isBlank()) return ""

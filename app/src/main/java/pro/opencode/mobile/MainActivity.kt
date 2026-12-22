@@ -65,6 +65,7 @@ import pro.opencode.mobile.ui.McpScreen
 import pro.opencode.mobile.ui.NewChatSheet
 import pro.opencode.mobile.ui.OnboardingScreen
 import pro.opencode.mobile.ui.OpenCodeTheme
+import pro.opencode.mobile.ui.OverviewScreen
 import pro.opencode.mobile.ui.ProjectsScreen
 import pro.opencode.mobile.ui.SessionsScreen
 import pro.opencode.mobile.ui.SettingsScreen
@@ -150,6 +151,9 @@ fun AppRoot(vm: AppViewModel) {
             }
             vm.explorerDir != null -> Box(modifier = Modifier.fillMaxSize().edgeSwipeBack { vm.closeExplorer() }) {
                 ExplorerScreen(vm = vm, rootDir = vm.explorerDir ?: "", onClose = { vm.closeExplorer() })
+            }
+            vm.overviewOpen -> Box(modifier = Modifier.fillMaxSize().edgeSwipeBack { vm.closeOverview() }) {
+                OverviewScreen(vm = vm, onClose = { vm.closeOverview() })
             }
             // Tablet / foldable: navigation rail at >= 600dp, list + chat side by side at >= 720dp.
             width >= 720.dp -> WideRoot(vm, twoPane = true)
@@ -247,13 +251,29 @@ fun MainTabs(vm: AppViewModel) {
                 tab = tab,
                 vm = vm,
                 onOpenChats = { tab = "chats" },
-                onNewChat = { id -> newChatProjectId = id; showNewChat = true },
+                onNewChat = { id ->
+                    if (!startNewChatInFilteredProject(vm, id)) {
+                        newChatProjectId = id
+                        showNewChat = true
+                    }
+                },
             )
         }
     }
     if (showNewChat) {
         NewChatSheet(vm, preselectProjectId = newChatProjectId, onDismiss = { showNewChat = false })
     }
+}
+
+/**
+ * When a project filter is active, "Новый чат" starts a chat in that project right away,
+ * without a project picker. Returns false if the id does not resolve to a project directory.
+ */
+private fun startNewChatInFilteredProject(vm: AppViewModel, projectId: String?): Boolean {
+    val dir = projectId?.let { id -> vm.projects.firstOrNull { it.id == id }?.canonical }
+        ?.takeIf { it.isNotBlank() } ?: return false
+    vm.createSessionQuick(dir)
+    return true
 }
 
 /** Tablet layout: navigation rail; at >= 720dp the tab pane and the open chat are shown side by side. */
@@ -275,7 +295,12 @@ private fun WideRoot(vm: AppViewModel, twoPane: Boolean) {
                         tab = tab,
                         vm = vm,
                         onOpenChats = { tab = "chats" },
-                        onNewChat = { id -> newChatProjectId = id; showNewChat = true },
+                        onNewChat = { id ->
+                            if (!startNewChatInFilteredProject(vm, id)) {
+                                newChatProjectId = id
+                                showNewChat = true
+                            }
+                        },
                     )
                 }
                 VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -284,8 +309,10 @@ private fun WideRoot(vm: AppViewModel, twoPane: Boolean) {
                         ChatScreen(vm)
                     } else {
                         EmptyChatPane(onNewChat = {
-                            newChatProjectId = vm.projectFilter
-                            showNewChat = true
+                            if (!startNewChatInFilteredProject(vm, vm.projectFilter)) {
+                                newChatProjectId = vm.projectFilter
+                                showNewChat = true
+                            }
                         })
                     }
                 }
@@ -299,7 +326,12 @@ private fun WideRoot(vm: AppViewModel, twoPane: Boolean) {
                         tab = tab,
                         vm = vm,
                         onOpenChats = { tab = "chats" },
-                        onNewChat = { id -> newChatProjectId = id; showNewChat = true },
+                        onNewChat = { id ->
+                            if (!startNewChatInFilteredProject(vm, id)) {
+                                newChatProjectId = id
+                                showNewChat = true
+                            }
+                        },
                     )
                 }
             }

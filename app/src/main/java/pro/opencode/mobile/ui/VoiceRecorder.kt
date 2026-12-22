@@ -47,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import pro.opencode.mobile.data.VoiceCapture
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
@@ -63,7 +64,7 @@ private const val WAVE_BARS = 64
  */
 @Composable
 fun VoiceRecordingPanel(
-    recorder: android.media.MediaRecorder?,
+    capture: VoiceCapture?,
     providerLabel: String,
     maxDurationMs: Long,
     onCancel: () -> Unit,
@@ -82,23 +83,18 @@ fun VoiceRecordingPanel(
         label = "recording-dot",
     )
 
-    LaunchedEffect(recorder) {
+    LaunchedEffect(capture) {
         val startedAt = android.os.SystemClock.elapsedRealtime()
         var smooth = 0f
         var limitSent = false
         while (true) {
             delay(36)
             val now = android.os.SystemClock.elapsedRealtime()
-            val amp = runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0)
-            // MediaRecorder reports raw PCM peaks: ordinary speech is only a few thousand
-            // out of 32767, so a linear/sqrt scale barely moves. Map the useful dB range
-            // (-48..-14 dBFS) to 0..1 for a visible response on normal speech.
-            val db = if (amp > 0) 20f * kotlin.math.log10(amp.coerceAtLeast(1) / 32767f) else -90f
-            val norm = ((db + 48f) / 34f).coerceIn(0f, 1f)
-            val shaped = norm * norm * (3f - 2f * norm) // smoothstep adds contrast without clipping
-            smooth = maxOf(shaped, smooth * 0.80f)
-            // Keep a faint breathing line in silence so the panel feels alive.
-            val breathing = 0.06f + 0.03f * ((sin(frame * 0.28f) + 1f) / 2f)
+            val raw = runCatching { capture?.lastLevel ?: 0f }.getOrDefault(0f).coerceIn(0f, 1f)
+            // Extra fast attack / gentle release in the UI loop for a lively meter.
+            smooth = if (raw > smooth) smooth + (raw - smooth) * 0.70f else smooth * 0.82f + raw * 0.18f
+            // Faint breathing line in silence so the panel feels alive.
+            val breathing = 0.07f + 0.04f * ((sin(frame * 0.28f) + 1f) / 2f)
             val level = maxOf(smooth, breathing).coerceIn(0.05f, 1f)
             for (i in 0 until WAVE_BARS - 1) levels[i] = levels[i + 1]
             levels[WAVE_BARS - 1] = level

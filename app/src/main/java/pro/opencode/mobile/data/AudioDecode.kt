@@ -12,6 +12,13 @@ import java.io.ByteArrayOutputStream
  */
 object AudioDecoder {
     fun decodeToWav16k(path: String): WavAudio? {
+        // Already a WAV from VoiceCapture: no codec round-trip needed.
+        runCatching {
+            val raw = java.io.File(path).readBytes()
+            if (raw.size >= 44 && String(raw, 0, 4, Charsets.US_ASCII) == "RIFF") {
+                decodeWavTo16k(raw)?.let { return it }
+            }
+        }
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {

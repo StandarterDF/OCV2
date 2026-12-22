@@ -55,6 +55,24 @@ class VoiceTest {
     }
 
     @Test
+    fun rmsLevelAndWavDecode() {
+        // Silence maps to 0, a loud 1 kHz-ish square wave maps near the top.
+        assertEquals(0f, pro.opencode.mobile.data.pcm16RmsLevel(ByteArray(640), 640))
+        val loud = ByteArray(640) { i -> if (i % 2 == 0) 0x00.toByte() else 0x60.toByte() } // ±24576
+        val lv = pro.opencode.mobile.data.pcm16RmsLevel(loud, loud.size)
+        assertTrue(lv > 0.8f)
+        // WAV produced by VoiceCapture decodes without a MediaCodec round-trip.
+        val pcm = ByteArray(32_000) { i -> if (i % 2 == 0) 0x00.toByte() else 0x10.toByte() }
+        val wav = pcm16ToWav(pcm, 16_000)
+        val decoded = pro.opencode.mobile.data.decodeWavTo16k(wav)
+        assertNotNull(decoded)
+        assertEquals(16_000, decoded!!.sampleRate)
+        assertEquals(wav.size, decoded.bytes.size)
+        // Non-RIFF data is rejected.
+        assertEquals(null, pro.opencode.mobile.data.decodeWavTo16k(ByteArray(64)))
+    }
+
+    @Test
     fun providerParsers() {
         assertEquals("Привет, мир", parseDeepSeekAsr("""{"request_id":"r1","text":"Привет, мир","duration_ms":1200}"""))
         assertEquals("", parseDeepSeekAsr("not json"))

@@ -1,4 +1,4 @@
-@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+﻿@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 
 package pro.opencode.mobile.ui
 
@@ -53,14 +53,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -821,7 +819,10 @@ fun NewChatSheet(vm: AppViewModel, preselectProjectId: String?, onDismiss: () ->
     val initialProject = projects.firstOrNull { it.id == preselectProjectId }
         ?: projects.firstOrNull { it.canonical == vm.settings.lastDirectory }
         ?: projects.firstOrNull()
-    var selectedDir by remember { mutableStateOf(initialProject?.canonical ?: vm.settings.lastDirectory) }
+    // Keep the preselected project derived until the user taps another row, so a project list
+    // loaded after the sheet opens still preselects the requested project.
+    var manualSelection by remember { mutableStateOf<String?>(null) }
+    val selectedDir = manualSelection ?: initialProject?.canonical ?: vm.settings.lastDirectory
     var manualDir by remember { mutableStateOf("") }
     val primary = vm.agents.filter { it.isPrimary && !it.hidden }
     var agent by remember {
@@ -865,7 +866,7 @@ fun NewChatSheet(vm: AppViewModel, preselectProjectId: String?, onDismiss: () ->
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f) else Color.Transparent)
-                                .clickable { selectedDir = p.canonical }
+                                .clickable { manualSelection = p.canonical }
                                 .padding(horizontal = 8.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
