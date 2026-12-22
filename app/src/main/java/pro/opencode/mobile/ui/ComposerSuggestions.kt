@@ -94,12 +94,13 @@ fun applyComposerSuggestion(text: String, trigger: ComposerTrigger, suggestion: 
     return text.substring(0, start) + suggestion.insert + text.substring(end)
 }
 
-enum class ComposerTokenKind { Command, Skill, Subagent }
+enum class ComposerTokenKind { Command, Skill, Subagent, Image }
 
 /** A finished "/command" or "@skill"/"@subagent" token inside the composer text. */
 data class ComposerToken(val start: Int, val end: Int, val kind: ComposerTokenKind, val id: String)
 
 private val tokenRegex = Regex("(?:^|\\s)([/@])([\\p{L}\\p{N}_.-]+)")
+private val imageTokenRegex = Regex("\\[Image (\\d+)]")
 
 /** Finds known command and mention tokens in [text] so the composer can highlight them. */
 fun findComposerTokens(
@@ -128,11 +129,14 @@ fun findComposerTokens(
             }
         }
     }
-    return out
+    imageTokenRegex.findAll(text).forEach { m ->
+        out.add(ComposerToken(m.range.first, m.range.last + 1, ComposerTokenKind.Image, m.groupValues[1]))
+    }
+    return out.sortedBy { it.start }
 }
 
-/** Result of collapsing a deletion that touched a mention token. */
-data class ComposerDeletion(val text: String, val cursor: Int)
+/** Result of collapsing a deletion that touched a mention/command/image token. */
+data class ComposerDeletion(val text: String, val cursor: Int, val removed: ComposerToken? = null)
 
 /**
  * Deleting any character of a finished mention/command token removes the whole token
@@ -149,5 +153,5 @@ fun wholeTokenDeletion(oldText: String, newText: String, tokens: List<ComposerTo
     val delStart = prefix
     val delEnd = oldText.length - suffix
     val token = tokens.firstOrNull { delStart < it.end && delEnd > it.start } ?: return null
-    return ComposerDeletion(oldText.removeRange(token.start, token.end), token.start)
+    return ComposerDeletion(oldText.removeRange(token.start, token.end), token.start, token)
 }

@@ -477,6 +477,15 @@ sealed class ContentPart {
 }
 
 @Immutable
+/** A running session shell/terminal job shown in "About session". */
+data class RunningShell(
+    val sessionId: String,
+    val shellId: String,
+    val command: String,
+    val started: Long,
+    val cwd: String = "",
+)
+
 data class UiMessage(
     val id: String,
     val type: String, // user | assistant | system | synthetic | shell | compaction | skill | agent-switched | model-switched | location-switched | idle | error
@@ -504,6 +513,8 @@ data class UiMessage(
     val localError: String? = null,
     /** Child session id carried in synthetic metadata (e.g. a finished subagent report). */
     val childSessionID: String? = null,
+    /** Shell job id for `type == "shell"` messages (used to track running terminals). */
+    val shellID: String = "",
 )
 
 fun parseAttachment(o: JSONObject): AttachmentInfo = AttachmentInfo(
@@ -658,6 +669,7 @@ fun parseMessage(o: JSONObject): UiMessage {
             exitCode = o.opt("exit")?.let { if (it is Number) it.toInt() else null },
             output = o.obj("output")?.strOr("output"),
             durationMs = time?.let { t -> if (t.has("completed")) t.longOr("completed") - t.longOr("created") else null },
+            shellID = o.strOr("shellID"),
         )
         "compaction" -> UiMessage(
             id = id, type = type, created = created,

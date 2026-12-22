@@ -2,6 +2,12 @@ package pro.opencode.mobile.data
 
 import java.util.Locale
 
+/** Full prompt size for a step: uncached input plus prompt-cache read/write tokens. */
+fun totalPromptTokens(tokens: TokenUsage?): Long {
+    if (tokens == null) return 0L
+    return tokens.input + tokens.cacheRead + tokens.cacheWrite
+}
+
 /**
  * Speed metrics for a single assistant step (one model request).
  *

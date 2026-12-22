@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -168,16 +169,16 @@ fun ModalBottomSheet(
                 }
             }
 
-            val progress = if (sheetHeight > 0) {
-                (1f - offsetY / sheetHeight.toFloat()).coerceIn(0f, 1f)
-            } else {
-                0f
-            }
-
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(scrimColor.copy(alpha = scrimColor.alpha * progress))
+                    // Draw-phase alpha: dragging/dismissing must not recompose the whole sheet.
+                    .graphicsLayer {
+                        alpha = if (sheetHeight > 0) {
+                            (1f - offsetY / sheetHeight.toFloat()).coerceIn(0f, 1f)
+                        } else 0f
+                    }
+                    .background(scrimColor)
                     .pointerInput(Unit) {
                         detectTapGestures { dismiss() }
                     },
@@ -186,6 +187,7 @@ fun ModalBottomSheet(
             Surface(
                 modifier = modifier
                     .align(Alignment.BottomCenter)
+                    .widthIn(max = 560.dp)
                     .fillMaxWidth()
                     .graphicsLayer { translationY = offsetY }
                     .onSizeChanged { sheetHeight = it.height }
@@ -255,7 +257,7 @@ fun ModalBottomSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .navigationBarsPadding()
-                        .padding(bottom = 12.dp),
+                        .padding(bottom = 32.dp),
                 ) {
                     Box(
                         modifier = Modifier

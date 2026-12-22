@@ -1,13 +1,20 @@
 ﻿package pro.opencode.mobile
 
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.util.Base64
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.collect
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
@@ -45,12 +52,17 @@ import pro.opencode.mobile.data.SavedPermission
 import pro.opencode.mobile.data.ServerInfo
 import pro.opencode.mobile.data.ServerProfile
 import pro.opencode.mobile.data.SessionInfo
+import pro.opencode.mobile.data.RunningShell
 import pro.opencode.mobile.data.SettingsStore
 import pro.opencode.mobile.data.SkillInfo
 import pro.opencode.mobile.data.TokenUsage
 import pro.opencode.mobile.data.UiMessage
 import pro.opencode.mobile.data.activeRootSessions as resolveActiveRootSessions
 import pro.opencode.mobile.data.autoFormAnswer
+import pro.opencode.mobile.data.currentDeviceIpv4
+import pro.opencode.mobile.data.gatewayCandidates
+import pro.opencode.mobile.data.normalizeGatewayUrl
+import pro.opencode.mobile.data.primaryGateways
 import pro.opencode.mobile.data.unreadOverviewSessions
 import pro.opencode.mobile.data.agentsToJson
 import pro.opencode.mobile.data.overviewPreviewFromRaw
@@ -124,15 +136,167 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     private val sessionParentChecked = HashSet<String>()
 
+    /** A session shell/terminal job that is running right now (from SSE or loaded shell messages). */
+    private var runningShellList by mutableStateOf<List<RunningShell>>(emptyList())
+    val runningShells: List<RunningShell>
+        get() = runningShellList
+    private val shellActiveSessions: Set<String>
+        get() = runningShellList.asSequence().map { it.sessionId }.toSet()
+
+    private fun upsertRunningShell(entry: RunningShell) {
+        if (entry.sessionId.isBlank()) return
+        val shellId = entry.shellId.ifBlank { "shell" }
+        val normalized = if (entry.shellId.isBlank()) entry.copy(shellId = shellId) else entry
+        val existing = runningShellList.indexOfFirst { it.sessionId == normalized.sessionId && it.shellId == normalized.shellId }
+        if (existing >= 0) {
+            if (runningShellList[existing] == normalized) return
+            runningShellList = runningShellList.toMutableList().also { it[existing] = normalized }
+        } else {
+            runningShellList = runningShellList + normalized
+        }
+    }
+
+    private fun removeRunningShell(sessionId: String, shellId: String) {
+        if (sessionId.isBlank()) return
+        val next = runningShellList.filterNot {
+            it.sessionId == sessionId && (shellId.isBlank() || it.shellId == shellId)
+        }
+        if (next.size != runningShellList.size) runningShellList = next
+    }
+
+    private fun onShellStarted(sessionId: String, shell: JSONObject?) {
+        if (sessionId.isBlank()) return
+        val shellId = shell?.optString("id").orEmpty()
+        val time = shell?.optJSONObject("time")
+        val started = time?.optLong("started", System.currentTimeMillis()) ?: System.currentTimeMillis()
+        upsertRunningShell(
+            RunningShell(
+                sessionId = sessionId,
+                shellId = shellId,
+                command = shell?.optString("command").orEmpty(),
+                started = started,
+                cwd = shell?.optString("cwd").orEmpty(),
+            )
+        )
+    }
+
+    private fun onShellEnded(sessionId: String, shellId: String) {
+        removeRunningShell(sessionId, shellId)
+    }
+
+    private fun reconcileShellMessages(sessionId: String, msgs: List<UiMessage>) {
+        if (sessionId.isBlank()) return
+        val current = runningShellList.toMutableList()
+        var changed = false
+        for (m in msgs) {
+            if (m.type != "shell") continue
+            val shellId = m.shellID.ifBlank { m.id }
+            if (m.status == "running") {
+                val entry = RunningShell(sessionId, shellId, m.text, m.created)
+                val idx = current.indexOfFirst { it.sessionId == sessionId && it.shellId == entry.shellId }
+                if (idx >= 0) {
+                    if (current[idx] != entry) { current[idx] = entry; changed = true }
+                } else {
+                    current.add(entry); changed = true
+                }
+            } else {
+                if (current.removeAll { it.sessionId == sessionId && it.shellId == shellId }) changed = true
+            }
+        }
+        if (changed) runningShellList = current
+    }
+
+    /** Stop a running session shell/terminal job (DELETE /api/shell/{id}). */
+    fun stopRunningShell(shell: RunningShell) {
+        removeRunningShell(shell.sessionId, shell.shellId)
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { api.deleteShell(shell.shellId) }
+            if (currentSessionId == shell.sessionId) scheduleChatReconcile(shell.sessionId, 150)
+            scheduleSessionsRefresh(300)
+            notice = "Терминал остановлен"
+        }
+    }
+
+    /** Running shell jobs of this session and all its descendant subagent sessions. */
+    fun runningShellsForSession(sessionId: String): List<RunningShell> {
+        if (sessionId.isBlank()) return emptyList()
+        return runningShellList.filter { shell ->
+            var cur: String? = shell.sessionId
+            val seen = HashSet<String>()
+            var match = false
+            while (cur != null && seen.add(cur)) {
+                if (cur == sessionId) { match = true; break }
+                cur = sessionParents[cur]
+            }
+            match
+        }
+    }
+
+    /** Root sessions that finished work within the last [activeLingerMinutes] minutes. */
+    private var lastLiveRoots: Set<String> = emptySet()
+    private var lingerEndedAt by mutableStateOf<Map<String, Long>>(emptyMap())
+    private var lingerJob: Job? = null
+
+    private fun onLiveRootsChanged(live: Set<String>) {
+        val now = System.currentTimeMillis()
+        val prev = lastLiveRoots
+        lastLiveRoots = live
+        val map = (lingerEndedAt - live).toMutableMap()
+        (prev - live).forEach { map[it] = now }
+        lingerEndedAt = map
+        pruneLinger(now)
+        ensureLingerTicker()
+    }
+
+    private fun pruneLinger(now: Long) {
+        val ms = activeLingerMinutes * 60_000L
+        val next = lingerEndedAt.filterValues { now - it < ms }
+        if (next.size != lingerEndedAt.size) lingerEndedAt = next
+    }
+
+    private fun ensureLingerTicker() {
+        if (lingerEndedAt.isEmpty()) {
+            lingerJob?.cancel()
+            lingerJob = null
+            return
+        }
+        if (lingerJob?.isActive == true) return
+        lingerJob = viewModelScope.launch {
+            while (isActive) {
+                delay(10_000)
+                pruneLinger(System.currentTimeMillis())
+                if (lingerEndedAt.isEmpty()) break
+            }
+        }
+    }
+
+    private val liveActiveRootSessions: Set<String>
+        get() = resolveActiveRootSessions(activeSessions + shellActiveSessions, sessionParents)
+
     /**
-     * Root sessions that are busy right now: directly active or having an active descendant
-     * (a running subagent child keeps its root session shown as working).
+     * Root sessions that are busy right now or finished within the configured linger period
+     * ("сколько ещё считать сессию активной после конца работы").
      */
     val activeRootSessions: Set<String>
-        get() = resolveActiveRootSessions(activeSessions, sessionParents)
+        get() {
+            val live = liveActiveRootSessions
+            val now = System.currentTimeMillis()
+            val ms = activeLingerMinutes * 60_000L
+            val lingering = lingerEndedAt.filterValues { now - it < ms }.keys
+            return if (lingering.isEmpty()) live else live + lingering
+        }
 
-    /** True when the session itself is running or is a root with a running subagent. */
-    fun isSessionActive(id: String): Boolean = id in activeSessions || id in activeRootSessions
+    /** True when the session itself is actually running, has a running shell, or is a root with a running subagent. */
+    fun isSessionActive(id: String): Boolean =
+        id in activeSessions || id in shellActiveSessions || id in liveActiveRootSessions
+
+    fun changeActiveLingerMinutes(minutes: Int) {
+        val n = if (minutes in SettingsStore.ACTIVE_LINGER_OPTIONS) minutes else 5
+        activeLingerMinutes = n
+        settings.activeLingerMinutes = n
+        pruneLinger(System.currentTimeMillis())
+        if (lingerEndedAt.isNotEmpty()) ensureLingerTicker()
+    }
 
     private fun rememberSessionParent(childId: String, parentId: String?) {
         if (childId.isBlank() || parentId.isNullOrBlank()) return
@@ -253,7 +417,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var hideEmptyProjects by mutableStateOf(settings.hideEmptyProjects)
         private set
+    var sessionFilter by mutableStateOf(settings.sessionFilter)
+        private set
+    fun changeSessionFilter(filter: String) {
+        val v = if (filter in SettingsStore.SESSION_FILTERS) filter else "all"
+        sessionFilter = v
+        settings.sessionFilter = v
+    }
     var autoArchiveDays by mutableStateOf(settings.autoArchiveDays)
+        private set
+    var activeLingerMinutes by mutableStateOf(settings.activeLingerMinutes)
         private set
     var chatFontScale by mutableStateOf(settings.chatFontScale)
         private set
@@ -280,6 +453,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     })
         private set
     var activeProfileId by mutableStateOf(settings.activeProfileId)
+        private set
+    /** Last known server gateway URLs for the active profile (local LAN + public fallback). */
+    var serverUrls by mutableStateOf(settings.gateways(settings.activeProfileId.ifBlank { "default" }))
         private set
 
     // ---- subagent stats ----------------------------------------------------
@@ -335,6 +511,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     private var overviewJob: Job? = null
     private var autoArchiveJob: Job? = null
+    private var gatewayProbeJob: Job? = null
+    private var gatewayProbing = false
+    private var lastGatewayProbeAt = 0L
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     // ---- transient UI ------------------------------------------------------
     var notice by mutableStateOf<String?>(null)
@@ -413,7 +593,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         installedPlugins = pluginStore.list()
         loadCache()
         cacheBytes = cache.approximateBytes()
+        registerNetworkMonitor()
+        // Track when root sessions stop being live so they can stay "active" for the linger period.
+        viewModelScope.launch {
+            snapshotFlow { liveActiveRootSessions }.collect { onLiveRootsChanged(it) }
+        }
         if (configured) connect() else connection = ConnState.DISCONNECTED
+    }
+
+    override fun onCleared() {
+        networkCallback?.let { cb ->
+            runCatching {
+                (getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
+                    ?.unregisterNetworkCallback(cb)
+            }
+        }
+        networkCallback = null
+        gatewayProbeJob?.cancel()
+        super.onCleared()
     }
 
     // =======================================================================
@@ -454,14 +651,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val info = withContext(Dispatchers.IO) { api.getInfo() }
                 pingMs = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
                 serverInfo = info
+                rememberServerUrls(info.urls + settings.serverUrl)
                 connection = ConnState.ONLINE
                 connectionError = null
                 startSse()
                 refreshAll()
+                // Prefer a local address from the phone's current subnet when it is reachable.
+                scheduleGatewayProbe(700, force = true)
             } catch (e: Exception) {
                 pingMs = null
                 connection = ConnState.OFFLINE
                 connectionError = e.message ?: "Сервер недоступен"
+                // Current address may be from another network (left home / changed Wi-Fi):
+                // try the other known gateways (same-subnet LAN or public tunnel).
+                scheduleGatewayProbe(150, force = true)
             }
         }
     }
@@ -477,11 +680,139 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Test a URL/password pair without saving it. */
-    suspend fun testConnection(url: String, pw: String): Result<ServerInfo> = withContext(Dispatchers.IO) {
+    suspend fun testConnection(url: String, pw: String, timeoutSec: Long = 12): Result<ServerInfo> = withContext(Dispatchers.IO) {
         runCatching {
-            val client = ApiClient({ normalizeServerUrl(url) }, { pw })
+            val client = ApiClient({ normalizeServerUrl(url) }, { pw }, connectTimeoutSec = timeoutSec, readTimeoutSec = timeoutSec + 5)
             client.getInfo()
         }
+    }
+
+    private fun gatewayCacheKey(): String = activeProfileId.ifBlank { "default" }
+
+    private fun rememberServerUrls(urls: List<String>) {
+        val merged = (urls + serverUrls + settings.serverUrl)
+            .map { normalizeGatewayUrl(it) }
+            .filter { it.startsWith("http://", true) || it.startsWith("https://", true) }
+            .distinct()
+        if (merged == serverUrls) return
+        serverUrls = merged
+        settings.setGateways(gatewayCacheKey(), merged)
+    }
+
+    /** Only the two server addresses used on the phone: current-subnet LAN and public link. */
+    fun orderedServerUrls(): List<String> {
+        val all = (serverInfo?.urls.orEmpty() + serverUrls + settings.serverUrl)
+            .map { normalizeGatewayUrl(it) }
+            .filter { it.startsWith("http://", true) || it.startsWith("https://", true) }
+            .distinct()
+        return primaryGateways(settings.serverUrl, all, currentDeviceIpv4(getApplication()))
+    }
+
+    private fun registerNetworkMonitor() {
+        val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                scheduleGatewayProbe(900, force = true)
+            }
+
+            override fun onLost(network: Network) {
+                scheduleGatewayProbe(600, force = true)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                scheduleGatewayProbe(900, force = true)
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                scheduleGatewayProbe(900, force = true)
+            }
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        }
+    }
+
+    private fun scheduleGatewayProbe(delayMs: Long = 600, force: Boolean = false) {
+        if (!configured) return
+        gatewayProbeJob?.cancel()
+        gatewayProbeJob = viewModelScope.launch {
+            delay(delayMs)
+            if (!configured) return@launch
+            probeAndSwitchGateway(force)
+        }
+    }
+
+    /**
+     * Picks a reachable server gateway for the current network: a local address in the
+     * phone's subnet first, otherwise the public tunnel URL. Reconnects without clearing chat.
+     */
+    private suspend fun probeAndSwitchGateway(force: Boolean) {
+        if (gatewayProbing || !configured) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastGatewayProbeAt < 8_000L) return
+        val deviceIp = currentDeviceIpv4(getApplication())
+        val known = (serverInfo?.urls.orEmpty() + serverUrls).distinct()
+        val ordered = primaryGateways(settings.serverUrl, known, deviceIp)
+        if (ordered.isEmpty()) return
+        val current = normalizeGatewayUrl(settings.serverUrl)
+        if (connection == ConnState.ONLINE && ordered.first() == current) return
+        lastGatewayProbeAt = now
+        gatewayProbing = true
+        try {
+            val password = settings.password
+            for (candidate in ordered) {
+                val info = testConnection(candidate, password, timeoutSec = 3).getOrNull() ?: continue
+                val normalized = normalizeGatewayUrl(candidate)
+                if (normalized != current) {
+                    applyGateway(normalized, info)
+                    notice = if (LocalSites.isRemoteServer(normalized)) {
+                        "Подключено через внешний адрес"
+                    } else {
+                        "Подключено через локальную сеть"
+                    }
+                } else {
+                    serverInfo = info
+                    connection = ConnState.ONLINE
+                    connectionError = null
+                    rememberServerUrls(info.urls + normalized)
+                    startSse()
+                    refreshAll()
+                }
+                return
+            }
+            if (connection == ConnState.ONLINE) {
+                connection = ConnState.OFFLINE
+                connectionError = "Сервер недоступен по известным адресам"
+            }
+        } finally {
+            gatewayProbing = false
+        }
+    }
+
+    /** Switch to a reachable gateway of the current server without wiping the open chat. */
+    private suspend fun applyGateway(url: String, info: ServerInfo) {
+        val normalized = normalizeGatewayUrl(url)
+        settings.serverUrl = normalized
+        val pid = activeProfileId
+        if (pid.isNotBlank()) {
+            val updated = serverProfiles.map { if (it.id == pid) it.copy(url = normalized) else it }
+            if (updated != serverProfiles) {
+                serverProfiles = updated
+                settings.serverProfiles = updated
+            }
+        }
+        rememberServerUrls(info.urls + normalized)
+        serverInfo = info
+        connection = ConnState.ONLINE
+        connectionError = null
+        pingMs = runCatching {
+            val started = System.nanoTime()
+            withContext(Dispatchers.IO) { api.getInfo() }
+            ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+        }.getOrNull()
+        startSse()
+        refreshAll()
     }
 
     private fun profileHost(url: String): String =
@@ -498,6 +829,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         activeProfileId = profile.id
         settings.activeProfileId = profile.id
         configured = true
+        serverUrls = settings.gateways(profile.id.ifBlank { "default" })
+        rememberServerUrls(info.urls + profile.url)
         serverInfo = info
         connection = ConnState.ONLINE
         connectionError = null
@@ -1083,6 +1416,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             backgroundCatchupJob?.cancel()
             if (ssePaused || sseJob?.isActive != true) startSse()
             scheduleResync()
+            scheduleGatewayProbe(700, force = true)
         }
     }
 
@@ -1108,11 +1442,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // Explicit expand/collapse choices for chat blocks survive lazy-list recycling,
     // scrolling and switching between sessions; only the user collapses them back.
     private val chatExpanded = mutableStateMapOf<String, Boolean>()
+    private var chatCollapseAll by mutableStateOf(false)
+    private val dismissedInlineErrors = mutableStateMapOf<String, Boolean>()
 
-    fun isChatNodeExpanded(key: String, default: Boolean = false): Boolean = chatExpanded[key] ?: default
+    fun inlineErrorVisible(key: String): Boolean = dismissedInlineErrors[key] != true
+
+    fun dismissInlineError(key: String) {
+        dismissedInlineErrors[key] = true
+    }
+
+    fun isChatNodeExpanded(key: String, default: Boolean = false): Boolean =
+        chatExpanded[key] ?: if (chatCollapseAll) false else default
 
     fun toggleChatNodeExpanded(key: String, default: Boolean = false) {
-        chatExpanded[key] = !(chatExpanded[key] ?: default)
+        chatExpanded[key] = !(chatExpanded[key] ?: if (chatCollapseAll) false else default)
+    }
+
+    /** Collapse every expanded tool, reasoning block, turn group and notice in the chat. */
+    fun collapseAllChatNodes() {
+        chatExpanded.clear()
+        chatCollapseAll = true
     }
 
     /** Models offered in model pickers (respects the user's hidden list). */
@@ -1240,6 +1589,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 } catch (e: Exception) {
                     if (!isActive) break
                     if (connection == ConnState.ONLINE) connection = ConnState.CONNECTING
+                    scheduleGatewayProbe(1200, force = false)
                 }
                 if (!isActive || !configured) break
                 // In the background retry gently: no point waking the radio every second.
@@ -1288,19 +1638,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // Resolve active session ids that are not root rows (running subagent children) to their
         // parent, so the root session is still shown as working while its subagents run.
         val rootIds = root.mapTo(HashSet()) { it.id }
-        val unknownActive = active.filter { it !in rootIds && it !in sessionParents && sessionParentChecked.add(it) }
+        val knownActive = active + shellActiveSessions
+        val unknownActive = knownActive.filter { it !in rootIds && it !in sessionParents && it !in sessionParentChecked }
         if (unknownActive.isNotEmpty()) {
-            val discovered = withContext(Dispatchers.IO) {
-                unknownActive.mapNotNull { id ->
-                    val s = runCatching { api.getSession(id) }.getOrNull() ?: return@mapNotNull null
-                    val pid = s.parentID
-                    if (!pid.isNullOrBlank()) id to pid else null
-                }.toMap()
+            val discovered = HashMap<String, String?>()
+            withContext(Dispatchers.IO) {
+                unknownActive.forEach { id ->
+                    val s = runCatching { api.getSession(id) }.getOrNull()
+                    if (s != null) discovered[id] = s.parentID
+                }
             }
-            if (discovered.isNotEmpty()) {
-                sessionParents = sessionParents + discovered
-                subagentSessionIds += discovered.keys
+            val discoveredParents = discovered.mapNotNull { (id, pid) -> if (!pid.isNullOrBlank()) id to pid else null }.toMap()
+            if (discoveredParents.isNotEmpty()) {
+                sessionParents = sessionParents + discoveredParents
+                subagentSessionIds += discoveredParents.keys
             }
+            sessionParentChecked += discovered.keys
         }
         sessions = root
         projects = projs
@@ -1496,6 +1849,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (connection == ConnState.ONLINE) {
                 connection = ConnState.OFFLINE
                 connectionError = e.message
+                scheduleGatewayProbe(600, force = false)
             }
         }
     }
@@ -1897,7 +2251,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (s != null && s.hasUnreadReply) markSessionViewed(id, s.idle)
         val cachedRaw = cache.get("messages:$id")
         messages = if (cachedRaw != null) {
-            runCatching { parseMessages(JSONArray(cachedRaw)) }.getOrDefault(emptyList())
+            runCatching { parseMessages(JSONArray(cachedRaw)) }.getOrDefault(emptyList()).also { reconcileShellMessages(id, it) }
         } else emptyList()
         hasMoreOlder = false
         olderCursor = null
@@ -1989,6 +2343,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val asc = raw.reversed()
         val parsed = asc.map { parseMessage(it) }
         messages = parsed
+        reconcileShellMessages(id, parsed)
         // Latest pages are requested newest-first, so older messages are behind cursor.next.
         hasMoreOlder = next != null
         olderCursor = next
@@ -2013,6 +2368,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (currentSessionId != id) return@launch
                 val older = raw.reversed().map { parseMessage(it) }
                 messages = older + messages
+                reconcileShellMessages(id, messages)
                 olderCursor = next
                 hasMoreOlder = next != null
             } catch (e: Exception) {
@@ -2807,6 +3163,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (st == "idle") activeSessions = activeSessions - id else activeSessions = activeSessions + id
                 pauseSseIfIdleInBackground()
             }
+            "session.shell.started" -> {
+                val sid = data.optString("sessionID")
+                onShellStarted(sid, data.optJSONObject("shell"))
+                if (sid == currentSessionId) scheduleChatReconcile(sid, 150)
+                if (appInForeground) scheduleSessionsRefresh(300)
+            }
+            "session.shell.ended" -> {
+                val sid = data.optString("sessionID")
+                val shellId = data.optJSONObject("shell")?.optString("id").orEmpty()
+                onShellEnded(sid, shellId)
+                if (sid == currentSessionId) scheduleChatReconcile(sid, 150)
+                if (appInForeground) scheduleSessionsRefresh(300)
+            }
             "session.execution.started" -> {
                 val id = data.optString("sessionID")
                 activeSessions = activeSessions + id
@@ -2994,6 +3363,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         "server.connected",
         "session.execution.started", "session.execution.succeeded", "session.execution.failed",
         "session.execution.interrupted", "session.idle", "session.status",
+        "session.shell.started", "session.shell.ended",
         "permission.asked", "permission.requested", "permission.replied",
         "form.created", "form.replied", "form.cancelled",
         -> true

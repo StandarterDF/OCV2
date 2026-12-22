@@ -15,6 +15,10 @@ import pro.opencode.mobile.data.autoFormAnswer
 import pro.opencode.mobile.data.overviewPreviewFromRaw
 import pro.opencode.mobile.data.sessionsToAutoArchive
 import pro.opencode.mobile.data.unreadOverviewSessions
+import pro.opencode.mobile.data.gatewayCandidates
+import pro.opencode.mobile.data.normalizeGatewayUrl
+import pro.opencode.mobile.data.primaryGateways
+import pro.opencode.mobile.data.subnet24
 import pro.opencode.mobile.ui.insertImageMarker
 import pro.opencode.mobile.ui.removeImageMarker
 import pro.opencode.mobile.data.AnsiTerminal
@@ -214,6 +218,7 @@ class CoreTest {
         assertEquals("hi", shell.output)
         assertEquals(0, shell.exitCode)
         assertEquals(10L, shell.durationMs)
+        assertEquals("sh", shell.shellID)
 
         val comp = parseMessage(JSONObject("""{"id":"m3","type":"compaction","time":{"created":1},"status":"completed","reason":"auto","summary":"short summary"}"""))
         assertEquals("short summary", comp.text)
@@ -970,6 +975,14 @@ class CoreTest {
         // finished tokens are detected for highlighting
         val tokens = findComposerTokens("сделай @browser и @reviewer", commands, skills, agents)
         assertEquals(listOf(ComposerTokenKind.Skill, ComposerTokenKind.Subagent), tokens.map { it.kind })
+        // image markers are atomic tokens too
+        val imgText = "Фото [Image 1] и [Image 2]"
+        val imgTokens = findComposerTokens(imgText, commands, skills, agents)
+        assertEquals(listOf(ComposerTokenKind.Image, ComposerTokenKind.Image), imgTokens.map { it.kind })
+        val removedImg = wholeTokenDeletion(imgText, "Фото [Image 1 и [Image 2]", imgTokens)
+        assertEquals("Фото  и [Image 2]", removedImg?.text)
+        assertEquals(ComposerTokenKind.Image, removedImg?.removed?.kind)
+        assertEquals("1", removedImg?.removed?.id)
         assertEquals(listOf("@browser", "@reviewer"), tokens.map { "сделай @browser и @reviewer".substring(it.start, it.end) })
         assertEquals(ComposerTokenKind.Command, findComposerTokens("/review всё", commands, skills, agents).single().kind)
         assertTrue(findComposerTokens("обычный mail@example.com", commands, skills, agents).isEmpty())
@@ -1780,5 +1793,48 @@ class CoreTest {
         assertEquals("Посмотри [Image 1]", removeImageMarker(second, 2))
         assertEquals("Посмотри [Image 1]", removeImageMarker("Посмотри [Image 1] [Image 2]", 1))
         assertEquals("", removeImageMarker("[Image 1]", 1))
+    }
+
+    @Test
+    fun gatewayCandidatesPreferPhoneSubnetThenPublicFallback() {
+        assertEquals("192.168.0", subnet24("192.168.1.205"))
+        assertEquals(null, subnet24("not-an-ip"))
+        val urls = listOf(
+            "http://127.0.0.1:28894",
+            "http://192.168.1.10:28894",
+            "http://192.168.56.1:28894",
+            "http://172.20.64.1:28894",
+            "https://tunnel.example.com",
+        )
+        // At home: current-subnet LAN address first, then the public tunnel; other subnets ignored.
+        assertEquals(
+            listOf("http://192.168.1.10:28894", "https://tunnel.example.com"),
+            gatewayCandidates("https://tunnel.example.com", urls, "192.168.1.205"),
+        )
+        // Outside home (cellular): no matching LAN address -> public tunnel first.
+        assertEquals(
+            listOf("https://tunnel.example.com", "http://192.168.1.10:28894"),
+            gatewayCandidates("http://192.168.1.10:28894", urls, "10.123.45.67"),
+        )
+        // Another Wi-Fi subnet: local server address is not in this subnet.
+        val candidates = gatewayCandidates("http://192.168.1.10:28894", urls, "192.168.1.50")
+        assertEquals("https://tunnel.example.com", candidates.first())
+        assertFalse("http://192.168.56.1:28894" in candidates)
+        assertEquals("https://tunnel.example.com", normalizeGatewayUrl(" https://tunnel.example.com/ "))
+
+        // Prompt size includes cached tokens (server reports them separately from input).
+        val usage = TokenUsage(input = 1839, output = 2662, reasoning = 0, cacheRead = 544768, cacheWrite = 0)
+        assertEquals(546607L, pro.opencode.mobile.data.totalPromptTokens(usage))
+        assertEquals(0L, pro.opencode.mobile.data.totalPromptTokens(null))
+        // The UI and the auto-switcher use only two gateways: current-subnet LAN + public link.
+        val withPublicIp = urls + "http://198.51.100.20:28894"
+        assertEquals(
+            listOf("http://192.168.1.10:28894", "https://tunnel.example.com"),
+            primaryGateways("http://192.168.1.10:28894", withPublicIp, "192.168.1.205"),
+        )
+        assertEquals(
+            listOf("https://tunnel.example.com"),
+            primaryGateways("http://192.168.1.10:28894", withPublicIp, "10.123.45.67"),
+        )
     }
 }

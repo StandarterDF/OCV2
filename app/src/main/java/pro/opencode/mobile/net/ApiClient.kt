@@ -82,13 +82,18 @@ data class MessagesPage(val data: List<JSONObject>, val nextCursor: String?, val
 data class ShellJobInfo(val id: String, val status: String, val exit: Int?)
 data class ShellOutputPage(val output: String, val cursor: Long, val size: Long, val truncated: Boolean)
 
-class ApiClient(private val baseUrlProvider: () -> String, private val passwordProvider: () -> String) {
+class ApiClient(
+    private val baseUrlProvider: () -> String,
+    private val passwordProvider: () -> String,
+    connectTimeoutSec: Long = 12,
+    readTimeoutSec: Long = 180,
+) {
 
     private val jsonType = "application/json; charset=utf-8".toMediaType()
 
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(180, TimeUnit.SECONDS)
+        .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
+        .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()

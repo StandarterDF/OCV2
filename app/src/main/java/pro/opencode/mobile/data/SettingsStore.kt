@@ -109,9 +109,19 @@ class SettingsStore(context: Context) {
         get() = prefs.getInt("auto_archive_days", 0).let { if (it in AUTO_ARCHIVE_DAY_OPTIONS) it else 0 }
         set(v) = prefs.edit().putInt("auto_archive_days", if (v in AUTO_ARCHIVE_DAY_OPTIONS) v else 0).apply()
 
+    /** How many extra minutes a session stays shown as active after work finished. */
+    var activeLingerMinutes: Int
+        get() = prefs.getInt("active_linger_minutes", 5).let { if (it in ACTIVE_LINGER_OPTIONS) it else 5 }
+        set(v) = prefs.edit().putInt("active_linger_minutes", if (v in ACTIVE_LINGER_OPTIONS) v else 5).apply()
+
     var hideEmptyProjects: Boolean
         get() = prefs.getBoolean("hide_empty_projects", false)
         set(v) = prefs.edit().putBoolean("hide_empty_projects", v).apply()
+
+    /** Last selected sessions tab: all | active | pinned | archived. */
+    var sessionFilter: String
+        get() = prefs.getString("session_filter", "all")?.takeIf { it in SESSION_FILTERS } ?: "all"
+        set(v) = prefs.edit().putString("session_filter", if (v in SESSION_FILTERS) v else "all").apply()
 
     var favoriteProjects: Set<String>
         get() = readSet("favorite_projects")
@@ -121,6 +131,21 @@ class SettingsStore(context: Context) {
     var autoAnswerForms: Set<String>
         get() = readSet("auto_answer_forms")
         set(v) = writeSet("auto_answer_forms", v)
+
+    /** Last known server gateway URLs for a profile (local LAN + public fallback). */
+    fun gateways(profileKey: String): List<String> {
+        val raw = prefs.getString("gateways:$profileKey", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }
+        }.getOrDefault(emptyList())
+    }
+
+    fun setGateways(profileKey: String, urls: List<String>) {
+        val arr = JSONArray()
+        urls.forEach { arr.put(it) }
+        prefs.edit().putString("gateways:$profileKey", arr.toString()).apply()
+    }
 
     var chatFontScale: Float
         get() = prefs.getFloat("chat_font_scale", 1f)
@@ -211,5 +236,8 @@ class SettingsStore(context: Context) {
     companion object {
         /** Allowed auto-archive thresholds in days (0 = disabled). */
         val AUTO_ARCHIVE_DAY_OPTIONS = setOf(0, 3, 7, 30)
+        /** Allowed "keep active after finish" periods in minutes. */
+        val ACTIVE_LINGER_OPTIONS = setOf(5, 10, 30, 60)
+        val SESSION_FILTERS = setOf("all", "active", "pinned", "archived")
     }
 }

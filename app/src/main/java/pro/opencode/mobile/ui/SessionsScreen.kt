@@ -111,7 +111,7 @@ fun FilterTab(text: String, active: Boolean, onClick: () -> Unit) {
 @Composable
 fun SessionsScreen(vm: AppViewModel, onNewChat: (String?) -> Unit) {
     var search by remember { mutableStateOf("") }
-    var filter by remember { mutableStateOf("all") }
+    val filter = vm.sessionFilter
     var sort by remember { mutableStateOf("recent") }
     var sortMenu by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<SessionInfo?>(null) }
@@ -203,7 +203,7 @@ fun SessionsScreen(vm: AppViewModel, onNewChat: (String?) -> Unit) {
                             val idx = filterOrder.indexOf(filter).coerceAtLeast(0)
                             val next = if (total < 0) (idx + 1) % filterOrder.size
                             else (idx - 1 + filterOrder.size) % filterOrder.size
-                            filter = filterOrder[next]
+                            vm.changeSessionFilter(filterOrder[next])
                         }
                         total = 0f
                     },
@@ -248,7 +248,7 @@ fun SessionsScreen(vm: AppViewModel, onNewChat: (String?) -> Unit) {
                             if (vm.activeRootSessions.isNotEmpty()) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(top = 2.dp).clickable { filter = "active" },
+                                    modifier = Modifier.padding(top = 2.dp).clickable { vm.changeSessionFilter("active") },
                                 ) {
                                     Dot(color = AccentAmber, size = 5.dp)
                                     Spacer(Modifier.width(6.dp))
@@ -346,10 +346,10 @@ fun SessionsScreen(vm: AppViewModel, onNewChat: (String?) -> Unit) {
                         horizontalArrangement = Arrangement.spacedBy(20.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        FilterTab("Все", filter == "all") { filter = "all" }
-                        FilterTab("Активные", filter == "active") { filter = "active" }
-                        FilterTab("Закреплённые", filter == "pinned") { filter = "pinned" }
-                        FilterTab("Архив", filter == "archived") { filter = "archived" }
+                        FilterTab("Все", filter == "all") { vm.changeSessionFilter("all") }
+                        FilterTab("Активные", filter == "active") { vm.changeSessionFilter("active") }
+                        FilterTab("Закреплённые", filter == "pinned") { vm.changeSessionFilter("pinned") }
+                        FilterTab("Архив", filter == "archived") { vm.changeSessionFilter("archived") }
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     if (filterProject != null) {

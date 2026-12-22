@@ -1,6 +1,20 @@
 package pro.opencode.mobile.ui
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+
 private val imageMarkerRegex = Regex("\\[Image (\\d+)]")
+
+/** Styled text with every `[Image N]` marker highlighted in amber (yellow). */
+fun highlightImageMarkers(text: String, markerColor: Color = AccentAmber): AnnotatedString = buildAnnotatedString {
+    append(text)
+    imageMarkerRegex.findAll(text).forEach { m ->
+        addStyle(SpanStyle(color = markerColor, fontWeight = FontWeight.SemiBold), m.range.first, m.range.last + 1)
+    }
+}
 
 /** Emoji-free attachment marker inserted into the composer text for the N-th image in a message. */
 fun imageMarker(number: Int): String = "[Image $number]"

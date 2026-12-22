@@ -182,6 +182,7 @@ import pro.opencode.mobile.data.extractTodos
 import pro.opencode.mobile.data.formatCost
 import pro.opencode.mobile.data.formatRate
 import pro.opencode.mobile.data.stepMetrics
+import pro.opencode.mobile.data.totalPromptTokens
 import pro.opencode.mobile.ui.skillToolName
 import pro.opencode.mobile.ui.turnSkills
 import pro.opencode.mobile.util.MarkerStroke
@@ -334,24 +335,32 @@ fun ChatScreen(vm: AppViewModel) {
         VisualTransformation { text ->
             val tokens = findComposerTokens(text.text, vm.commands, vm.skills, vm.agents)
             val annotated = buildAnnotatedString {
-                var cursor = 0
+                val marks = ArrayList<Triple<Int, Int, Color>>()
                 tokens.forEach { tok ->
-                    val start = tok.start.coerceIn(cursor, text.text.length)
-                    val end = tok.end.coerceIn(start, text.text.length)
-                    if (start > cursor) append(text.text.substring(cursor, start))
                     val color = when (tok.kind) {
                         ComposerTokenKind.Command -> AccentAmber
                         ComposerTokenKind.Skill -> AccentViolet
                         ComposerTokenKind.Subagent -> agentColor(tok.id)
+                        ComposerTokenKind.Image -> AccentAmber
                     }
-                    withStyle(
-                        SpanStyle(
-                            color = color,
-                            background = color.copy(alpha = 0.18f),
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    ) {
-                        append(text.text.substring(start, end))
+                    marks.add(Triple(tok.start, tok.end, color))
+                }
+                marks.sortBy { it.first }
+                var cursor = 0
+                marks.forEach { (rawStart, rawEnd, color) ->
+                    val start = rawStart.coerceIn(cursor, text.text.length)
+                    val end = rawEnd.coerceIn(start, text.text.length)
+                    if (start > cursor) append(text.text.substring(cursor, start))
+                    if (end > start) {
+                        withStyle(
+                            SpanStyle(
+                                color = color,
+                                background = color.copy(alpha = 0.18f),
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        ) {
+                            append(text.text.substring(start, end))
+                        }
                     }
                     cursor = end
                 }
@@ -625,10 +634,9 @@ fun ChatScreen(vm: AppViewModel) {
                                 onClick = { showMenu = false; showDiff = true },
                             )
                             DropdownMenuItem(
-                                text = { Text("Отменить правки ответа") },
-                                leadingIcon = { Icon(Icons.Rounded.Undo, contentDescription = null) },
-                                enabled = !running && lastAssistantId != null,
-                                onClick = { showMenu = false; revertTarget = lastAssistantId },
+                                text = { Text("Сжать инструменты") },
+                                leadingIcon = { Icon(Icons.Rounded.Compress, contentDescription = null) },
+                                onClick = { showMenu = false; vm.collapseAllChatNodes() },
                             )
                             DropdownMenuItem(
                                 text = { Text(if (sessionId != null && vm.pinned.contains(sessionId)) "Открепить" else "Закрепить") },
@@ -778,13 +786,29 @@ fun ChatScreen(vm: AppViewModel) {
                                 BasicTextField(
                                     value = composerValue,
                                     onValueChange = { next ->
-                                        val tokens = findComposerTokens(composerValue.text, vm.commands, vm.skills, vm.agents)
-                                        val deletion = if (next.text.length < composerValue.text.length) {
-                                            wholeTokenDeletion(composerValue.text, next.text, tokens)
+                                        val oldText = composerValue.text
+                                        val tokens = findComposerTokens(oldText, vm.commands, vm.skills, vm.agents)
+                                        val deletion = if (next.text.length < oldText.length) {
+                                            wholeTokenDeletion(oldText, next.text, tokens)
                                         } else null
-                                        val updated = if (deletion != null) {
-                                            TextFieldValue(deletion.text, TextRange(deletion.cursor))
-                                        } else next
+                                        val removedImage = deletion?.removed
+                                            ?.takeIf { it.kind == ComposerTokenKind.Image }
+                                            ?.id?.toIntOrNull()
+                                        val updated = when {
+                                            removedImage != null -> {
+                                                val text = removeImageMarker(oldText, removedImage)
+                                                var seen = 0
+                                                attachments = attachments.filter { a ->
+                                                    if (a.mime.startsWith("image/", ignoreCase = true)) {
+                                                        seen++
+                                                        seen != removedImage
+                                                    } else true
+                                                }
+                                                TextFieldValue(text, TextRange((deletion?.cursor ?: 0).coerceIn(0, text.length)))
+                                            }
+                                            deletion != null -> TextFieldValue(deletion.text, TextRange(deletion.cursor))
+                                            else -> next
+                                        }
                                         composerValue = updated
                                         if (updated.text != input) sessionId?.let { vm.saveDraft(it, updated.text) }
                                     },
@@ -1303,7 +1327,7 @@ private fun PermissionCard(req: PermissionRequestInfo, onReply: (String) -> Unit
 private fun ErrorBanner(text: String, onDismiss: () -> Unit) {
     var visible by remember(text) { mutableStateOf(true) }
     LaunchedEffect(text) {
-        delay(10_000)
+        delay(5_000)
         visible = false
         onDismiss()
     }
@@ -1313,7 +1337,7 @@ private fun ErrorBanner(text: String, onDismiss: () -> Unit) {
         Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = AccentRed, modifier = Modifier.padding(start = 9.dp).size(16.dp))
         Spacer(Modifier.width(8.dp))
         Text(text, style = MaterialTheme.typography.bodySmall, color = AccentRed, modifier = Modifier.weight(1f).padding(vertical = 8.dp), maxLines = 4, overflow = TextOverflow.Ellipsis)
-        IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+        IconButton(onClick = { visible = false; onDismiss() }, modifier = Modifier.size(32.dp)) {
             Icon(Icons.Rounded.Close, contentDescription = "Скрыть", tint = AccentRed, modifier = Modifier.size(15.dp))
         }
     }
@@ -1521,6 +1545,7 @@ private fun UserMessage(
             }
             otherFiles.forEach { f -> AttachmentView(f) }
             if (msg.text.isNotBlank()) {
+                val annotated = remember(msg.text) { highlightImageMarkers(msg.text) }
                 if (selectable) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("ВЫДЕЛЕНИЕ ТЕКСТА", style = MaterialTheme.typography.labelSmall, color = AccentAmber, fontWeight = FontWeight.Bold)
@@ -1534,10 +1559,10 @@ private fun UserMessage(
                         )
                     }
                     SelectionContainer {
-                        Text(text = msg.text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+                        Text(text = annotated, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
                     }
                 } else {
-                    Text(text = msg.text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+                    Text(text = annotated, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
                 }
             }
             if (msg.localError != null) {
@@ -1935,9 +1960,11 @@ internal fun ImageViewerDialog(
     fun toast(msg: String) {
         android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
     }
-    fun finishEditing(apply: Boolean) {
+    fun finishEditing(apply: Boolean): Bitmap? {
+        var result: Bitmap? = null
         if (apply && strokes.isNotEmpty()) {
-            img = renderAnnotatedBitmap(img, strokes)
+            result = renderAnnotatedBitmap(img, strokes)
+            img = result
             edited = true
         }
         strokes = emptyList()
@@ -1945,6 +1972,7 @@ internal fun ImageViewerDialog(
         editing = false
         scale = 1f
         offset = Offset.Zero
+        return result
     }
 
     Dialog(
@@ -2193,7 +2221,15 @@ internal fun ImageViewerDialog(
                                     modifier = Modifier.clip(RoundedCornerShape(4.dp)).clickable { finishEditing(false) }.padding(horizontal = 8.dp, vertical = 7.dp),
                                 )
                                 Surface(
-                                    onClick = { finishEditing(true) },
+                                    onClick = {
+                                        val result = finishEditing(true)
+                                        // Opened straight from an attachment chip: "ГОТОВО" must
+                                        // update that attachment, not just show the edited preview.
+                                        if (startEditing && onAttach != null) {
+                                            if (result != null) onAttach(result)
+                                            if (closeOnAttach) onDismiss()
+                                        }
+                                    },
                                     shape = RoundedCornerShape(5.dp),
                                     color = AccentAmber,
                                 ) {
@@ -2379,7 +2415,12 @@ private fun OtherMessage(msg: UiMessage, vm: AppViewModel) {
         "agent-switched" -> DividerNotice("АГЕНТ · ${vm.agentName(msg.text).uppercase()}")
         "model-switched" -> DividerNotice("МОДЕЛЬ · ${vm.modelName(msg.model).uppercase()}" + (msg.model?.variant?.let { " · ${it.uppercase()}" } ?: ""))
         "location-switched" -> DividerNotice("ПАПКА · ${compactPath(msg.text, 44)}")
-        "idle" -> if (!msg.error.isNullOrBlank()) ErrorBanner(msg.error ?: "", onDismiss = {})
+        "idle" -> if (!msg.error.isNullOrBlank()) {
+            val errorKey = statePrefix + "idle_error:" + msg.id
+            if (vm.inlineErrorVisible(errorKey)) {
+                ErrorBanner(msg.error ?: "", onDismiss = { vm.dismissInlineError(errorKey) })
+            }
+        }
         else -> Unit
     }
 }
@@ -2604,11 +2645,9 @@ private fun AssistantTurn(
         }
         val errorText = turn.lastOrNull { !it.error.isNullOrBlank() }?.error
         if (!errorText.isNullOrBlank()) {
-            Row(modifier = Modifier.fillMaxWidth().background(AccentRed.copy(alpha = 0.08f)), verticalAlignment = Alignment.Top) {
-                Box(modifier = Modifier.width(3.dp).height(36.dp).background(AccentRed))
-                Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = AccentRed, modifier = Modifier.padding(start = 9.dp, top = 9.dp).size(15.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(errorText, style = MaterialTheme.typography.bodySmall, color = AccentRed, modifier = Modifier.padding(top = 8.dp, bottom = 8.dp, end = 10.dp))
+            val errorKey = statePrefix + "turn_error:" + first.id + ":" + errorText.hashCode()
+            if (vm.inlineErrorVisible(errorKey)) {
+                ErrorBanner(errorText, onDismiss = { vm.dismissInlineError(errorKey) })
             }
         }
         if (!running && (visibleTexts.isNotEmpty() || stats.hasData)) {
@@ -2989,6 +3028,7 @@ private fun CompactionMessage(
     val accent = if (failed) AccentRed else AccentViolet
     val tokens = msg.tokens
     val hasTokens = tokens != null && (tokens.input + tokens.output + tokens.reasoning + tokens.cacheRead + tokens.cacheWrite) > 0
+    val inTok = totalPromptTokens(tokens)
     val outTok = (tokens?.output ?: 0L) + (tokens?.reasoning ?: 0L)
     val label = when {
         running -> "СЖАТИЕ СЕССИИ · ИДЁТ"
@@ -2997,7 +3037,7 @@ private fun CompactionMessage(
     }
     val compactLine = buildString {
         if (hasTokens && tokens != null) {
-            append("ВХОД ${formatTokens(tokens.input)} → ВЫХОД ${formatTokens(outTok)}")
+            append("ВХОД ${formatTokens(inTok)} → ВЫХОД ${formatTokens(outTok)}")
             msg.cost?.takeIf { it > 0 }?.let { append(" · ${formatCost(it)}") }
         } else if (failed && !msg.error.isNullOrBlank()) {
             append(msg.error)
@@ -3038,9 +3078,13 @@ private fun CompactionMessage(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("ВХОД", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text(formatTokens(tokens.input), style = MaterialTheme.typography.titleMedium.copy(fontFamily = Mono), color = MaterialTheme.colorScheme.onSurface)
+                                Text(formatTokens(inTok), style = MaterialTheme.typography.titleMedium.copy(fontFamily = Mono), color = MaterialTheme.colorScheme.onSurface)
                                 if (tokens.cacheRead + tokens.cacheWrite > 0) {
-                                    Text("КЭШ ${formatTokens(tokens.cacheRead)} / ${formatTokens(tokens.cacheWrite)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(
+                                        "НОВЫЕ ${formatTokens(tokens.input)} · КЭШ ${formatTokens(tokens.cacheRead)} / ${formatTokens(tokens.cacheWrite)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
                                 }
                             }
                             Text("→", style = MaterialTheme.typography.titleLarge, color = accent, modifier = Modifier.padding(horizontal = 10.dp))
@@ -3052,8 +3096,11 @@ private fun CompactionMessage(
                                 }
                             }
                         }
+                        val cached = tokens.cacheRead + tokens.cacheWrite
                         Text(
-                            "На вход ${formatTokens(tokens.input)} токенов → на выход ${formatTokens(outTok)} токенов" +
+                            "На вход ${formatTokens(inTok)} токенов" +
+                                (if (cached > 0) " (новых ${formatTokens(tokens.input)} · из кэша ${formatTokens(cached)})" else "") +
+                                " → на выход ${formatTokens(outTok)} токенов" +
                                 ((msg.cost ?: 0.0).takeIf { it > 0 }?.let { " · ${formatCost(it)}" } ?: ""),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,

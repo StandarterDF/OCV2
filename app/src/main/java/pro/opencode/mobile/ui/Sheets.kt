@@ -43,6 +43,8 @@ import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -79,6 +81,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import pro.opencode.mobile.AppViewModel
 import pro.opencode.mobile.data.AgentInfo
@@ -513,6 +516,19 @@ fun SessionInfoSheet(
         if (page != null) children = page.data
     }
     val activeSubagents: List<ActiveSubagentInfo> = collectActiveSubagents(children, vm.activeSessions, vm.messages)
+    // Terminals (session shell jobs) running longer than 3 seconds, including subagent ones.
+    var nowTick by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1000)
+            nowTick = System.currentTimeMillis()
+        }
+    }
+    val activeTerminals = remember(vm.runningShells, vm.sessionParents, session.id, nowTick) {
+        vm.runningShellsForSession(session.id)
+            .filter { nowTick - it.started >= 3000L }
+            .sortedBy { it.started }
+    }
     // Keep the sheet below the status bar instead of stretching to the very top on tall screens.
     val maxSheetHeight = (LocalConfiguration.current.screenHeightDp * 0.82f).dp
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
@@ -555,6 +571,7 @@ fun SessionInfoSheet(
             // Session-only auto-approve of tool permission requests, with an optional
             // sub-option that also answers agent questions with defaults.
             SectionCard {
+                Column {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -593,12 +610,13 @@ fun SessionInfoSheet(
                     )
                 }
                 if (session.autoApprove) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(horizontal = 12.dp))
                     val formsAuto = vm.sessionAutoAnswersForms(session.id)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable { vm.setAutoAnswerForms(session.id, !formsAuto) }
-                            .padding(start = 16.dp, end = 14.dp, top = 2.dp, bottom = 12.dp),
+                            .padding(start = 8.dp, end = 14.dp, top = 4.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Checkbox(
@@ -609,13 +627,15 @@ fun SessionInfoSheet(
                                 uncheckedColor = MaterialTheme.colorScheme.onSurfaceVariant,
                             ),
                         )
-                        Spacer(Modifier.width(8.dp))
+                        Spacer(Modifier.width(4.dp))
                         Text(
                             text = "Вопросы агента получают ответ по умолчанию",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f),
                         )
                     }
+                }
                 }
             }
 
@@ -673,6 +693,68 @@ fun SessionInfoSheet(
                                     Text(sub.title, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 Icon(Icons.Rounded.ChevronRight, contentDescription = "Открыть чат субагента", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Running terminals (session shell jobs) longer than 3 seconds (only shown when any).
+            if (activeTerminals.isNotEmpty()) {
+                SectionCard {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Terminal, contentDescription = null, tint = AccentBlue, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(7.dp))
+                            Text(
+                                text = "АКТИВНЫЕ ТЕРМИНАЛЫ · ${activeTerminals.size}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AccentBlue,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        activeTerminals.forEach { sh ->
+                            val secs = ((nowTick - sh.started) / 1000L).coerceAtLeast(0L)
+                            val subTitle = if (sh.sessionId == session.id) null else children.firstOrNull { it.id == sh.sessionId }?.displayTitle
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 0.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Rounded.Terminal, contentDescription = null, tint = AccentBlue, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(9.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = sh.command.ifBlank { "shell" },
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = (subTitle?.let { "субагент · $it · " } ?: "") + "$secs с",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Spacer(Modifier.width(6.dp))
+                                Surface(
+                                    onClick = { vm.stopRunningShell(sh) },
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = AccentRed.copy(alpha = 0.12f),
+                                    border = BorderStroke(1.dp, AccentRed.copy(alpha = 0.45f)),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(Icons.Rounded.Stop, contentDescription = null, tint = AccentRed, modifier = Modifier.size(14.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Прервать", style = MaterialTheme.typography.labelSmall, color = AccentRed, fontWeight = FontWeight.Bold)
+                                    }
+                                }
                             }
                         }
                     }

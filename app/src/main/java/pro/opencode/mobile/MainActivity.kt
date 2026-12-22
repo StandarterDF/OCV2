@@ -6,6 +6,12 @@ import android.content.Intent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -26,6 +32,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Settings
@@ -39,6 +47,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.Composable
@@ -106,6 +115,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Phones stay portrait; tablets/foldables may rotate freely (no letterboxing).
+        val smallestWidthDp = resources.configuration.smallestScreenWidthDp
+        if (smallestWidthDp < 600) {
+            requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
         openSessionFromNotification(intent)
         enableEdgeToEdge()
         if (android.os.Build.VERSION.SDK_INT >= 33 && vm.notificationsEnabled &&
@@ -282,38 +296,69 @@ private fun WideRoot(vm: AppViewModel, twoPane: Boolean) {
     var tab by rememberSaveable { mutableStateOf("chats") }
     var showNewChat by remember { mutableStateOf(false) }
     var newChatProjectId by remember { mutableStateOf<String?>(null) }
+    var listCollapsed by rememberSaveable { mutableStateOf(false) }
     Row(modifier = Modifier.fillMaxSize()) {
-        NavRail(selected = tab, onSelect = { key ->
-            tab = key
-            if (!twoPane) vm.closeChat()
-        })
+        NavRail(
+            selected = tab,
+            onSelect = { key ->
+                tab = key
+                if (!twoPane) vm.closeChat()
+            },
+            showListToggle = twoPane,
+            listCollapsed = listCollapsed,
+            onToggleList = { listCollapsed = !listCollapsed },
+        )
         VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        if (twoPane) {
-            Row(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                Box(modifier = Modifier.weight(0.42f).fillMaxHeight()) {
-                    TabContent(
-                        tab = tab,
-                        vm = vm,
-                        onOpenChats = { tab = "chats" },
-                        onNewChat = { id ->
-                            if (!startNewChatInFilteredProject(vm, id)) {
-                                newChatProjectId = id
-                                showNewChat = true
-                            }
-                        },
-                    )
-                }
-                VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Box(modifier = Modifier.weight(0.58f).fillMaxHeight()) {
-                    if (vm.currentSessionId != null) {
-                        ChatScreen(vm)
-                    } else {
-                        EmptyChatPane(onNewChat = {
-                            if (!startNewChatInFilteredProject(vm, vm.projectFilter)) {
-                                newChatProjectId = vm.projectFilter
-                                showNewChat = true
-                            }
-                        })
+        if (twoPane && tab != "chats") {
+            // Settings / MCP / Projects use the full width on tablets instead of a cramped column.
+            Box(modifier = Modifier.weight(1f).fillMaxHeight().statusBarsPadding()) {
+                TabContent(
+                    tab = tab,
+                    vm = vm,
+                    onOpenChats = { tab = "chats" },
+                    onNewChat = { id ->
+                        if (!startNewChatInFilteredProject(vm, id)) {
+                            newChatProjectId = id
+                            showNewChat = true
+                        }
+                    },
+                )
+            }
+        } else if (twoPane) {
+            BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                val listWidth = maxWidth * (0.42f / 1.42f)
+                Row(modifier = Modifier.fillMaxSize()) {
+                    AnimatedVisibility(
+                        visible = !listCollapsed,
+                        enter = expandHorizontally(expandFrom = Alignment.Start) + fadeIn(),
+                        exit = shrinkHorizontally(shrinkTowards = Alignment.Start) + fadeOut(),
+                    ) {
+                        Box(modifier = Modifier.width(listWidth).fillMaxHeight().statusBarsPadding()) {
+                            TabContent(
+                                tab = tab,
+                                vm = vm,
+                                onOpenChats = { tab = "chats" },
+                                onNewChat = { id ->
+                                    if (!startNewChatInFilteredProject(vm, id)) {
+                                        newChatProjectId = id
+                                        showNewChat = true
+                                    }
+                                },
+                            )
+                        }
+                    }
+                    VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                        if (vm.currentSessionId != null) {
+                            ChatScreen(vm)
+                        } else {
+                            EmptyChatPane(onNewChat = {
+                                if (!startNewChatInFilteredProject(vm, vm.projectFilter)) {
+                                    newChatProjectId = vm.projectFilter
+                                    showNewChat = true
+                                }
+                            })
+                        }
                     }
                 }
             }
@@ -322,17 +367,19 @@ private fun WideRoot(vm: AppViewModel, twoPane: Boolean) {
                 if (vm.currentSessionId != null) {
                     ChatScreen(vm)
                 } else {
-                    TabContent(
-                        tab = tab,
-                        vm = vm,
-                        onOpenChats = { tab = "chats" },
-                        onNewChat = { id ->
-                            if (!startNewChatInFilteredProject(vm, id)) {
-                                newChatProjectId = id
-                                showNewChat = true
-                            }
-                        },
-                    )
+                    Box(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+                        TabContent(
+                            tab = tab,
+                            vm = vm,
+                            onOpenChats = { tab = "chats" },
+                            onNewChat = { id ->
+                                if (!startNewChatInFilteredProject(vm, id)) {
+                                    newChatProjectId = id
+                                    showNewChat = true
+                                }
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -343,7 +390,13 @@ private fun WideRoot(vm: AppViewModel, twoPane: Boolean) {
 }
 
 @Composable
-private fun NavRail(selected: String, onSelect: (String) -> Unit) {
+private fun NavRail(
+    selected: String,
+    onSelect: (String) -> Unit,
+    showListToggle: Boolean = false,
+    listCollapsed: Boolean = false,
+    onToggleList: () -> Unit = {},
+) {
     Column(
         modifier = Modifier
             .fillMaxHeight()
@@ -384,6 +437,30 @@ private fun NavRail(selected: String, onSelect: (String) -> Unit) {
                     )
                 }
             }
+        }
+        if (showListToggle) {
+            Spacer(Modifier.weight(1f))
+            val arrowRotation by animateFloatAsState(
+                targetValue = if (listCollapsed) 180f else 0f,
+                label = "listChevron",
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .clickable { onToggleList() },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ChevronLeft,
+                    contentDescription = if (listCollapsed) "Развернуть список чатов" else "Свернуть список чатов",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .graphicsLayer { rotationZ = arrowRotation },
+                )
+            }
+            Spacer(Modifier.height(6.dp))
         }
     }
 }

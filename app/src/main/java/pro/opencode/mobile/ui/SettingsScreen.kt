@@ -49,6 +49,7 @@ import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Visibility
@@ -162,13 +163,19 @@ fun SettingsScreen(vm: AppViewModel) {
                         }
                     }
                 }
-                val urls = vm.serverInfo?.urls ?: emptyList()
+                val urls = vm.orderedServerUrls()
                 if (urls.isNotEmpty()) {
                     SectionCard {
                         Column {
                             MonoEyebrow(
                                 "Адреса сервера",
-                                modifier = Modifier.padding(start = 14.dp, top = 12.dp, bottom = 4.dp),
+                                modifier = Modifier.padding(start = 14.dp, top = 12.dp, bottom = 2.dp),
+                            )
+                            Text(
+                                "Показываются два рабочих адреса: локальный из текущей подсети устройства и внешняя ссылка.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 4.dp),
                             )
                             urls.forEachIndexed { i, u ->
                                 Row(
@@ -535,6 +542,25 @@ fun SettingsScreen(vm: AppViewModel) {
                             options = listOf("0" to "Выкл", "3" to "3 дня", "7" to "7 дней", "30" to "30 дней"),
                             selected = vm.autoArchiveDays.toString(),
                             onSelect = { vm.changeAutoArchiveDays(it.toInt()) },
+                            modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 12.dp),
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                        Row(modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Schedule, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Сколько ещё считать сессию активной после конца работы?", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+                                Text(
+                                    "Сессия остаётся в «Активных» ещё ${vm.activeLingerMinutes} мин. после завершения",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        SegmentedControl(
+                            options = listOf("5" to "5 мин", "10" to "10 мин", "30" to "30 мин", "60" to "60 мин"),
+                            selected = vm.activeLingerMinutes.toString(),
+                            onSelect = { vm.changeActiveLingerMinutes(it.toInt()) },
                             modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 12.dp),
                         )
                     }
