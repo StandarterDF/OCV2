@@ -163,14 +163,20 @@ class ChatRowsCache {
     private var lastTodoMessage: UiMessage? = null
     private var lastTodos: List<pro.opencode.mobile.data.TodoItem> = emptyList()
 
+    private fun messageHasTodoTool(m: UiMessage): Boolean =
+        m.type == "assistant" && m.content.any { it is ContentPart.Tool && pro.opencode.mobile.data.isTodoToolName(it.name) }
+
     fun todos(messages: List<UiMessage>): List<pro.opencode.mobile.data.TodoItem> {
         val last = messages.lastOrNull()
         if (messages.size == lastTodoSize && last === lastTodoMessage) return lastTodos
-        val fresh = pro.opencode.mobile.data.extractTodos(messages)
+        val prevLast = lastTodoMessage
+        val onlyStreamingLast = messages.size == lastTodoSize && last != null && prevLast != null &&
+            last.type == "assistant" && prevLast.type == "assistant" &&
+            !messageHasTodoTool(last) && !messageHasTodoTool(prevLast)
+        if (!onlyStreamingLast) lastTodos = pro.opencode.mobile.data.extractTodos(messages)
         lastTodoSize = messages.size
         lastTodoMessage = last
-        lastTodos = fresh
-        return fresh
+        return lastTodos
     }
 
     fun build(messages: List<UiMessage>): List<ChatRow> {
@@ -276,6 +282,19 @@ class ChatRowsCache {
                 else -> row
             }
             out.add(reused)
+        }
+        if (out.size == lastRows.size) {
+            var sameRows = true
+            for (i in out.indices) {
+                if (out[i] !== lastRows[i]) {
+                    sameRows = false
+                    break
+                }
+            }
+            if (sameRows) {
+                lastMessages = messages
+                return lastRows
+            }
         }
         return commit(messages, out)
     }

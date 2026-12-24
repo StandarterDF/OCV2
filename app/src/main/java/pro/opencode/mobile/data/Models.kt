@@ -725,6 +725,29 @@ fun parseMessages(arr: JSONArray): List<UiMessage> =
     (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let(::parseMessage) }
 
 /**
+ * Keeps existing [old] message instances when a freshly parsed transcript [fresh] has the same
+ * content, and returns [old] itself when nothing changed. Refreshes then leave Compose rows,
+ * measured text and cached derived state untouched instead of rebuilding the visible chat.
+ */
+fun reuseUnchangedMessages(old: List<UiMessage>, fresh: List<UiMessage>): List<UiMessage> {
+    if (old === fresh) return old
+    if (old.isEmpty()) return fresh
+    val byId = HashMap<String, UiMessage>(old.size)
+    for (m in old) byId[m.id] = m
+    val out = ArrayList<UiMessage>(fresh.size)
+    var sameAsOld = old.size == fresh.size
+    var i = 0
+    for (m in fresh) {
+        val prev = byId[m.id]
+        val kept = if (prev != null && prev == m) prev else m
+        out.add(kept)
+        if (sameAsOld && old[i] !== kept) sameAsOld = false
+        i++
+    }
+    return if (sameAsOld) old else out
+}
+
+/**
  * Finds the most recent todo list in the transcript.
  * OpenCode stores todos in the input of the `todowrite` tool call.
  */

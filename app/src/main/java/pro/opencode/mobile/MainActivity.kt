@@ -67,6 +67,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import pro.opencode.mobile.ui.BrowserScreen
+import pro.opencode.mobile.ui.BackgroundTerminalsBar
 import pro.opencode.mobile.ui.ExplorerScreen
 import pro.opencode.mobile.ui.TerminalScreen
 import pro.opencode.mobile.ui.ChatScreen
@@ -167,13 +168,19 @@ fun AppRoot(vm: AppViewModel) {
     ) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         val width = maxWidth
+        val activeTerminal = vm.activeTerminal
         when {
             !vm.configured -> OnboardingScreen(vm)
             vm.browserUrl != null -> Box(modifier = Modifier.fillMaxSize().edgeSwipeBack { vm.closeBrowser() }) {
                 BrowserScreen(vm = vm, initialUrl = vm.browserUrl ?: "", onClose = { vm.closeBrowser() })
             }
-            vm.terminalDir != null -> Box(modifier = Modifier.fillMaxSize().edgeSwipeBack { vm.closeTerminal() }) {
-                TerminalScreen(vm = vm, directory = vm.terminalDir ?: "", onClose = { vm.closeTerminal() })
+            activeTerminal != null -> Box(modifier = Modifier.fillMaxSize().edgeSwipeBack { vm.minimizeTerminal() }) {
+                TerminalScreen(
+                    vm = vm,
+                    session = activeTerminal,
+                    onMinimize = { vm.minimizeTerminal() },
+                    onStop = { vm.stopTerminal(activeTerminal) },
+                )
             }
             vm.explorerDir != null -> Box(modifier = Modifier.fillMaxSize().edgeSwipeBack { vm.closeExplorer() }) {
                 ExplorerScreen(vm = vm, rootDir = vm.explorerDir ?: "", onClose = { vm.closeExplorer() })
@@ -234,6 +241,9 @@ fun MainTabs(vm: AppViewModel) {
                     .background(MaterialTheme.colorScheme.surfaceContainerLow)
                     .navigationBarsPadding()
             ) {
+                if (vm.backgroundTerminals.isNotEmpty()) {
+                    BackgroundTerminalsBar(vm, modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp))
+                }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Row(modifier = Modifier.fillMaxWidth().height(58.dp)) {
                     Tabs.forEach { t ->
@@ -308,7 +318,8 @@ private fun WideRoot(vm: AppViewModel, twoPane: Boolean) {
     var showNewChat by remember { mutableStateOf(false) }
     var newChatProjectId by remember { mutableStateOf<String?>(null) }
     var listCollapsed by rememberSaveable { mutableStateOf(false) }
-    Row(modifier = Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize()) {
+    Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
         NavRail(
             selected = tab,
             onSelect = { key ->
@@ -361,7 +372,7 @@ private fun WideRoot(vm: AppViewModel, twoPane: Boolean) {
                     VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                         if (vm.currentSessionId != null) {
-                            ChatScreen(vm)
+                            ChatScreen(vm, showBackgroundTerminals = false)
                         } else {
                             EmptyChatPane(onNewChat = {
                                 if (!startNewChatInFilteredProject(vm, vm.projectFilter)) {
@@ -376,7 +387,7 @@ private fun WideRoot(vm: AppViewModel, twoPane: Boolean) {
         } else {
             Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                 if (vm.currentSessionId != null) {
-                    ChatScreen(vm)
+                    ChatScreen(vm, showBackgroundTerminals = false)
                 } else {
                     Box(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
                         TabContent(
@@ -394,6 +405,18 @@ private fun WideRoot(vm: AppViewModel, twoPane: Boolean) {
                 }
             }
         }
+    }
+    if (vm.backgroundTerminals.isNotEmpty()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                .navigationBarsPadding(),
+        ) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            BackgroundTerminalsBar(vm, modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp))
+        }
+    }
     }
     if (showNewChat) {
         NewChatSheet(vm, preselectProjectId = newChatProjectId, onDismiss = { showNewChat = false })

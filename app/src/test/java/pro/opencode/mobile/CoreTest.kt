@@ -97,6 +97,7 @@ import pro.opencode.mobile.data.resolvePluginSource
 import pro.opencode.mobile.data.parseFsEntries
 import pro.opencode.mobile.data.parseMessage
 import pro.opencode.mobile.data.parseMessages
+import pro.opencode.mobile.data.reuseUnchangedMessages
 import pro.opencode.mobile.data.parseSessionsPage
 import pro.opencode.mobile.data.stepMetrics
 import pro.opencode.mobile.data.visibleModels
@@ -438,6 +439,24 @@ class CoreTest {
         keys(changedTail, buildChatRows(changedTail))
         val older = listOf(UiMessage(id = "u0", type = "user", created = 0, text = "old")) + changedTail
         keys(older, buildChatRows(older))
+    }
+
+    @Test
+    fun reuseUnchangedMessagesKeepsInstancesAndReturnsSameListWhenNothingChanged() {
+        val u1 = UiMessage(id = "u1", type = "user", created = 1, text = "q")
+        val a1 = UiMessage(id = "a1", type = "assistant", created = 2, content = listOf(ContentPart.Text("a")))
+        val old = listOf(u1, a1)
+        val same = listOf(
+            UiMessage(id = "u1", type = "user", created = 1, text = "q"),
+            UiMessage(id = "a1", type = "assistant", created = 2, content = listOf(ContentPart.Text("a"))),
+        )
+        assertTrue(reuseUnchangedMessages(old, same) === old)
+
+        val changed = listOf(u1.copy(), a1.copy(content = listOf(ContentPart.Text("b"))))
+        val merged = reuseUnchangedMessages(old, changed)
+        assertTrue(merged !== old)
+        assertTrue(merged[0] === u1)
+        assertTrue(merged[1] === changed[1])
     }
 
     @Test
@@ -949,6 +968,40 @@ class CoreTest {
         val withPassword = parsePairQr("""{"url":"https://example.com","password":"secret-token"}""")
         assertEquals("secret-token", withPassword!!.password)
         assertNull(withPassword.code)
+
+        // opencode pair v2.6+ sends a JSON payload with a `urls` array instead of `url`.
+        // Remote-only QR: the only address is the OpenTunnel HTTPS origin.
+        val remoteJson = parsePairQr(
+            """{"code":"PAIRCODE4","urls":["https://tunnel.example.com"]}"""
+        )
+        assertEquals("https://tunnel.example.com", remoteJson!!.baseUrl)
+        assertEquals("PAIRCODE4", remoteJson.code)
+        assertFalse(remoteJson.loopbackOnly)
+
+        // Local QR with several URLs: a typed/scanned LAN fallback still wins for speed.
+        val localJson = parsePairQr(
+            """{"code":"PAIRCODE5","urls":["http://192.168.1.10:28894","https://tunnel.example.com"]}""",
+            "http://192.168.1.10:28894",
+        )
+        assertEquals("http://192.168.1.10:28894", localJson!!.baseUrl)
+        assertEquals("PAIRCODE5", localJson.code)
+
+        // Without a fallback, prefer public HTTPS over unreachable LAN/Tailscale candidates.
+        val localNoFallback = parsePairQr(
+            """{"code":"PAIRCODE6","urls":["http://198.51.100.20:28894","http://192.168.1.10:28894","https://tunnel.example.com"]}"""
+        )
+        assertEquals("https://tunnel.example.com", localNoFallback!!.baseUrl)
+
+        // Without HTTPS, fall back to the first non-loopback candidate.
+        val lanOnly = parsePairQr(
+            """{"code":"PAIRCODE7","urls":["http://127.0.0.1:28894","http://192.168.1.20:28894"]}"""
+        )
+        assertEquals("http://192.168.1.20:28894", lanOnly!!.baseUrl)
+
+        // All URLs loopback: keep the address and flag it for the UI hint.
+        val loopbackJson = parsePairQr("""{"code":"PAIRCODE8","urls":["http://127.0.0.1:28894"]}""")
+        assertEquals("http://127.0.0.1:28894", loopbackJson!!.baseUrl)
+        assertTrue(loopbackJson.loopbackOnly)
 
         assertNull(parsePairQr("просто текст без кода"))
         assertNull(parsePairQr(""))

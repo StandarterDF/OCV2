@@ -50,17 +50,22 @@ fun parsePairQr(raw: String, fallbackUrl: String = ""): PairQrData? {
     if (text.isEmpty()) return null
     val fallback = normalizeServerUrl(fallbackUrl).ifBlank { null }
 
-    // JSON payload
+    // JSON payload (opencode pair v2.6+: {"code":"…","urls":["https://…", …]})
     if (text.startsWith("{")) {
         val obj = runCatching { JSONObject(text) }.getOrNull() ?: return null
         val url = listOf("url", "server", "baseUrl", "base_url", "host", "address")
             .firstNotNullOfOrNull { k -> obj.optString(k).takeIf { it.isNotBlank() } }
+        val urls = listOf("urls", "servers", "addresses")
+            .flatMap { key -> obj.optJSONArray(key)?.let { arr -> (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) } }.orEmpty() }
         val code = listOf("code", "pair", "pairingCode", "pairing_code")
             .firstNotNullOfOrNull { k -> obj.optString(k).takeIf { it.isNotBlank() } }
         val password = listOf("password", "token", "secret")
             .firstNotNullOfOrNull { k -> obj.optString(k).takeIf { it.isNotBlank() } }
         if (code == null && password == null) return null
-        return resolveTarget(normalizeServerUrl(url ?: ""), code, password, fallback)
+        // A single explicit url wins; a `urls` list only supplies the address when there is no
+        // fallback (typed/scanned local address) and no explicit url.
+        val origin = url ?: if (fallback == null) bestPairOrigin(urls) ?: "" else ""
+        return resolveTarget(normalizeServerUrl(origin), code, password, fallback)
     }
 
     // opencode://pair?... or any custom scheme with query
@@ -106,6 +111,22 @@ fun parsePairQr(raw: String, fallbackUrl: String = ""): PairQrData? {
         return PairQrData(baseUrl = fallback, code = text, loopbackOnly = false)
     }
     return null
+}
+
+/**
+ * Picks the most likely reachable address from a pairing `urls` list. Prefers non-loopback
+ * origins and, among them, an `https://` address (the OpenTunnel remote URL works from any
+ * network); falls back to the first candidate otherwise.
+ */
+private fun bestPairOrigin(urls: List<String>): String? {
+    val normalized = urls.map { normalizeServerUrl(it) }.filter { it.isNotBlank() }
+    if (normalized.isEmpty()) return null
+    val nonLoopback = normalized.filter { url ->
+        val host = runCatching { URI(url).host }.getOrNull()
+        !isLoopbackHost(host)
+    }
+    val pool = nonLoopback.ifEmpty { normalized }
+    return pool.firstOrNull { it.startsWith("https://", ignoreCase = true) } ?: pool.first()
 }
 
 private fun resolveTarget(origin: String, code: String?, password: String?, fallback: String?): PairQrData? {

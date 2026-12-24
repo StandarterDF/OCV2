@@ -353,7 +353,7 @@ private class ChatRowsHolder {
 }
 
 @Composable
-fun ChatScreen(vm: AppViewModel) {
+fun ChatScreen(vm: AppViewModel, showBackgroundTerminals: Boolean = true) {
     BackHandler { vm.closeChat() }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -641,10 +641,16 @@ fun ChatScreen(vm: AppViewModel) {
         snapshotFlow { rowsHolder.version }.collect {
             if (!initialScrollDone) return@collect
             val currentRows = rowsHolder.rows
-            if (currentRows.isNotEmpty() && (stickToBottom || pendingScrollToBottom) && !listState.isScrollInProgress) {
-                pendingScrollToBottom = false
-                listState.scrollToItem(currentRows.size - 1, Int.MAX_VALUE)
+            if (currentRows.isEmpty() || (!stickToBottom && !pendingScrollToBottom) || listState.isScrollInProgress) {
+                return@collect
             }
+            val info = listState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()
+            val alreadyAtEnd = last != null && last.index == currentRows.lastIndex &&
+                last.offset + last.size <= info.viewportEndOffset + 4
+            if (alreadyAtEnd && !pendingScrollToBottom) return@collect
+            pendingScrollToBottom = false
+            listState.scrollToItem(currentRows.size - 1, Int.MAX_VALUE)
         }
     }
     // Keep the true bottom pinned while the last messages load/measure (async images, markdown).
@@ -708,11 +714,25 @@ fun ChatScreen(vm: AppViewModel) {
             }
         }
     }
-    LaunchedEffect(listState) {
+    LaunchedEffect(sessionId, listState) {
+        // Only page older history after the user actually scrolled up to the top. The very first
+        // layout of an opened chat is at index 0 before the restore-scroll runs; treating that as
+        // "reached the top" fired loadOlder on every open and made the chat lag and jump.
+        var leftTop = false
         snapshotFlow {
-            listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
-        }.collect { atTop ->
-            if (atTop && vm.hasMoreOlder && !vm.loadingOlder) requestOlder()
+            Triple(
+                initialScrollDone,
+                listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0,
+                listState.isScrollInProgress,
+            )
+        }.collect { (ready, atTop, scrolling) ->
+            if (!ready) return@collect
+            if (!atTop) {
+                leftTop = true
+            } else if (leftTop && !scrolling && vm.hasMoreOlder && !vm.loadingOlder) {
+                leftTop = false
+                requestOlder()
+            }
         }
     }
 
@@ -906,6 +926,7 @@ fun ChatScreen(vm: AppViewModel) {
                     vm.chatError?.let { err -> ErrorBanner(text = err, onDismiss = { vm.dismissChatError() }) }
                     if (todosActive) TodoBar(items = todos, onClick = { showTodos = true })
                     if (activeShells.isNotEmpty()) BackgroundShellBar(shells = activeShells, onClick = { showBackgroundShells = true })
+                    if (showBackgroundTerminals && vm.backgroundTerminals.isNotEmpty()) BackgroundTerminalsBar(vm)
                     if (attachments.isNotEmpty()) {
                         Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),

@@ -153,6 +153,9 @@ fun ExplorerScreen(vm: AppViewModel, rootDir: String, onClose: () -> Unit) {
                 )
             }
         }
+        if (vm.backgroundTerminals.isNotEmpty()) {
+            BackgroundTerminalsBar(vm, modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp))
+        }
     }
 }
 

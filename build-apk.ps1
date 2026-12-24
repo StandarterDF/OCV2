@@ -116,7 +116,7 @@ Push-Location $root
 $gradleJob = [GradleJob]::CreateKillOnClose()
 $gradleExit = 1
 try {
-    $tasks = if ($DebugOnly) { @('assembleDebug') } else { @('assembleDebug', 'assembleRelease', 'testDebugUnitTest') }
+    $tasks = @(if ($DebugOnly) { 'assembleDebug' } else { 'assembleDebug', 'assembleRelease', 'testDebugUnitTest' })
     $argLine = '/c ""' + $gradle + '" ' + (($tasks + @('--no-daemon', '--console=plain', '--project-cache-dir', ('"' + $projectCache + '"'))) -join ' ') + '"'
     $proc = Start-Process -FilePath $env:ComSpec -ArgumentList $argLine -PassThru -NoNewWindow
     if ($gradleJob -ne [IntPtr]::Zero) {
@@ -130,7 +130,7 @@ try {
 }
 if ($gradleExit -ne 0) { throw "Gradle завершился с кодом $gradleExit" }
 
-$version = '2.3.0'
+$version = '2.4.0'
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 

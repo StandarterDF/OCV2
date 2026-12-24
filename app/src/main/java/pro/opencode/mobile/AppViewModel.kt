@@ -62,6 +62,7 @@ import pro.opencode.mobile.data.SettingsStore
 import pro.opencode.mobile.data.SkillInfo
 import pro.opencode.mobile.data.TokenUsage
 import pro.opencode.mobile.data.UiMessage
+import pro.opencode.mobile.data.reuseUnchangedMessages
 import pro.opencode.mobile.data.activeRootSessions as resolveActiveRootSessions
 import pro.opencode.mobile.data.sessionTreeHasActive
 import pro.opencode.mobile.data.sessionTreeRoot
@@ -120,6 +121,8 @@ private data class HistoryPage(
     val messages: List<UiMessage>,
     val next: String?,
     val hasMore: Boolean,
+    /** New cache size, or null when the cached transcript was already up to date. */
+    val cacheBytes: Long? = null,
 )
 
 private data class CachedHistory(
@@ -752,10 +755,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var browserUrl by mutableStateOf<String?>(null)
     /** Project directory shown in the file explorer; null = closed. */
     var explorerDir by mutableStateOf<String?>(null)
-    /** Working directory for the interactive terminal screen; null = closed. */
-    var terminalDir by mutableStateOf<String?>(null)
+    /** Interactive terminals on the computer: open one and those sent to the background. */
+    var terminalSessions by mutableStateOf<List<TerminalSession>>(emptyList())
+        private set
+    /** Client id of the terminal shown full-screen; null when another screen is visible. */
+    var activeTerminalId by mutableStateOf<String?>(null)
+        private set
+    private val terminalHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var terminalSeq = 0
     var projectFilter by mutableStateOf<String?>(null)
         private set
+
+    val activeTerminal: TerminalSession?
+        get() = activeTerminalId?.let { id -> terminalSessions.firstOrNull { it.clientId == id } }
+
+    /** Terminals that keep running while another screen is shown. */
+    val backgroundTerminals: List<TerminalSession>
+        get() = terminalSessions.filter { it.clientId != activeTerminalId }
 
     fun applyProjectFilter(id: String?) {
         projectFilter = id
@@ -898,6 +914,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         networkCallback = null
         gatewayProbeJob?.cancel()
+        for (s in terminalSessions) {
+            s.deleted = true
+            s.generation++
+            runCatching { s.socket?.close(1000, "bye") }
+            s.socket = null
+        }
+        terminalSessions = emptyList()
+        activeTerminalId = null
         runCatching { systemTts?.stop() }
         runCatching { systemTts?.shutdown() }
         systemTts = null
@@ -1232,6 +1256,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Make [profile] the active server connection and start fresh sync for it. */
     private suspend fun activateProfile(profile: ServerProfile, info: ServerInfo) {
+        clearTerminalSessions()
         settings.serverUrl = profile.url
         settings.password = profile.password
         lastModel = settings.lastModel
@@ -1341,12 +1366,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun disconnectServer() {
+        clearTerminalSessions()
         sseJob?.cancel()
         sessionsRefreshJob?.cancel()
         sessionsRefreshRunJob?.cancel()
         sessionsRefreshQueued = false
         backgroundCatchupJob?.cancel()
         clearPendingDeltas()
+        cancelChatReconciles()
         streamIndex.clear()
         settings.clearConnection()
         configured = false
@@ -1388,11 +1415,224 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openTerminal(dir: String) {
-        terminalDir = dir
+        val session = TerminalSession("term_" + (++terminalSeq), dir)
+        terminalSessions = terminalSessions + session
+        activeTerminalId = session.clientId
+        startTerminalConnection(session, fresh = true)
     }
 
-    fun closeTerminal() {
-        terminalDir = null
+    /** Leave the terminal screen without stopping its PTY; it stays available in the background bar. */
+    fun minimizeTerminal() {
+        activeTerminalId = null
+    }
+
+    /** Open a terminal that was sent to the background; reconnects if its stream was paused or lost. */
+    fun focusTerminal(session: TerminalSession) {
+        if (session.deleted || terminalSessions.none { it.clientId == session.clientId }) return
+        activeTerminalId = session.clientId
+        if (!session.exited && !session.connected && !session.connecting) reconnectTerminal(session)
+    }
+
+    /** Retry creating/connecting the terminal after an error. */
+    fun retryTerminal(session: TerminalSession) {
+        if (session.deleted || session.exited) return
+        closeTerminalSocket(session)
+        if (session.ptyId.isNullOrBlank()) {
+            session.status = "Запуск терминала…"
+            startTerminalConnection(session, fresh = true)
+        } else {
+            reconnectTerminal(session)
+        }
+    }
+
+    private fun reconnectTerminal(session: TerminalSession) {
+        if (session.deleted || session.exited || session.connecting) return
+        closeTerminalSocket(session)
+        val id = session.ptyId
+        if (id.isNullOrBlank()) {
+            startTerminalConnection(session, fresh = true)
+        } else {
+            session.screen.clear()
+            session.rev++
+            startTerminalConnection(session, fresh = false)
+        }
+    }
+
+    /** Stop a terminal process and remove its PTY on the computer (DELETE /api/pty/{id}). */
+    fun stopTerminal(session: TerminalSession) {
+        if (session.deleted) return
+        session.deleted = true
+        closeTerminalSocket(session)
+        val pid = session.ptyId
+        session.ptyId = null
+        session.exited = true
+        session.status = "Остановлен"
+        terminalSessions = terminalSessions.filterNot { it.clientId == session.clientId }
+        if (activeTerminalId == session.clientId) activeTerminalId = null
+        if (!pid.isNullOrBlank()) {
+            viewModelScope.launch { withContext(Dispatchers.IO) { api.deletePty(pid) } }
+        }
+        notice = "Терминал остановлен"
+    }
+
+    fun sendTerminalInput(session: TerminalSession, data: String) {
+        val ws = session.socket
+        if (ws != null && session.connected && !session.deleted) ws.send(data)
+        else notice = "Терминал ещё не подключён"
+    }
+
+    fun clearTerminalScreen(session: TerminalSession) {
+        session.screen.clear()
+        session.rev++
+    }
+
+    private fun startTerminalConnection(session: TerminalSession, fresh: Boolean) {
+        if (session.deleted || session.exited || session.connecting) return
+        session.connecting = true
+        session.connected = false
+        session.status = if (fresh) "Запуск терминала…" else "Подключение…"
+        val gen = ++session.generation
+        val dir = session.directory
+        viewModelScope.launch {
+            var createdPty: String? = null
+            try {
+                val prepared = withContext(Dispatchers.IO) {
+                    val ptyId = if (fresh) {
+                        val created = api.createPty(
+                            command = "powershell.exe",
+                            args = listOf("-NoLogo", "-NoProfile"),
+                            cwd = dir.ifBlank { null },
+                            title = "Терминал",
+                        ) ?: error("PTY не создан")
+                        createdPty = created.id
+                        created.id
+                    } else {
+                        session.ptyId ?: error("PTY не создан")
+                    }
+                    val ticket = api.ptyTicket(ptyId)
+                    if (ticket.isBlank()) error("Сервер не выдал ticket для терминала")
+                    val url = api.ptySocketUrl(ptyId, ticket) ?: error("Некорректный адрес WebSocket")
+                    runCatching { api.resizePty(ptyId, 40, 120) }
+                    ptyId to url
+                }
+                if (session.deleted || session.generation != gen) {
+                    if (fresh) createdPty?.let { pid -> withContext(Dispatchers.IO) { api.deletePty(pid) } }
+                    return@launch
+                }
+                val (ptyId, url) = prepared
+                if (fresh) session.ptyId = ptyId
+                connectTerminalSocket(session, url, gen)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (fresh) createdPty?.let { pid -> withContext(Dispatchers.IO) { api.deletePty(pid) } }
+                if (session.deleted || session.generation != gen) return@launch
+                if (!fresh && e is ApiException && e.status == 404) session.ptyId = null
+                session.connecting = false
+                session.connected = false
+                session.status = "Ошибка: " + (e.message ?: "не удалось запустить терминал")
+            }
+        }
+    }
+
+    private fun connectTerminalSocket(session: TerminalSession, url: String, gen: Int) {
+        val ws = api.openWebSocket(url, object : okhttp3.WebSocketListener() {
+            override fun onOpen(webSocket: okhttp3.WebSocket, response: okhttp3.Response) {
+                terminalHandler.post {
+                    if (session.deleted || session.generation != gen) {
+                        runCatching { webSocket.close(1000, "bye") }
+                        return@post
+                    }
+                    session.connecting = false
+                    session.connected = true
+                    session.status = "Подключено"
+                }
+            }
+
+            override fun onMessage(webSocket: okhttp3.WebSocket, text: String) {
+                terminalHandler.post {
+                    if (session.deleted || session.generation != gen) return@post
+                    session.screen.feed(text)
+                    session.rev++
+                }
+            }
+
+            override fun onMessage(webSocket: okhttp3.WebSocket, bytes: okio.ByteString) {
+                // binary frames carry pty metadata (cursor marker), not screen output
+            }
+
+            override fun onClosed(webSocket: okhttp3.WebSocket, code: Int, reason: String) {
+                terminalHandler.post {
+                    if (session.deleted || session.generation != gen) return@post
+                    session.connecting = false
+                    session.connected = false
+                    session.exited = true
+                    session.status = "Сессия завершена"
+                }
+            }
+
+            override fun onFailure(webSocket: okhttp3.WebSocket, t: Throwable, response: okhttp3.Response?) {
+                terminalHandler.post {
+                    if (session.deleted || session.generation != gen) return@post
+                    session.connecting = false
+                    session.connected = false
+                    session.status = "Соединение потеряно: " + (t.message ?: "ошибка сети")
+                }
+            }
+        })
+        session.socket = ws
+    }
+
+    private fun closeTerminalSocket(session: TerminalSession) {
+        session.generation++
+        session.connecting = false
+        session.connected = false
+        val ws = session.socket
+        session.socket = null
+        if (ws != null) runCatching { ws.close(1000, "bye") }
+    }
+
+    /** Pause terminal streams in the app background; the PTYs keep running and are reattached on return. */
+    private fun pauseTerminalSockets() {
+        for (s in terminalSessions) {
+            if (s.deleted || s.exited) continue
+            if (s.socket != null || s.connecting) {
+                closeTerminalSocket(s)
+                s.status = "Приостановлено"
+            }
+        }
+    }
+
+    private fun resumeActiveTerminal() {
+        val s = activeTerminal ?: return
+        if (!s.deleted && !s.exited && !s.connected && !s.connecting) reconnectTerminal(s)
+    }
+
+    /** Clear all terminal sessions and best-effort delete their PTYs on the server that owned them. */
+    private fun clearTerminalSessions() {
+        if (terminalSessions.isEmpty()) return
+        val oldUrl = settings.serverUrl
+        val oldPw = settings.password
+        val ids = ArrayList<String>()
+        for (s in terminalSessions) {
+            s.deleted = true
+            s.generation++
+            s.connecting = false
+            s.connected = false
+            val ws = s.socket
+            s.socket = null
+            if (ws != null) runCatching { ws.close(1000, "bye") }
+            s.ptyId?.let { ids += it }
+            s.ptyId = null
+        }
+        terminalSessions = emptyList()
+        activeTerminalId = null
+        if (ids.isNotEmpty() && oldUrl.isNotBlank()) {
+            viewModelScope.launch {
+                val stale = ApiClient({ oldUrl }, { oldPw })
+                withContext(Dispatchers.IO) { ids.forEach { runCatching { stale.deletePty(it) } } }
+            }
+        }
     }
 
     /** Import a session from an exported JSON document and refresh the list. */
@@ -2200,6 +2440,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 sseJob?.cancel()
                 sseJob = null
             }
+            pauseTerminalSockets()
         }
         if (v && !was && configured) {
             backgroundCatchupJob?.cancel()
@@ -2207,6 +2448,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             resumeShellOutputPolling()
             scheduleResync()
             scheduleGatewayProbe(700, force = true)
+            resumeActiveTerminal()
         }
     }
 
@@ -2832,7 +3074,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val key = projectKey(dir, projectID)
         pluginsProjectKey = key
         val enabled = settings.pluginsEnabled(key)
-        plugins = installedPlugins.filter { it.id in enabled }
+        val next = installedPlugins.filter { it.id in enabled }
+        if (next != plugins) plugins = next
     }
 
     /** Recompute enabled plugins after install/remove/toggle (uses the last opened project). */
@@ -3186,6 +3429,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         usage = null
         streamIndex.clear()
         clearPendingDeltas()
+        cancelChatReconciles()
         val s = hint ?: sessions.firstOrNull { it.id == id }
         currentSession = s
         if (s != null && s.hasUnreadReply) markSessionViewed(id, s.idle)
@@ -3289,6 +3533,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         runError = null
         streamIndex.clear()
         clearPendingDeltas()
+        cancelChatReconciles()
     }
 
     /**
@@ -3353,49 +3598,68 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val (raw, next) = fetchRecentMessages(id, startCursor = null, targetUserMessages = 10)
         if (currentSessionId != id) return
         val archived = isSessionArchivedForCache(id) || currentSession?.isArchived == true
+        val previousMessages = messages
         val page = withContext(Dispatchers.IO) {
             val freshAsc = raw.reversed()
             var finalAsc: List<JSONObject> = freshAsc
             var finalNext = next
             var finalHasMore = next != null
+            var bytes: Long? = null
             if (archived) {
                 // Archived chats are loaded from the server only and never grow the cache again.
                 cache.remove("messages:$id")
                 cache.remove("messages_meta:$id")
+                bytes = cache.approximateBytes()
             } else {
                 // Keep older pages already cached before the fresh recent window.
-                val cachedObjs = rawObjects(cache.get("messages:$id"))
+                val existingRaw = cache.get("messages:$id")
+                val existingMeta = readHistoryMeta(id)
+                val cachedObjs = rawObjects(existingRaw)
                 val freshFirstId = freshAsc.firstOrNull()?.optString("id")
                 val idx = if (freshFirstId.isNullOrBlank()) -1 else cachedObjs.indexOfFirst { it.optString("id") == freshFirstId }
                 if (idx > 0) {
                     finalAsc = cachedObjs.subList(0, idx) + freshAsc
-                    val meta = readHistoryMeta(id)
-                    if (meta != null) {
-                        finalNext = meta.first
-                        finalHasMore = meta.second && meta.first != null
+                    if (existingMeta != null) {
+                        finalNext = existingMeta.first
+                        finalHasMore = existingMeta.second && existingMeta.first != null
                     }
                 }
                 val arr = JSONArray()
                 finalAsc.forEach { arr.put(it) }
-                cache.put("messages:$id", arr.toString())
-                writeHistoryMeta(id, finalNext, finalHasMore)
+                val newRaw = arr.toString()
+                var changed = false
+                if (newRaw != existingRaw) {
+                    cache.put("messages:$id", newRaw)
+                    changed = true
+                }
+                if (existingMeta?.first != finalNext || existingMeta?.second != (finalHasMore && finalNext != null)) {
+                    writeHistoryMeta(id, finalNext, finalHasMore)
+                    changed = true
+                }
+                if (changed) bytes = cache.approximateBytes()
             }
             val msgs = finalAsc.map { parseMessage(it) }
-            HistoryPage(msgs, finalNext, finalHasMore) to cache.approximateBytes()
+            val stable = reuseUnchangedMessages(previousMessages, msgs)
+            HistoryPage(stable, finalNext, finalHasMore, bytes)
         }
         if (currentSessionId != id) return
-        val history = page.first
-        messages = history.messages
-        reconcileShellMessages(id, history.messages, currentSession?.locationDir.orEmpty())
-        resumeShellOutputPolling()
+        val history = page
+        val stable = if (messages === previousMessages) history.messages
+            else reuseUnchangedMessages(messages, history.messages)
+        val unchanged = stable === messages && messages.isNotEmpty()
+        if (!unchanged) {
+            messages = stable
+            reconcileShellMessages(id, stable, currentSession?.locationDir.orEmpty())
+            resumeShellOutputPolling()
+            streamIndex.clear()
+            clearPendingDeltas()
+        }
         // Latest pages are requested newest-first, so older messages are behind cursor.next.
         hasMoreOlder = history.hasMore
         olderCursor = history.next.takeIf { history.hasMore }
         messagesLoading = false
         chatError = null
-        streamIndex.clear()
-        clearPendingDeltas()
-        cacheBytes = page.second
+        history.cacheBytes?.let { cacheBytes = it }
     }
 
     fun loadOlder() {
@@ -4839,16 +5103,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (appInForeground) scheduleSessionsRefresh(500)
     }
 
+    private val chatReconcileJobs = HashMap<String, Job>()
+
     private fun scheduleChatReconcile(id: String, delayMs: Long) {
-        if (!appInForeground) return
-        viewModelScope.launch {
-            delay(delayMs)
-            if (currentSessionId != id || !appInForeground) return@launch
-            runCatching {
-                refreshMessagesInternal(id)
-                loadUsageInternal(id)
+        if (!appInForeground || id.isBlank()) return
+        chatReconcileJobs.remove(id)?.cancel()
+        val holder = arrayOfNulls<Job>(1)
+        val job = viewModelScope.launch {
+            try {
+                delay(delayMs)
+                if (currentSessionId != id || !appInForeground) return@launch
+                runCatching {
+                    refreshMessagesInternal(id)
+                    loadUsageInternal(id)
+                }
+            } finally {
+                if (chatReconcileJobs[id] === holder[0]) chatReconcileJobs.remove(id)
             }
         }
+        holder[0] = job
+        chatReconcileJobs[id] = job
+    }
+
+    private fun cancelChatReconciles() {
+        chatReconcileJobs.values.forEach { it.cancel() }
+        chatReconcileJobs.clear()
     }
 
     // ---- message mutation helpers (main thread) ---------------------------
