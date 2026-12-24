@@ -65,8 +65,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -579,6 +582,22 @@ fun DiffBlock(diff: FileDiff, maxLines: Int = Int.MAX_VALUE) {
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier.fillMaxWidth(),
         ) {
+            val baseFg = MaterialTheme.colorScheme.onSurfaceVariant
+            val dense = lines.size > 160
+            val denseText = if (dense) remember(lines, baseFg) {
+                buildAnnotatedString {
+                    lines.forEachIndexed { idx, line ->
+                        if (idx > 0) append('\n')
+                        val (bg, fg) = when {
+                            line.startsWith("+") -> AccentGreen.copy(alpha = 0.12f) to AccentGreen
+                            line.startsWith("-") -> AccentRed.copy(alpha = 0.12f) to AccentRed
+                            line.startsWith("@@") -> Color.Transparent to AccentBlue
+                            else -> Color.Transparent to baseFg
+                        }
+                        withStyle(SpanStyle(color = fg, background = bg)) { append(line.ifEmpty { " " }) }
+                    }
+                }
+            } else null
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -586,19 +605,29 @@ fun DiffBlock(diff: FileDiff, maxLines: Int = Int.MAX_VALUE) {
                     .horizontalScroll(rememberScrollState())
                     .padding(vertical = 6.dp)
             ) {
-                lines.forEach { line ->
-                    val (bg, fg) = when {
-                        line.startsWith("+") -> AccentGreen.copy(alpha = 0.12f) to AccentGreen
-                        line.startsWith("-") -> AccentRed.copy(alpha = 0.12f) to AccentRed
-                        line.startsWith("@@") -> Color.Transparent to AccentBlue
-                        else -> Color.Transparent to MaterialTheme.colorScheme.onSurfaceVariant
-                    }
+                if (denseText != null) {
+                    // One text node instead of hundreds of composables: large diffs stay scrollable.
                     Text(
-                        text = line.ifEmpty { " " },
-                        style = TextStyle(fontFamily = Mono, fontSize = 11.5.sp, lineHeight = 17.sp, color = fg),
+                        text = denseText,
+                        style = TextStyle(fontFamily = Mono, fontSize = 11.5.sp, lineHeight = 17.sp),
                         softWrap = false,
-                        modifier = Modifier.fillMaxWidth().background(bg).padding(horizontal = 10.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp),
                     )
+                } else {
+                    lines.forEach { line ->
+                        val (bg, fg) = when {
+                            line.startsWith("+") -> AccentGreen.copy(alpha = 0.12f) to AccentGreen
+                            line.startsWith("-") -> AccentRed.copy(alpha = 0.12f) to AccentRed
+                            line.startsWith("@@") -> Color.Transparent to AccentBlue
+                            else -> Color.Transparent to baseFg
+                        }
+                        Text(
+                            text = line.ifEmpty { " " },
+                            style = TextStyle(fontFamily = Mono, fontSize = 11.5.sp, lineHeight = 17.sp, color = fg),
+                            softWrap = false,
+                            modifier = Modifier.fillMaxWidth().background(bg).padding(horizontal = 10.dp),
+                        )
+                    }
                 }
                 if (hidden > 0) {
                     Text(

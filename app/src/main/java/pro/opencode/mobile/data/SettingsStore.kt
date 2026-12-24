@@ -92,6 +92,16 @@ class SettingsStore(context: Context) {
         get() = DeepSeekTtsVoices.normalize(prefs.getString("tts_voice", DeepSeekTtsVoices.STELLA))
         set(v) = prefs.edit().putString("tts_voice", DeepSeekTtsVoices.normalize(v)).apply()
 
+    /** OpenCode server transcription model key ("providerID/modelID"); empty falls back to session model. */
+    var voiceModel: String
+        get() = prefs.getString("voice_model", "") ?: ""
+        set(v) = prefs.edit().putString("voice_model", v.trim()).apply()
+
+    /** OpenCode server speech (TTS) model key ("providerID/modelID"); empty falls back to session model. */
+    var ttsModel: String
+        get() = prefs.getString("tts_model", "") ?: ""
+        set(v) = prefs.edit().putString("tts_model", v.trim()).apply()
+
     /** DeepSeek API key used only for DeepSeek ASR requests (never logged). */
     var deepseekApiKey: String
         get() = prefs.getString("deepseek_api_key", "") ?: ""
@@ -106,6 +116,21 @@ class SettingsStore(context: Context) {
     var googleSpeechLanguage: String
         get() = prefs.getString("google_speech_language", "ru-RU")?.ifBlank { "ru-RU" } ?: "ru-RU"
         set(v) = prefs.edit().putString("google_speech_language", v.trim().ifBlank { "ru-RU" }).apply()
+
+    /** KIE API key shared by KIE speech recognition and TTS (never logged). */
+    var kieApiKey: String
+        get() = prefs.getString("kie_api_key", "") ?: ""
+        set(v) = prefs.edit().putString("kie_api_key", v.trim()).apply()
+
+    /** Selected KIE speech-to-text model id; empty falls back to the built-in default. */
+    var kieVoiceModel: String
+        get() = prefs.getString("kie_voice_model", "") ?: ""
+        set(v) = prefs.edit().putString("kie_voice_model", v.trim()).apply()
+
+    /** Selected KIE text-to-speech model id; empty falls back to the built-in default. */
+    var kieTtsModel: String
+        get() = prefs.getString("kie_tts_model", "") ?: ""
+        set(v) = prefs.edit().putString("kie_tts_model", v.trim()).apply()
 
     var lastDirectory: String
         get() = prefs.getString("last_directory", "") ?: ""

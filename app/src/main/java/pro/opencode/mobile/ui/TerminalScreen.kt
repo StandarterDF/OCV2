@@ -47,6 +47,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -175,8 +177,19 @@ fun TerminalScreen(vm: AppViewModel, directory: String, onClose: () -> Unit) {
     LaunchedEffect(tick) {
         screen = terminal.render()
     }
+    // Follow new output only while the user stays near the bottom; scrolling up into history
+    // must not be yanked back down (and repeated animated scrolls made output feel laggy).
+    var followOutput by remember { mutableStateOf(true) }
+    LaunchedEffect(vScroll) {
+        snapshotFlow { Triple(vScroll.value, vScroll.maxValue, vScroll.isScrollInProgress) }.collect { (value, max, scrolling) ->
+            if (max <= 0) return@collect
+            if (scrolling) followOutput = value >= max - 32
+        }
+    }
     LaunchedEffect(screen) {
-        vScroll.animateScrollTo(vScroll.maxValue)
+        if (!followOutput) return@LaunchedEffect
+        withFrameNanos { }
+        if (followOutput) vScroll.scrollTo(vScroll.maxValue)
     }
     LaunchedEffect(status) {
         if (status.startsWith("Ошибка") || status.startsWith("Соединение")) connected = false

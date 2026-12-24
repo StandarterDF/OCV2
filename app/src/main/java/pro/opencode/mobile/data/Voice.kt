@@ -5,31 +5,50 @@ import org.json.JSONObject
 /** Speech-to-text providers selectable in Settings → Чат → Распознавание речи. */
 object VoiceProviders {
     const val OPENCODE = "opencode"
+    const val KIE = "kie"
     const val DEEPSEEK = "deepseek"
     const val GOOGLE = "google"
 
-    val all = listOf(OPENCODE, DEEPSEEK, GOOGLE)
+    val all = listOf(OPENCODE, KIE, DEEPSEEK, GOOGLE)
 
     fun normalize(id: String?): String =
         if (id != null && id in all) id else OPENCODE
 }
 
 fun voiceProviderLabel(id: String?): String = when (VoiceProviders.normalize(id)) {
+    VoiceProviders.KIE -> "KIE.AI"
     VoiceProviders.DEEPSEEK -> "DEEPSEEK ASR"
     VoiceProviders.GOOGLE -> "GOOGLE SPEECH"
     else -> "OPENCODE"
 }
 
 fun voiceProviderTitle(id: String?): String = when (VoiceProviders.normalize(id)) {
+    VoiceProviders.KIE -> "Kie.ai"
     VoiceProviders.DEEPSEEK -> "DeepSeek ASR"
     VoiceProviders.GOOGLE -> "Google Speech"
     else -> "OpenCode (встроенный)"
 }
 
 fun voiceProviderSubtitle(id: String?): String = when (VoiceProviders.normalize(id)) {
+    VoiceProviders.KIE -> "api.kie.ai · Nemotron Transcribe · ключ KIE"
     VoiceProviders.DEEPSEEK -> "api.deepseek.com · ключ DeepSeek API"
     VoiceProviders.GOOGLE -> "Speech-to-Text · ключ Google Cloud"
     else -> "Модель текущей сессии · без отдельного ключа"
+}
+
+/** Server model types accepted by /api/model?types=… for voice settings. */
+const val VOICE_MODEL_TYPE_TRANSCRIPTION = "transcription"
+const val VOICE_MODEL_TYPE_SPEECH = "speech"
+
+/** Stable settings key for a model: "<providerID>/<modelID>". */
+fun voiceModelKey(ref: ModelRef): String = "${ref.providerID}/${ref.id}"
+
+/** Parses "<providerID>/<modelID>"; model IDs may contain slashes, provider IDs do not. */
+fun parseVoiceModelKey(key: String?): ModelRef? {
+    val s = key?.trim().orEmpty()
+    val slash = s.indexOf('/')
+    if (slash <= 0 || slash >= s.length - 1) return null
+    return ModelRef(s.substring(slash + 1), s.substring(0, slash))
 }
 
 /** Provider-specific recording limit: Google sync recognition accepts clips up to ~1 minute. */
@@ -41,11 +60,12 @@ fun voiceMaxRecordingMs(id: String?): Long = when (VoiceProviders.normalize(id))
 /** Text-to-speech providers selectable in Settings → Чат → Озвучка ответов. */
 object TtsProviders {
     const val OPENCODE = "opencode"
+    const val KIE = "kie"
     const val DEEPSEEK = "deepseek"
     /** Android's built-in TextToSpeech engine (Google TTS on most phones): natural Russian. */
     const val SYSTEM = "system"
 
-    val all = listOf(OPENCODE, DEEPSEEK, SYSTEM)
+    val all = listOf(OPENCODE, KIE, DEEPSEEK, SYSTEM)
 
     fun normalize(id: String?): String =
         if (id != null && id in all) id else OPENCODE
@@ -63,18 +83,21 @@ object DeepSeekTtsVoices {
 }
 
 fun ttsProviderLabel(id: String?): String = when (TtsProviders.normalize(id)) {
+    TtsProviders.KIE -> "KIE.AI"
     TtsProviders.DEEPSEEK -> "DEEPSEEK TTS"
     TtsProviders.SYSTEM -> "СИСТЕМНЫЙ TTS"
     else -> "OPENCODE"
 }
 
 fun ttsProviderTitle(id: String?): String = when (TtsProviders.normalize(id)) {
+    TtsProviders.KIE -> "Kie.ai"
     TtsProviders.DEEPSEEK -> "DeepSeek TTS"
     TtsProviders.SYSTEM -> "Системный (Android)"
     else -> "OpenCode (встроенный)"
 }
 
 fun ttsProviderSubtitle(id: String?): String = when (TtsProviders.normalize(id)) {
+    TtsProviders.KIE -> "api.kie.ai · ElevenLabs / Gemini TTS · ключ KIE"
     TtsProviders.DEEPSEEK -> "api.deepseek.com · голоса Stella / Tide"
     TtsProviders.SYSTEM -> "Голос устройства · русский без акцента · без ключа"
     else -> "Модель текущей сессии · без отдельного ключа"

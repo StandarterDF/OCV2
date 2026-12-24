@@ -817,6 +817,7 @@ private fun ExplorerMarkdownPreview(
         Box(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 10.dp)) {
             MarkdownText(
                 text = text,
+                cacheScope = "explorer",
                 onLink = { link ->
                     val lower = link.lowercase()
                     if (lower.startsWith("http://") || lower.startsWith("https://")) {

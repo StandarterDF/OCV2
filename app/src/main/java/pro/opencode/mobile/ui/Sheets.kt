@@ -105,14 +105,19 @@ fun ModelPickerSheet(vm: AppViewModel, onDismiss: () -> Unit) {
     var expandedKey by remember { mutableStateOf<String?>(null) }
     val current = vm.currentSession?.model
     val session = vm.currentSession
-    val available = vm.models.filter { it.enabled || (it.modelID == current?.id && it.providerID == current?.providerID) }
-    val enabled = available.filter { !vm.isModelHidden(it) }
-    val filtered = enabled.filter {
-        query.isBlank() || it.name.contains(query, true) || it.modelID.contains(query, true) || it.providerName.contains(query, true)
+    val available = remember(vm.models, current) {
+        vm.models.filter { it.enabled || (it.modelID == current?.id && it.providerID == current?.providerID) }
     }
-    val favs = filtered.filter { vm.favorites.contains("${it.providerID}/${it.modelID}") }
-    val others = filtered.filter { !vm.favorites.contains("${it.providerID}/${it.modelID}") }
-    val grouped = others.groupBy { it.providerName }
+    val enabled = remember(available, vm.hiddenModels) { available.filter { !vm.isModelHidden(it) } }
+    val filtered = remember(enabled, query) {
+        enabled.filter {
+            query.isBlank() || it.name.contains(query, true) || it.modelID.contains(query, true) || it.providerName.contains(query, true)
+        }
+    }
+    val favorites = vm.favorites
+    val favs = remember(filtered, favorites) { filtered.filter { favorites.contains("${it.providerID}/${it.modelID}") } }
+    val others = remember(filtered, favorites) { filtered.filter { !favorites.contains("${it.providerID}/${it.modelID}") } }
+    val grouped = remember(others) { others.groupBy { it.providerName } }
 
     fun select(ref: ModelRef) {
         vm.setModelForCurrent(ref)
@@ -217,10 +222,13 @@ fun HiddenModelsSheet(vm: AppViewModel, onDismiss: () -> Unit) {
     val all = remember(vm.models) {
         vm.models.sortedWith(compareBy({ it.providerName.lowercase() }, { it.name.lowercase() }))
     }
-    val filtered = all.filter {
-        query.isBlank() || it.name.contains(query, true) || it.modelID.contains(query, true) || it.providerName.contains(query, true)
+    val filtered = remember(all, query) {
+        all.filter {
+            query.isBlank() || it.name.contains(query, true) || it.modelID.contains(query, true) || it.providerName.contains(query, true)
+        }
     }
-    val hiddenCount = all.count { vm.isModelHidden(it) }
+    val grouped = remember(filtered) { filtered.groupBy { it.providerName } }
+    val hiddenCount = remember(all, vm.hiddenModels) { all.count { vm.isModelHidden(it) } }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 18.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -264,7 +272,7 @@ fun HiddenModelsSheet(vm: AppViewModel, onDismiss: () -> Unit) {
                 )
             } else {
                 LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp)) {
-                    filtered.groupBy { it.providerName }.forEach { (provider, list) ->
+                    grouped.forEach { (provider, list) ->
                         item(key = "hide_hdr_$provider") { SectionLabel(provider) }
                         items(list, key = { "hide_${it.providerID}/${it.modelID}" }) { m ->
                             val hidden = vm.isModelHidden(m)

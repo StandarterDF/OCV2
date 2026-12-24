@@ -51,6 +51,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -145,6 +147,14 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun AppRoot(vm: AppViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
+    val textMeasureExecutor = remember {
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "ocv2-text-prefetch").apply { isDaemon = true }
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { textMeasureExecutor.shutdownNow() }
+    }
     LaunchedEffect(vm.notice) {
         val n = vm.notice
         if (n != null) {
@@ -152,6 +162,9 @@ fun AppRoot(vm: AppViewModel) {
             vm.dismissNotice()
         }
     }
+    CompositionLocalProvider(
+        androidx.compose.foundation.text.LocalBackgroundTextMeasurementExecutor provides textMeasureExecutor,
+    ) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         val width = maxWidth
         when {
@@ -180,6 +193,7 @@ fun AppRoot(vm: AppViewModel) {
             hostState = snackbarHostState,
             modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 84.dp, start = 12.dp, end = 12.dp),
         )
+    }
     }
 }
 

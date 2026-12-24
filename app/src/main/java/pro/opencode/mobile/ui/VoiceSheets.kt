@@ -34,6 +34,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,12 +47,15 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import pro.opencode.mobile.AppViewModel
 import pro.opencode.mobile.data.DeepSeekTtsVoices
+import pro.opencode.mobile.data.KIE_DEFAULT_TTS_MODEL
 import pro.opencode.mobile.data.TtsProviders
 import pro.opencode.mobile.data.VoiceProviders
 import pro.opencode.mobile.data.deepSeekTtsVoiceSubtitle
 import pro.opencode.mobile.data.deepSeekTtsVoiceTitle
+import pro.opencode.mobile.data.voiceModelPriceLabel
 import pro.opencode.mobile.data.ttsProviderSubtitle
 import pro.opencode.mobile.data.ttsProviderTitle
 import pro.opencode.mobile.data.voiceProviderSubtitle
@@ -66,9 +70,36 @@ fun TtsProviderSheet(vm: AppViewModel, onDismiss: () -> Unit) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var provider by remember { mutableStateOf(TtsProviders.normalize(vm.ttsProvider)) }
     var voice by remember { mutableStateOf(DeepSeekTtsVoices.normalize(vm.ttsVoice)) }
+    var modelKey by remember { mutableStateOf(vm.ttsModel) }
+    var kieModelKey by remember { mutableStateOf(vm.kieTtsModel) }
     var deepseekKey by remember { mutableStateOf(vm.deepseekApiKey) }
+    var kieKey by remember { mutableStateOf(vm.kieApiKey) }
     var showDeepseek by remember { mutableStateOf(false) }
+    var showKie by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        vm.loadSpeechModels()
+        if (provider == TtsProviders.KIE && kieKey.isNotBlank()) vm.loadKieSpeechModels(kieKey)
+    }
+    LaunchedEffect(vm.speechModels) {
+        val list = vm.speechModels
+        if (list.isNotEmpty() && (modelKey.isBlank() || list.none { it.key == modelKey })) {
+            modelKey = list.first().key
+        }
+    }
+    LaunchedEffect(provider, kieKey) {
+        if (provider == TtsProviders.KIE && kieKey.isNotBlank()) {
+            delay(650)
+            vm.loadKieSpeechModels(kieKey)
+        }
+    }
+    LaunchedEffect(vm.kieSpeechModels) {
+        val list = vm.kieSpeechModels
+        if (list.isNotEmpty() && (kieModelKey.isBlank() || list.none { it.model == kieModelKey })) {
+            kieModelKey = list.firstOrNull { it.model == KIE_DEFAULT_TTS_MODEL }?.model ?: list.first().model
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -134,7 +165,8 @@ fun TtsProviderSheet(vm: AppViewModel, onDismiss: () -> Unit) {
                 }
             }
 
-            if (provider == TtsProviders.DEEPSEEK) {
+            when (provider) {
+            TtsProviders.DEEPSEEK -> {
                 Text(
                     "ГОЛОС",
                     style = MaterialTheme.typography.labelSmall,
@@ -198,20 +230,82 @@ fun TtsProviderSheet(vm: AppViewModel, onDismiss: () -> Unit) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 4.dp),
                 )
-            } else if (provider == TtsProviders.SYSTEM) {
+            }
+            TtsProviders.SYSTEM -> {
                 Text(
                     "Озвучка системным движком Android (обычно Google TTS): русский голос звучит естественно и без ключа. Голос и скорость меняются в настройках Android → Специальные возможности → Синтез речи.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 4.dp),
                 )
-            } else {
+            }
+            TtsProviders.KIE -> {
+                OutlinedTextField(
+                    value = kieKey,
+                    onValueChange = { kieKey = it; error = null },
+                    label = { Text("API-ключ KIE") },
+                    placeholder = { Text("kie-…") },
+                    singleLine = true,
+                    leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(17.dp)) },
+                    trailingIcon = {
+                        IconButton(onClick = { showKie = !showKie }) {
+                            Icon(if (showKie) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, contentDescription = "Показать ключ", modifier = Modifier.size(17.dp))
+                        }
+                    },
+                    visualTransformation = if (showKie) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    shape = RoundedCornerShape(6.dp),
+                    colors = fieldColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                VoiceModelPicker(
+                    label = "МОДЕЛЬ ОЗВУЧКИ",
+                    options = vm.kieSpeechModels.map {
+                        VoicePickOption(
+                            key = it.model,
+                            title = it.displayTitle,
+                            subtitle = "${it.provider.ifBlank { "KIE" }} · ${it.model}".uppercase(),
+                            price = it.priceLabel,
+                        )
+                    },
+                    selectedKey = kieModelKey,
+                    loading = vm.kieSpeechModelsLoading,
+                    error = vm.kieSpeechModelsError,
+                    onSelect = { kieModelKey = it; error = null },
+                    onRetry = { vm.loadKieSpeechModels(kieKey) },
+                    emptyHint = "Введите API-ключ KIE — список моделей загрузится с api.kie.ai",
+                )
                 Text(
-                    "Запрос уходит на ваш сервер OpenCode (POST /api/experimental/generate/speech) с моделью текущей сессии. Если модель не поддерживает озвучку, выберите системный TTS или DeepSeek TTS.",
+                    "Kie.ai TTS: ElevenLabs (голос Sarah) и Gemini TTS, задача создаётся через api.kie.ai и результат скачивается в приложение. Ключ KIE общий для озвучки и распознавания, хранится только на телефоне.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 4.dp),
                 )
+            }
+            else -> {
+                VoiceModelPicker(
+                    label = "МОДЕЛЬ ОЗВУЧКИ",
+                    options = vm.speechModels.map {
+                        VoicePickOption(
+                            key = it.key,
+                            title = it.name,
+                            subtitle = "${it.providerName} · ${it.modelID}".uppercase(),
+                            price = voiceModelPriceLabel(it, vm.voicePrices),
+                        )
+                    },
+                    selectedKey = modelKey,
+                    loading = vm.speechModelsLoading,
+                    error = vm.speechModelsError,
+                    onSelect = { modelKey = it; error = null },
+                    onRetry = { vm.loadSpeechModels() },
+                )
+                Text(
+                    "Запрос уходит на ваш сервер OpenCode (POST /api/experimental/generate/speech) с выбранной моделью озвучки. Список моделей загружается с сервера (GET /api/model?types=speech).",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            }
             }
 
             if (error != null) {
@@ -223,11 +317,21 @@ fun TtsProviderSheet(vm: AppViewModel, onDismiss: () -> Unit) {
                 Spacer(Modifier.weight(1f))
                 Button(
                     onClick = {
-                        if (provider == TtsProviders.DEEPSEEK && deepseekKey.isBlank()) {
-                            error = "Укажите API-ключ DeepSeek"
-                            return@Button
+                        when (provider) {
+                            TtsProviders.DEEPSEEK -> if (deepseekKey.isBlank()) {
+                                error = "Укажите API-ключ DeepSeek"
+                                return@Button
+                            }
+                            TtsProviders.KIE -> if (kieKey.isBlank()) {
+                                error = "Укажите API-ключ KIE"
+                                return@Button
+                            }
+                            TtsProviders.OPENCODE -> if (modelKey.isBlank()) {
+                                error = "Загрузите список и выберите модель озвучки"
+                                return@Button
+                            }
                         }
-                        vm.saveTtsSettings(provider, voice, deepseekKey)
+                        vm.saveTtsSettings(provider, voice, deepseekKey, modelKey, kieKey, kieModelKey)
                         onDismiss()
                     },
                     shape = RoundedCornerShape(5.dp),
@@ -251,12 +355,42 @@ fun TtsProviderSheet(vm: AppViewModel, onDismiss: () -> Unit) {
 fun VoiceProviderSheet(vm: AppViewModel, onDismiss: () -> Unit) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var provider by remember { mutableStateOf(VoiceProviders.normalize(vm.voiceProvider)) }
+    var modelKey by remember { mutableStateOf(vm.voiceModel) }
+    var kieModelKey by remember { mutableStateOf(vm.kieVoiceModel) }
     var deepseekKey by remember { mutableStateOf(vm.deepseekApiKey) }
     var googleKey by remember { mutableStateOf(vm.googleApiKey) }
     var googleLanguage by remember { mutableStateOf(vm.googleSpeechLanguage) }
+    var kieKey by remember { mutableStateOf(vm.kieApiKey) }
     var showDeepseek by remember { mutableStateOf(false) }
     var showGoogle by remember { mutableStateOf(false) }
+    var showKie by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        vm.loadTranscriptionModels()
+        if (provider == VoiceProviders.KIE && kieKey.isNotBlank()) vm.loadKieTranscriptionModels(kieKey)
+    }
+    LaunchedEffect(vm.transcriptionModels) {
+        val list = vm.transcriptionModels
+        if (list.isNotEmpty() && (modelKey.isBlank() || list.none { it.key == modelKey })) {
+            modelKey = list.first().key
+        }
+    }
+    LaunchedEffect(provider, kieKey) {
+        if (provider == VoiceProviders.KIE && kieKey.isNotBlank()) {
+            delay(650)
+            vm.loadKieTranscriptionModels(kieKey)
+        }
+    }
+    LaunchedEffect(vm.kieTranscriptionModels) {
+        val list = vm.kieTranscriptionModels
+        if (list.isNotEmpty() && (kieModelKey.isBlank() || list.none { it.model == kieModelKey })) {
+            kieModelKey = list.first().model
+        }
+    }
+    val transcriptionChoices = remember(vm.transcriptionModels, vm.models) {
+        (vm.transcriptionModels + vm.models.filter { "audio" in it.inputModalities }).distinctBy { it.key }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -385,9 +519,68 @@ fun VoiceProviderSheet(vm: AppViewModel, onDismiss: () -> Unit) {
                         modifier = Modifier.padding(horizontal = 4.dp),
                     )
                 }
-                else -> {
+                VoiceProviders.KIE -> {
+                    OutlinedTextField(
+                        value = kieKey,
+                        onValueChange = { kieKey = it; error = null },
+                        label = { Text("API-ключ KIE") },
+                        placeholder = { Text("kie-…") },
+                        singleLine = true,
+                        leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(17.dp)) },
+                        trailingIcon = {
+                            IconButton(onClick = { showKie = !showKie }) {
+                                Icon(if (showKie) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, contentDescription = "Показать ключ", modifier = Modifier.size(17.dp))
+                            }
+                        },
+                        visualTransformation = if (showKie) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        shape = RoundedCornerShape(6.dp),
+                        colors = fieldColors(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    VoiceModelPicker(
+                        label = "МОДЕЛЬ РАСПОЗНАВАНИЯ",
+                        options = vm.kieTranscriptionModels.map {
+                            VoicePickOption(
+                                key = it.model,
+                                title = it.displayTitle,
+                                subtitle = "${it.provider.ifBlank { "KIE" }} · ${it.model}".uppercase(),
+                                price = it.priceLabel,
+                            )
+                        },
+                        selectedKey = kieModelKey,
+                        loading = vm.kieTranscriptionModelsLoading,
+                        error = vm.kieTranscriptionModelsError,
+                        onSelect = { kieModelKey = it; error = null },
+                        onRetry = { vm.loadKieTranscriptionModels(kieKey) },
+                        emptyHint = "Введите API-ключ KIE — список моделей загрузится с api.kie.ai",
+                    )
                     Text(
-                        "Запись отправляется на ваш сервер OpenCode (POST /api/experimental/generate/transcription) и расшифровывается моделью текущей сессии. Если выбранная модель не принимает аудио, переключитесь на DeepSeek ASR или Google Speech.",
+                        "Kie.ai ASR: запись загружается во временное хранилище KIE, затем задача Nemotron 3.5 Transcribe расшифровывает её (до 120 секунд за запись). Ключ KIE общий для озвучки и распознавания, хранится только на телефоне.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                }
+                else -> {
+                    VoiceModelPicker(
+                        label = "МОДЕЛЬ РАСПОЗНАВАНИЯ",
+                        options = transcriptionChoices.map {
+                            VoicePickOption(
+                                key = it.key,
+                                title = it.name,
+                                subtitle = "${it.providerName} · ${it.modelID}".uppercase(),
+                                price = voiceModelPriceLabel(it, vm.voicePrices),
+                            )
+                        },
+                        selectedKey = modelKey,
+                        loading = vm.transcriptionModelsLoading,
+                        error = vm.transcriptionModelsError,
+                        onSelect = { modelKey = it; error = null },
+                        onRetry = { vm.loadTranscriptionModels() },
+                    )
+                    Text(
+                        "Запись отправляется на ваш сервер OpenCode (POST /api/experimental/generate/transcription) с выбранной моделью распознавания. Список моделей загружается с сервера (GET /api/model?types=transcription).",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 4.dp),
@@ -419,8 +612,16 @@ fun VoiceProviderSheet(vm: AppViewModel, onDismiss: () -> Unit) {
                                     return@Button
                                 }
                             }
+                            VoiceProviders.KIE -> if (kieKey.isBlank()) {
+                                error = "Укажите API-ключ KIE"
+                                return@Button
+                            }
+                            VoiceProviders.OPENCODE -> if (modelKey.isBlank()) {
+                                error = "Загрузите список и выберите модель распознавания"
+                                return@Button
+                            }
                         }
-                        vm.saveVoiceSettings(provider, deepseekKey, googleKey, googleLanguage)
+                        vm.saveVoiceSettings(provider, deepseekKey, googleKey, googleLanguage, modelKey, kieKey, kieModelKey)
                         onDismiss()
                     },
                     shape = RoundedCornerShape(5.dp),
@@ -430,6 +631,107 @@ fun VoiceProviderSheet(vm: AppViewModel, onDismiss: () -> Unit) {
                     ),
                 ) {
                     Text("Сохранить", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+private data class VoicePickOption(
+    val key: String,
+    val title: String,
+    val subtitle: String,
+    val price: String,
+)
+
+@Composable
+private fun VoiceModelPicker(
+    label: String,
+    options: List<VoicePickOption>,
+    selectedKey: String,
+    loading: Boolean,
+    error: String?,
+    onSelect: (String) -> Unit,
+    onRetry: () -> Unit,
+    emptyHint: String? = null,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(top = 4.dp, start = 4.dp),
+        )
+        if (loading) {
+            Text(
+                "Загружаем модели…",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+        }
+        if (error != null) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    error,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AccentRed,
+                    modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+                )
+                TextButton(onClick = onRetry) { Text("Повторить") }
+            }
+        } else if (!loading && options.isEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    emptyHint ?: "Список моделей пуст",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+                )
+                TextButton(onClick = onRetry) { Text("Загрузить") }
+            }
+        }
+        options.forEach { option ->
+            val selected = option.key == selectedKey
+            val price = option.price
+            Surface(
+                onClick = { onSelect(option.key) },
+                shape = RoundedCornerShape(6.dp),
+                color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f) else Color.Transparent,
+                border = BorderStroke(1.dp, if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            option.title,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                        )
+                        Text(
+                            option.subtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                        )
+                        Text(
+                            price,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (price != "цена не указана") MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 3,
+                        )
+                    }
+                    if (selected) {
+                        Icon(Icons.Rounded.CheckCircle, contentDescription = "Выбран", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(19.dp))
+                    }
                 }
             }
         }

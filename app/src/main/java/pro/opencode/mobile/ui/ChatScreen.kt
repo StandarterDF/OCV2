@@ -1,4 +1,7 @@
-﻿@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+﻿@file:OptIn(
+    androidx.compose.material3.ExperimentalMaterial3Api::class,
+    androidx.compose.foundation.ExperimentalFoundationApi::class,
+)
 
 package pro.opencode.mobile.ui
 
@@ -53,6 +56,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.LocalBackgroundTextMeasurementExecutor
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -113,15 +117,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -143,10 +151,22 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFontFamilyResolver
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.ParagraphIntrinsics
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
@@ -191,7 +211,8 @@ import pro.opencode.mobile.ui.turnSkills
 import pro.opencode.mobile.util.MarkerStroke
 import pro.opencode.mobile.util.bitmapToAttachment
 import pro.opencode.mobile.util.attachmentFromBitmap
-import pro.opencode.mobile.util.decodeBase64Image
+import pro.opencode.mobile.util.cachedBase64Image
+import pro.opencode.mobile.util.decodeBase64ImageCached
 import pro.opencode.mobile.util.loadFileAttachment
 import pro.opencode.mobile.util.loadImageAttachment
 import pro.opencode.mobile.util.renderAnnotatedBitmap
@@ -199,6 +220,8 @@ import pro.opencode.mobile.util.saveBitmapToGallery
 import pro.opencode.mobile.util.shareBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -323,6 +346,12 @@ private fun ComposerSelector(
     )
 }
 
+private class ChatRowsHolder {
+    var rows: List<ChatRow> = emptyList()
+    var version by mutableIntStateOf(0)
+    var todos by mutableStateOf<List<TodoItem>>(emptyList())
+}
+
 @Composable
 fun ChatScreen(vm: AppViewModel) {
     BackHandler { vm.closeChat() }
@@ -330,13 +359,28 @@ fun ChatScreen(vm: AppViewModel) {
     val scope = rememberCoroutineScope()
     val session = vm.currentSession
     val sessionId = vm.currentSessionId
-    val listState = rememberLazyListState()
+    val listState = rememberLazyListState(
+        cacheWindow = remember {
+            androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow(
+                aheadFraction = 0.75f,
+                behindFraction = 0.5f,
+            )
+        },
+    )
     val running = sessionId != null && vm.isSessionActive(sessionId)
-    val todos = remember(vm.messages) { extractTodos(vm.messages) }
-    val todosActive = todos.isNotEmpty() && todos.any { !it.isDone }
-    val rows = remember(vm.messages) { buildChatRows(vm.messages) }
+    val rowsCache = remember { ChatRowsCache() }
+    val rowsHolder = remember { ChatRowsHolder() }
     val activeShells = remember(vm.runningShells, vm.sessionParents, sessionId) {
         vm.runningShellsForSession(sessionId ?: "")
+    }
+    val onOpenLink: (String) -> Unit = remember(vm, context) {
+        { url: String ->
+            if (vm.builtinBrowser) {
+                vm.browserUrl = url
+            } else {
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+            }
+        }
     }
 
     var showMenu by remember { mutableStateOf(false) }
@@ -353,7 +397,6 @@ fun ChatScreen(vm: AppViewModel) {
     var saveAttachMessage by remember { mutableStateOf<UiMessage?>(null) }
     var resetTarget by remember { mutableStateOf<String?>(null) }
     var resetRevertFiles by remember { mutableStateOf(true) }
-    val lastAssistantId = remember(vm.messages) { vm.messages.lastOrNull { it.type == "assistant" }?.id }
     val currentId = sessionId ?: ""
     var detailTool by remember { mutableStateOf<ContentPart.Tool?>(null) }
     var subagentTaskTool by remember { mutableStateOf<ContentPart.Tool?>(null) }
@@ -537,22 +580,27 @@ fun ChatScreen(vm: AppViewModel) {
     var initialScrollDone by remember(sessionId) { mutableStateOf(false) }
     /** True while the viewport should follow the true bottom as content (images, streaming) changes height. */
     var stickToBottom by remember(sessionId) { mutableStateOf(true) }
-    val lastRowKey = rows.lastOrNull()?.key
-    val lastMsg = vm.messages.lastOrNull()
-    val lastMsgVersion = (lastMsg?.text?.length ?: 0) + (lastMsg?.content?.sumOf { p ->
-        when (p) {
-            is ContentPart.Text -> p.text.length
-            is ContentPart.Reasoning -> p.text.length
-            is ContentPart.Tool -> (p.output.length + (p.inputText.length))
+    val onOpenTool: (ContentPart.Tool) -> Unit = remember { { detailTool = it } }
+    val onSubagentTaskTool: (ContentPart.Tool) -> Unit = remember { { subagentTaskTool = it } }
+    val onResetRequest: (String) -> Unit = remember {
+        { mid -> resetRevertFiles = true; resetTarget = mid }
+    }
+    val onEditMessage: (UiMessage) -> Unit = remember { { editMessage = it } }
+    val onSaveAttachMessage: (UiMessage) -> Unit = remember { { saveAttachMessage = it } }
+    val onUserScrollAway: () -> Unit = remember {
+        {
+            stickToBottom = false
+            pendingScrollToBottom = false
         }
-    } ?: 0)
-    val latestRows by rememberUpdatedState(rows)
+    }
+    val attachBitmapLatest = rememberUpdatedState<(Bitmap) -> Unit> { attachBitmap(it) }
+    val onAttachBitmap: (Bitmap) -> Unit = remember { { bmp -> attachBitmapLatest.value(bmp) } }
     val latestSessionId by rememberUpdatedState(sessionId)
     val latestInitialScrollDone by rememberUpdatedState(initialScrollDone)
     fun saveScrollPosition() {
         val sid = latestSessionId ?: return
         if (!latestInitialScrollDone) return
-        val currentRows = latestRows
+        val currentRows = rowsHolder.rows
         if (currentRows.isEmpty()) return
         val value = if (atBottom || !listState.canScrollForward) {
             "bottom"
@@ -563,16 +611,17 @@ fun ChatScreen(vm: AppViewModel) {
         }
         vm.settings.setChatScroll(sid, value)
     }
-    // Restore the last viewed position (or the bottom on first open) once messages arrive.
-    LaunchedEffect(sessionId, rows.isNotEmpty()) {
-        if (initialScrollDone || rows.isEmpty()) return@LaunchedEffect
+    // Restore the last viewed position (or the bottom on first open) once rows are built.
+    LaunchedEffect(sessionId) {
+        if (initialScrollDone) return@LaunchedEffect
+        val currentRows = snapshotFlow { rowsHolder.version }.map { rowsHolder.rows }.first { it.isNotEmpty() }
         val saved = sessionId?.let { vm.settings.chatScroll(it) }
         var restored = false
         if (saved != null && saved != "bottom") {
             val nl = saved.indexOf('\n')
             val offset = if (nl > 0) saved.substring(0, nl).toIntOrNull() ?: 0 else 0
             val key = if (nl > 0) saved.substring(nl + 1) else ""
-            val idx = if (key.isNotEmpty()) rows.indexOfFirst { it.key == key } else -1
+            val idx = if (key.isNotEmpty()) currentRows.indexOfFirst { it.key == key } else -1
             if (idx >= 0) {
                 stickToBottom = false
                 listState.scrollToItem(idx, offset)
@@ -583,22 +632,26 @@ fun ChatScreen(vm: AppViewModel) {
         }
         if (!restored) {
             stickToBottom = true
-            listState.scrollToItem(rows.size - 1, Int.MAX_VALUE)
+            listState.scrollToItem(currentRows.size - 1, Int.MAX_VALUE)
         }
         initialScrollDone = true
     }
-    LaunchedEffect(lastRowKey, lastMsgVersion) {
-        if (!initialScrollDone) return@LaunchedEffect
-        if (rows.isNotEmpty() && (stickToBottom || pendingScrollToBottom) && !listState.isScrollInProgress) {
-            pendingScrollToBottom = false
-            listState.scrollToItem(rows.size - 1, Int.MAX_VALUE)
+    // Follow streaming/content changes only when the viewport is pinned to the bottom.
+    LaunchedEffect(sessionId, listState) {
+        snapshotFlow { rowsHolder.version }.collect {
+            if (!initialScrollDone) return@collect
+            val currentRows = rowsHolder.rows
+            if (currentRows.isNotEmpty() && (stickToBottom || pendingScrollToBottom) && !listState.isScrollInProgress) {
+                pendingScrollToBottom = false
+                listState.scrollToItem(currentRows.size - 1, Int.MAX_VALUE)
+            }
         }
     }
     // Keep the true bottom pinned while the last messages load/measure (async images, markdown).
     LaunchedEffect(sessionId, listState) {
         snapshotFlow { atBottom }.collect { bottom ->
             if (!bottom && initialScrollDone && stickToBottom && !listState.isScrollInProgress) {
-                val currentRows = latestRows
+                val currentRows = rowsHolder.rows
                 if (currentRows.isNotEmpty()) listState.scrollToItem(currentRows.size - 1, Int.MAX_VALUE)
             }
         }
@@ -611,7 +664,7 @@ fun ChatScreen(vm: AppViewModel) {
                 if (pendingScrollToBottom) {
                     pendingScrollToBottom = false
                     stickToBottom = true
-                    val currentRows = latestRows
+                    val currentRows = rowsHolder.rows
                     if (currentRows.isNotEmpty()) listState.scrollToItem(currentRows.size - 1, Int.MAX_VALUE)
                 }
                 stickToBottom = atBottom || !listState.canScrollForward
@@ -643,18 +696,23 @@ fun ChatScreen(vm: AppViewModel) {
         olderAnchorOffset = anchor?.offset ?: 0
         vm.loadOlder()
     }
-    LaunchedEffect(rows.firstOrNull()?.key, vm.loadingOlder) {
-        val key = olderAnchorKey ?: return@LaunchedEffect
-        if (vm.loadingOlder) return@LaunchedEffect
-        val rowIdx = rows.indexOfFirst { it.key == key }
-        if (rowIdx >= 0) {
-            listState.scrollToItem(rowIdx, -olderAnchorOffset)
+    LaunchedEffect(sessionId) {
+        snapshotFlow { vm.loadingOlder to rowsHolder.version }.collect { (loading, _) ->
+            if (loading) return@collect
+            val key = olderAnchorKey ?: return@collect
+            val currentRows = rowsHolder.rows
+            val rowIdx = currentRows.indexOfFirst { it.key == key }
+            if (rowIdx >= 0) {
+                listState.scrollToItem(rowIdx, -olderAnchorOffset)
+                olderAnchorKey = null
+            }
         }
-        olderAnchorKey = null
     }
     LaunchedEffect(listState) {
-        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }.collect { (idx, off) ->
-            if (idx == 0 && off == 0 && vm.hasMoreOlder && !vm.loadingOlder) requestOlder()
+        snapshotFlow {
+            listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+        }.collect { atTop ->
+            if (atTop && vm.hasMoreOlder && !vm.loadingOlder) requestOlder()
         }
     }
 
@@ -677,6 +735,8 @@ fun ChatScreen(vm: AppViewModel) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
+            val todos = rowsHolder.todos
+            val todosActive = todos.isNotEmpty() && todos.any { !it.isDone }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -818,6 +878,8 @@ fun ChatScreen(vm: AppViewModel) {
             }
         },
         bottomBar = {
+            val todos = rowsHolder.todos
+            val todosActive = todos.isNotEmpty() && todos.any { !it.isDone }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1050,128 +1112,25 @@ fun ChatScreen(vm: AppViewModel) {
         },
     ) { padding ->
         Box(modifier = Modifier.fillMaxSize().padding(padding)) {
-            if (vm.messagesLoading && vm.messages.isEmpty()) {
-                Column(modifier = Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.height(10.dp))
-                    Text("ЗАГРУЖАЕМ СООБЩЕНИЯ…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            } else if (vm.messages.isEmpty()) {
-                Column(
-                    modifier = Modifier.align(Alignment.Center).padding(horizontal = 32.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Text("OC_", style = MaterialTheme.typography.headlineMedium.copy(fontFamily = Mono), color = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.height(12.dp))
-                    Text("Начните диалог", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "Агент увидит проект «${session?.let { vm.projectNameFor(it) } ?: ""}». Модель и агента можно сменить в поле ввода ниже.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                    )
-                }
-            } else {
-                val baseDensity = LocalDensity.current
-                CompositionLocalProvider(
-                    LocalDensity provides Density(baseDensity.density, baseDensity.fontScale * vm.chatFontScale),
-                ) {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(18.dp),
-                ) {
-                    itemsIndexed(rows, key = { _, row -> row.key }) { index, row ->
-                        when (row) {
-                            is ChatRow.UserRow -> UserMessage(
-                msg = row.msg,
-                onRetry = { vm.retryMessage(row.msg) },
-                onDismissFailed = { vm.dismissFailedMessage(row.msg.id) },
-                onEdit = { editMessage = row.msg },
-                onRepeat = { vm.resendMessage(row.msg) },
-                onSaveToProject = { saveAttachMessage = row.msg },
-                onReset = { resetRevertFiles = true; resetTarget = row.msg.id },
-                onAttachImage = { attachBitmap(it) },
-                onSpeak = { vm.toggleSpeak(row.msg.text) },
-                speaking = vm.speakingText == row.msg.text,
+            ChatTranscriptContent(
+                vm = vm,
+                listState = listState,
+                rowsCache = rowsCache,
+                rowsHolder = rowsHolder,
+                sessionModel = session?.model,
+                sessionAgent = session?.agent,
+                showReasoning = vm.showReasoning,
+                autoExpandTools = vm.autoExpandTools,
+                sessionRunning = running,
+                onOpenTool = onOpenTool,
+                onLink = onOpenLink,
+                onReset = onResetRequest,
+                onUserScroll = onUserScrollAway,
+                onEditMessage = onEditMessage,
+                onSaveAttachMessage = onSaveAttachMessage,
+                onSubagentTaskTool = onSubagentTaskTool,
+                onAttachBitmap = onAttachBitmap,
             )
-                            is ChatRow.SubagentResultRow -> {
-                                val res = remember(row.msg.text) { parseBackgroundResult(row.msg.text) }
-                                if (res != null) {
-                                    val sid = res.sessionID ?: row.msg.childSessionID
-                                    val st = res.state?.lowercase()
-                                    val statsStateRunning = st == "running" || st == "pending" || st == "in_progress"
-                                    LaunchedEffect(sid, st) {
-                                        if (sid != null) {
-                                            vm.ensureSubagentStats(sid, refresh = statsStateRunning)
-                                            while (statsStateRunning) {
-                                                delay(2000)
-                                                vm.ensureSubagentStats(sid, refresh = true)
-                                            }
-                                        }
-                                    }
-                                    SubagentResultCard(
-                                        result = res,
-                                        stats = sid?.let { vm.subagentStats[it] },
-                                        childActive = sid?.let { it in vm.activeSessions },
-                                        hasSessionId = sid != null,
-                                        onLongClick = {
-                                            subagentTaskTool = findSubagentToolForResult(vm.messages, res, row.msg)
-                                        },
-                                        onClick = {
-                                            val parent = vm.currentSession
-                                            if (sid != null) {
-                                                val hint = parent?.copy(
-                                                    id = sid,
-                                                    title = res.description?.takeIf { it.isNotBlank() }
-                                                        ?: res.agent?.let { "$it: субагент" }
-                                                        ?: "Субагент",
-                                                    parentID = parent.id,
-                                                    agent = res.agent ?: parent.agent,
-                                                )
-                                                vm.openSubagentSession(sid, hint)
-                                            } else {
-                                                // No id in the report tag/metadata: find the child session on the server.
-                                                vm.openSubagentResult(res, parent)
-                                            }
-                                        },
-                                    )
-                                } else {
-                                    UserMessage(
-                                        row.msg,
-                                        onAttachImage = { attachBitmap(it) },
-                                        onSpeak = { vm.toggleSpeak(row.msg.text) },
-                                        speaking = vm.speakingText == row.msg.text,
-                                    )
-                                }
-                            }
-                            is ChatRow.ShellResultRow -> {
-                                val res = remember(row.msg.text) { parseBackgroundResult(row.msg.text) }
-                                if (res != null) BackgroundShellCard(res) else OtherMessage(row.msg, vm)
-                            }
-                            is ChatRow.AssistantTurn -> AssistantTurn(
-                                turn = row.messages,
-                                vm = vm,
-                                sessionModel = session?.model,
-                                sessionAgent = session?.agent,
-                                showReasoning = vm.showReasoning,
-                                autoExpandTools = vm.autoExpandTools,
-                                isLastTurn = index == rows.lastIndex,
-                                sessionRunning = running,
-                                onOpenTool = { detailTool = it },
-                                onLink = { url ->
-                                    if (vm.builtinBrowser) vm.browserUrl = url
-                                    else runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(url))) }
-                                },
-                                onReset = { mid -> resetRevertFiles = true; resetTarget = mid },
-                            )
-                            is ChatRow.OtherRow -> OtherMessage(row.msg, vm)
-                        }
-                    }
-                }
-                }
                 if (vm.loadingOlder) {
                     Box(
                         modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp)
@@ -1182,27 +1141,19 @@ fun ChatScreen(vm: AppViewModel) {
                         CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                if (!atBottom) {
-                    Surface(
-                        onClick = {
-                            stickToBottom = true
-                            scope.launch {
-                                if (rows.isNotEmpty()) listState.animateScrollToItem(rows.size - 1, Int.MAX_VALUE)
-                            }
-                        },
-                        shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                        modifier = Modifier.align(Alignment.BottomEnd).padding(end = 14.dp, bottom = 14.dp),
-                    ) {
-                        Box(modifier = Modifier.size(38.dp), contentAlignment = Alignment.Center) {
-                            Icon(Icons.Rounded.ExpandMore, contentDescription = "Вниз", tint = MaterialTheme.colorScheme.onSurface)
+                ChatDownButton(
+                    listState = listState,
+                    modifier = Modifier.align(Alignment.BottomEnd),
+                    onClick = {
+                        stickToBottom = true
+                        scope.launch {
+                            val count = rowsHolder.rows.size
+                            if (count > 0) listState.animateScrollToItem(count - 1, Int.MAX_VALUE)
                         }
-                    }
-                }
+                    },
+                )
             }
         }
-    }
     }
 
     // ---- sheets & dialogs --------------------------------------------------
@@ -1241,7 +1192,7 @@ fun ChatScreen(vm: AppViewModel) {
     if (showInfo && session != null) {
         SessionInfoSheet(vm, session, onDismiss = { showInfo = false }, onRename = { renameOpen = true }, onDelete = { deleteOpen = true }, onModel = { showModelPicker = true })
     }
-    if (showTodos) TodosSheet(todos, onDismiss = { showTodos = false })
+    if (showTodos) TodosSheet(rowsHolder.todos, onDismiss = { showTodos = false })
     if (showBackgroundShells) BackgroundShellsSheet(vm, sessionId, onDismiss = { showBackgroundShells = false })
     if (showDiff && sessionId != null) SessionDiffSheet(vm, sessionId, onDismiss = { showDiff = false })
     resetTarget?.let { mid ->
@@ -1514,11 +1465,13 @@ private data class DecodedBitmap(val loading: Boolean, val bitmap: Bitmap?)
 @Composable
 private fun rememberDecodedBitmap(data: String?, maxSide: Int? = null): DecodedBitmap {
     val key = data ?: ""
-    var state by remember(key, maxSide) { mutableStateOf(DecodedBitmap(true, null)) }
+    val cached = remember(key, maxSide) { cachedBase64Image(data, maxSide) }
+    var state by remember(key, maxSide) { mutableStateOf(DecodedBitmap(cached == null, cached)) }
     LaunchedEffect(key, maxSide) {
+        if (cached != null) return@LaunchedEffect
         state = DecodedBitmap(
             loading = false,
-            bitmap = if (data.isNullOrBlank()) null else withContext(Dispatchers.Default) { decodeBase64Image(data, maxSide) },
+            bitmap = if (data.isNullOrBlank()) null else withContext(Dispatchers.Default) { decodeBase64ImageCached(data, maxSide) },
         )
     }
     return state
@@ -1606,6 +1559,391 @@ private fun AttachmentChip(a: UiAttachment, onRemove: () -> Unit, onEdited: (UiA
 // ---------------------------------------------------------------------------
 // Message rendering
 // ---------------------------------------------------------------------------
+
+/**
+ * The transcript is its own composable so streaming deltas (which replace `vm.messages`)
+ * only recompose the list, not the top bar, composer and other ChatScreen state. Historical
+ * rows are reused by [ChatRowsCache] and skipped by Compose while another turn streams.
+ */
+internal val LocalFastTextMeasurer = staticCompositionLocalOf<TextMeasurer?> { null }
+
+private fun prefetchTextOnBackground(
+    text: String,
+    style: TextStyle,
+    density: Density,
+    fontResolver: androidx.compose.ui.text.font.FontFamily.Resolver,
+    executor: java.util.concurrent.Executor,
+) {
+    if (text.isEmpty() || text.length > 20_000) return
+    runCatching {
+        executor.execute {
+            runCatching {
+                Snapshot.withMutableSnapshot {
+                    ParagraphIntrinsics(
+                        text = text,
+                        style = style,
+                        spanStyles = emptyList(),
+                        placeholders = emptyList(),
+                        density = density,
+                        fontFamilyResolver = fontResolver,
+                    ).maxIntrinsicWidth
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Text drawn from a shared [TextMeasurer] LRU cache. Re-entering a scrolled-out row then
+ * reuses its measured paragraph instead of creating a new StaticLayout on the main thread.
+ * While a row is only being prefetched ahead of the viewport, its word layout is warmed
+ * on the background text-measurement executor.
+ */
+@Composable
+internal fun CachedText(
+    text: String,
+    style: TextStyle,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    val measurer = LocalFastTextMeasurer.current
+    if (measurer == null) {
+        Text(text = text, modifier = modifier, style = style, color = color)
+        return
+    }
+    val density = LocalDensity.current
+    val direction = LocalLayoutDirection.current
+    val executor = LocalBackgroundTextMeasurementExecutor.current
+    val fontResolver = LocalFontFamilyResolver.current
+    val holder = remember { arrayOfNulls<TextLayoutResult>(1) }
+    val prefetched = remember(text, style, color, density, direction, executor) { BooleanArray(1) }
+    val fullStyle = remember(style, color) { style.copy(color = color) }
+    SideEffect {
+        if (!prefetched[0] && executor != null) {
+            prefetched[0] = true
+            prefetchTextOnBackground(text, fullStyle, density, fontResolver, executor)
+        }
+    }
+    val drawModifier = modifier
+        .semantics { this.text = AnnotatedString(text) }
+        .drawBehind { holder[0]?.let { drawText(it) } }
+    Layout(modifier = drawModifier, content = {}) { _, constraints ->
+        val result = measurer.measure(
+            text = text,
+            style = fullStyle,
+            overflow = TextOverflow.Ellipsis,
+            softWrap = true,
+            constraints = constraints,
+            layoutDirection = direction,
+            density = density,
+        )
+        holder[0] = result
+        layout(
+            result.size.width.coerceIn(constraints.minWidth, constraints.maxWidth),
+            result.size.height.coerceIn(constraints.minHeight, constraints.maxHeight),
+        ) {}
+    }
+}
+
+@Composable
+internal fun CachedAnnotatedText(
+    text: AnnotatedString,
+    style: TextStyle,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    val measurer = LocalFastTextMeasurer.current
+    if (measurer == null) {
+        Text(text = text, modifier = modifier, style = style, color = color)
+        return
+    }
+    val density = LocalDensity.current
+    val direction = LocalLayoutDirection.current
+    val executor = LocalBackgroundTextMeasurementExecutor.current
+    val fontResolver = LocalFontFamilyResolver.current
+    val holder = remember { arrayOfNulls<TextLayoutResult>(1) }
+    val prefetched = remember(text, style, color, density, direction, executor) { BooleanArray(1) }
+    val fullStyle = remember(style, color) { style.copy(color = color) }
+    SideEffect {
+        if (!prefetched[0] && executor != null) {
+            prefetched[0] = true
+            prefetchTextOnBackground(text.text, fullStyle, density, fontResolver, executor)
+        }
+    }
+    val drawModifier = modifier
+        .semantics { this.text = text }
+        .drawBehind { holder[0]?.let { drawText(it) } }
+    Layout(modifier = drawModifier, content = {}) { _, constraints ->
+        val result = measurer.measure(
+            text = text,
+            style = fullStyle,
+            overflow = TextOverflow.Ellipsis,
+            softWrap = true,
+            constraints = constraints,
+            layoutDirection = direction,
+            density = density,
+        )
+        holder[0] = result
+        layout(
+            result.size.width.coerceIn(constraints.minWidth, constraints.maxWidth),
+            result.size.height.coerceIn(constraints.minHeight, constraints.maxHeight),
+        ) {}
+    }
+}
+
+/** Floating "scroll to bottom" button; reads layoutInfo in its own scope so scroll frames never recompose the transcript. */
+@Composable
+private fun ChatDownButton(
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val atBottom by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()
+            info.totalItemsCount == 0 || (last != null && last.index == info.totalItemsCount - 1 &&
+                last.offset + last.size <= info.viewportEndOffset + 4)
+        }
+    }
+    if (!atBottom) {
+        Surface(
+            onClick = onClick,
+            shape = RoundedCornerShape(6.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = modifier.padding(end = 14.dp, bottom = 14.dp),
+        ) {
+            Box(modifier = Modifier.size(38.dp), contentAlignment = Alignment.Center) {
+                Icon(Icons.Rounded.ExpandMore, contentDescription = "Вниз", tint = MaterialTheme.colorScheme.onSurface)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatTranscriptContent(
+    vm: AppViewModel,
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    rowsCache: ChatRowsCache,
+    rowsHolder: ChatRowsHolder,
+    sessionModel: pro.opencode.mobile.data.ModelRef?,
+    sessionAgent: String?,
+    showReasoning: Boolean,
+    autoExpandTools: Boolean,
+    sessionRunning: Boolean,
+    onOpenTool: (ContentPart.Tool) -> Unit,
+    onLink: (String) -> Unit,
+    onReset: (String) -> Unit,
+    onUserScroll: () -> Unit,
+    onEditMessage: (UiMessage) -> Unit,
+    onSaveAttachMessage: (UiMessage) -> Unit,
+    onSubagentTaskTool: (ContentPart.Tool) -> Unit,
+    onAttachBitmap: (Bitmap) -> Unit,
+) {
+    val messages = vm.messages
+    val rows = rowsCache.build(messages)
+    val todos = rowsCache.todos(messages)
+    SideEffect {
+        if (rowsHolder.rows !== rows) {
+            rowsHolder.rows = rows
+            rowsHolder.version++
+        }
+        if (rowsHolder.todos != todos) rowsHolder.todos = todos
+    }
+    if (vm.messagesLoading && messages.isEmpty()) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+            Spacer(Modifier.height(10.dp))
+            Text("ЗАГРУЖАЕМ СООБЩЕНИЯ…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    } else if (messages.isEmpty()) {
+        val session = vm.currentSession
+        Column(
+            modifier = Modifier.fillMaxSize().padding(horizontal = 32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text("OC_", style = MaterialTheme.typography.headlineMedium.copy(fontFamily = Mono), color = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.height(12.dp))
+            Text("Начните диалог", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Агент увидит проект «${session?.let { vm.projectNameFor(it) } ?: ""}». Модель и агента можно сменить в поле ввода ниже.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            )
+        }
+    } else {
+        val baseDensity = LocalDensity.current
+        val textMeasurer = rememberTextMeasurer(cacheSize = 160)
+        CompositionLocalProvider(
+            LocalDensity provides Density(baseDensity.density, baseDensity.fontScale * vm.chatFontScale),
+            LocalFastTextMeasurer provides textMeasurer,
+        ) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+            ) {
+                itemsIndexed(
+                    rows,
+                    key = { _, row -> row.key },
+                    contentType = { _, row ->
+                        when (row) {
+                            is ChatRow.UserRow -> 0
+                            is ChatRow.AssistantTurn -> 1
+                            is ChatRow.SubagentResultRow -> 2
+                            is ChatRow.ShellResultRow -> 3
+                            is ChatRow.OtherRow -> 4
+                        }
+                    },
+                ) { index, row ->
+                    ChatRowItem(
+                        row = row,
+                        index = index,
+                        lastIndex = rows.lastIndex,
+                        vm = vm,
+                        sessionModel = sessionModel,
+                        sessionAgent = sessionAgent,
+                        showReasoning = showReasoning,
+                        autoExpandTools = autoExpandTools,
+                        sessionRunning = sessionRunning,
+                        onOpenTool = onOpenTool,
+                        onLink = onLink,
+                        onReset = onReset,
+                        onUserScroll = onUserScroll,
+                        onEditMessage = onEditMessage,
+                        onSaveAttachMessage = onSaveAttachMessage,
+                        onSubagentTaskTool = onSubagentTaskTool,
+                        onAttachBitmap = onAttachBitmap,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatRowItem(
+    row: ChatRow,
+    index: Int,
+    lastIndex: Int,
+    vm: AppViewModel,
+    sessionModel: pro.opencode.mobile.data.ModelRef?,
+    sessionAgent: String?,
+    showReasoning: Boolean,
+    autoExpandTools: Boolean,
+    sessionRunning: Boolean,
+    onOpenTool: (ContentPart.Tool) -> Unit,
+    onLink: (String) -> Unit,
+    onReset: (String) -> Unit,
+    onUserScroll: () -> Unit,
+    onEditMessage: (UiMessage) -> Unit,
+    onSaveAttachMessage: (UiMessage) -> Unit,
+    onSubagentTaskTool: (ContentPart.Tool) -> Unit,
+    onAttachBitmap: (Bitmap) -> Unit,
+) {
+    when (row) {
+        is ChatRow.UserRow -> {
+            val msg = row.msg
+            val onRetry = remember(msg) { { vm.retryMessage(msg) } }
+            val onDismissFailed = remember(msg) { { vm.dismissFailedMessage(msg.id) } }
+            val onEdit = remember(msg) { { onEditMessage(msg) } }
+            val onRepeat = remember(msg) { { vm.resendMessage(msg) } }
+            val onSave = remember(msg) { { onSaveAttachMessage(msg) } }
+            val onResetClick = remember(msg) { { onReset(msg.id) } }
+            val onSpeak = remember(msg) { { vm.toggleSpeak(msg.text) } }
+            UserMessage(
+                msg = msg,
+                onRetry = onRetry,
+                onDismissFailed = onDismissFailed,
+                onEdit = onEdit,
+                onRepeat = onRepeat,
+                onSaveToProject = onSave,
+                onReset = onResetClick,
+                onAttachImage = onAttachBitmap,
+                onSpeak = onSpeak,
+                speaking = vm.speakingText == msg.text,
+            )
+        }
+        is ChatRow.SubagentResultRow -> {
+            val res = remember(row.msg.text) { parseBackgroundResult(row.msg.text) }
+            if (res != null) {
+                val sid = res.sessionID ?: row.msg.childSessionID
+                val st = res.state?.lowercase()
+                val statsStateRunning = st == "running" || st == "pending" || st == "in_progress"
+                LaunchedEffect(sid, st) {
+                    if (sid != null) {
+                        vm.ensureSubagentStats(sid, refresh = statsStateRunning)
+                        while (statsStateRunning) {
+                            delay(2000)
+                            vm.ensureSubagentStats(sid, refresh = true)
+                        }
+                    }
+                }
+                SubagentResultCard(
+                    result = res,
+                    stats = sid?.let { vm.subagentStats[it] },
+                    childActive = sid?.let { it in vm.activeSessions },
+                    hasSessionId = sid != null,
+                    onLongClick = {
+                        onSubagentTaskTool(findSubagentToolForResult(vm.messages, res, row.msg))
+                    },
+                    onClick = {
+                        val parent = vm.currentSession
+                        if (sid != null) {
+                            val hint = parent?.copy(
+                                id = sid,
+                                title = res.description?.takeIf { it.isNotBlank() }
+                                    ?: res.agent?.let { "$it: субагент" }
+                                    ?: "Субагент",
+                                parentID = parent.id,
+                                agent = res.agent ?: parent.agent,
+                            )
+                            vm.openSubagentSession(sid, hint)
+                        } else {
+                            vm.openSubagentResult(res, parent)
+                        }
+                    },
+                )
+            } else {
+                UserMessage(
+                    row.msg,
+                    onAttachImage = onAttachBitmap,
+                    onSpeak = { vm.toggleSpeak(row.msg.text) },
+                    speaking = vm.speakingText == row.msg.text,
+                )
+            }
+        }
+        is ChatRow.ShellResultRow -> {
+            val res = remember(row.msg.text) { parseBackgroundResult(row.msg.text) }
+            if (res != null) BackgroundShellCard(res) else OtherMessage(row.msg, vm)
+        }
+        is ChatRow.AssistantTurn -> AssistantTurn(
+            turn = row.messages,
+            runtime = row.runtime,
+            vm = vm,
+            sessionModel = sessionModel,
+            sessionAgent = sessionAgent,
+            showReasoning = showReasoning,
+            autoExpandTools = autoExpandTools,
+            isLastTurn = index == lastIndex,
+            sessionRunning = sessionRunning,
+            onOpenTool = onOpenTool,
+            onLink = onLink,
+            onReset = onReset,
+            onUserScroll = onUserScroll,
+        )
+        is ChatRow.OtherRow -> OtherMessage(row.msg, vm)
+    }
+}
 
 /** User turn as a document paragraph marked by an amber rule, not a chat bubble. */
 @Composable
@@ -1750,7 +2088,8 @@ private fun UserMessage(
             }
             otherFiles.forEach { f -> AttachmentView(f) }
             if (msg.text.isNotBlank()) {
-                val annotated = remember(msg.text) { highlightImageMarkers(msg.text) }
+                val hasMarkers = remember(msg.text) { msg.text.contains("[Image ") }
+                val annotated = if (hasMarkers) remember(msg.text) { highlightImageMarkers(msg.text) } else null
                 if (selectable) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("ВЫДЕЛЕНИЕ ТЕКСТА", style = MaterialTheme.typography.labelSmall, color = AccentAmber, fontWeight = FontWeight.Bold)
@@ -1764,10 +2103,22 @@ private fun UserMessage(
                         )
                     }
                     SelectionContainer {
-                        Text(text = annotated, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+                        if (annotated != null) {
+                            Text(text = annotated, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+                        } else {
+                            Text(text = msg.text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+                        }
                     }
                 } else {
-                    Text(text = annotated, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+                    if (annotated != null) {
+                        Text(text = annotated, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+                    } else {
+                        CachedText(
+                            text = msg.text,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
                 }
             }
             if (msg.localError != null) {
@@ -2565,7 +2916,7 @@ internal fun ImageViewerDialog(
  */
 @Composable
 private fun ChatImage(vm: AppViewModel, alt: String, src: String, onAttach: ((Bitmap) -> Unit)? = null) {
-    var bmp by remember(src) { mutableStateOf(vm.cachedImage("preview|$src")) }
+    var bmp by remember(src) { mutableStateOf(vm.cachedImage(src, full = false)) }
     var loading by remember(src) { mutableStateOf(bmp == null) }
     var viewer by remember(src) { mutableStateOf(false) }
     var fullBmp by remember(src) { mutableStateOf<Bitmap?>(null) }
@@ -2741,9 +3092,96 @@ private fun OtherMessage(msg: UiMessage, vm: AppViewModel) {
  * the final answer text, and aggregate tokens + speeds. Nothing inside the collapsed group
  * is composed until the user taps it.
  */
+internal data class TurnDerived(
+    val pluginTools: List<Pair<Int, ContentPart.Tool>>,
+    val pluginIds: Set<String>,
+    val segments: List<TurnSegment>,
+    val visibleTexts: List<String>,
+    val stats: pro.opencode.mobile.data.SessionSpeedStats,
+    val allGroupParts: List<Pair<Int, ContentPart>>,
+    val subsBySeg: Map<Int, List<Pair<Int, ContentPart.Tool>>>,
+    val pluginsBySeg: Map<Int, List<Pair<Int, ContentPart.Tool>>>,
+    val groupsBySeg: Map<Int, List<Pair<Int, ContentPart>>>,
+    val todoBySeg: Map<Int, List<TodoItem>>,
+    val hasGroup: Boolean,
+    val groupBusy: Boolean,
+)
+
+/** Caches segments/group parts/stats on the row instance so re-entering it while scrolling only draws. */
+internal class AssistantTurnRuntime {
+    private var cachedShowReasoning: Boolean? = null
+    private var cachedPlugins: List<pro.opencode.mobile.data.AppPlugin>? = null
+    private var cached: TurnDerived? = null
+
+    fun derive(
+        turn: List<UiMessage>,
+        showReasoning: Boolean,
+        plugins: List<pro.opencode.mobile.data.AppPlugin>,
+    ): TurnDerived {
+        cached?.let { if (cachedShowReasoning == showReasoning && cachedPlugins === plugins) return it }
+        val pluginTools = turnPluginTools(turn, plugins)
+        val pluginIds = if (pluginTools.isEmpty()) emptySet() else pluginTools.mapTo(HashSet()) { it.second.callId }
+        val segments = buildTurnSegments(turn, showReasoning, pluginIds)
+        val visibleTexts = ArrayList<String>()
+        val allGroupParts = ArrayList<Pair<Int, ContentPart>>()
+        val subsBySeg = HashMap<Int, List<Pair<Int, ContentPart.Tool>>>()
+        val pluginsBySeg = HashMap<Int, List<Pair<Int, ContentPart.Tool>>>()
+        val groupsBySeg = HashMap<Int, List<Pair<Int, ContentPart>>>()
+        val todoBySeg = HashMap<Int, List<TodoItem>>()
+        segments.forEachIndexed { idx, seg ->
+            when (seg) {
+                is TurnSegment.Message -> visibleTexts.add(seg.part.text)
+                is TurnSegment.Chain -> {
+                    val subs = chainSubagents(seg.parts)
+                    if (subs.isNotEmpty()) subsBySeg[idx] = subs
+                    val pl = chainPluginTools(seg.parts, pluginIds)
+                    if (pl.isNotEmpty()) pluginsBySeg[idx] = pl
+                    val gp = chainGroupParts(seg.parts, showReasoning, pluginIds)
+                    if (gp.isNotEmpty()) {
+                        groupsBySeg[idx] = gp
+                        allGroupParts.addAll(gp)
+                        var latestTodo: List<TodoItem> = emptyList()
+                        for ((_, p) in gp) {
+                            if (p is ContentPart.Tool && isTodoToolName(p.name)) {
+                                val list = parseTodoItems(p.input, p.metadata)
+                                if (list.isNotEmpty()) latestTodo = list
+                            }
+                        }
+                        if (latestTodo.isNotEmpty()) todoBySeg[idx] = latestTodo
+                    }
+                }
+                else -> Unit
+            }
+        }
+        val groupBusy = allGroupParts.any { (_, p) ->
+            (p is ContentPart.Tool && (p.status == "running" || p.status == "streaming")) ||
+                (p is ContentPart.Reasoning && p.streaming)
+        }
+        val derived = TurnDerived(
+            pluginTools = pluginTools,
+            pluginIds = pluginIds,
+            segments = segments,
+            visibleTexts = visibleTexts,
+            stats = aggregateSpeeds(turn),
+            allGroupParts = allGroupParts,
+            subsBySeg = subsBySeg,
+            pluginsBySeg = pluginsBySeg,
+            groupsBySeg = groupsBySeg,
+            todoBySeg = todoBySeg,
+            hasGroup = allGroupParts.isNotEmpty(),
+            groupBusy = groupBusy,
+        )
+        cached = derived
+        cachedShowReasoning = showReasoning
+        cachedPlugins = plugins
+        return derived
+    }
+}
+
 @Composable
 private fun AssistantTurn(
     turn: List<UiMessage>,
+    runtime: AssistantTurnRuntime,
     vm: AppViewModel,
     sessionModel: pro.opencode.mobile.data.ModelRef?,
     sessionAgent: String?,
@@ -2754,6 +3192,7 @@ private fun AssistantTurn(
     onOpenTool: (ContentPart.Tool) -> Unit,
     onLink: (String) -> Unit,
     onReset: (String) -> Unit = {},
+    onUserScroll: () -> Unit = {},
 ) {
     if (turn.isEmpty()) return
     val context = LocalContext.current
@@ -2764,26 +3203,16 @@ private fun AssistantTurn(
     val modelRef = turn.lastOrNull { it.model != null }?.model ?: sessionModel
     val agentId = turn.lastOrNull { it.agent != null }?.agent ?: sessionAgent
     val plugins = LocalPlugins.current
-    // MCP tools rendered by display plugins live inline in the turn, outside the collapsed group.
-    val pluginTools = remember(turn, plugins) { turnPluginTools(turn, plugins) }
-    val pluginIds = remember(pluginTools) { pluginTools.map { it.second.callId }.toSet() }
-    val segments = remember(turn, showReasoning, pluginIds) { buildTurnSegments(turn, showReasoning, pluginIds) }
-    val visibleTexts = remember(segments) {
-        segments.filterIsInstance<TurnSegment.Message>().map { it.part.text }
-    }
+    val derived = runtime.derive(turn, showReasoning, plugins)
+    val pluginIds = derived.pluginIds
+    val segments = derived.segments
+    val visibleTexts = derived.visibleTexts
     val visibleStreaming = segments.filterIsInstance<TurnSegment.Message>().lastOrNull()?.part?.streaming == true
     var subagentTool by remember { mutableStateOf<ContentPart.Tool?>(null) }
     var subagentTab by remember { mutableStateOf("log") }
-    val stats = remember(turn) { aggregateSpeeds(turn) }
-    val allGroupParts = remember(segments, showReasoning, pluginIds) {
-        segments.flatMap { seg -> if (seg is TurnSegment.Chain) chainGroupParts(seg.parts, showReasoning, pluginIds) else emptyList() }
-    }
-    val hasGroup = allGroupParts.isNotEmpty()
-    val groupBusy = allGroupParts.any { (_, p) ->
-        (p is ContentPart.Tool && (p.status == "running" || p.status == "streaming")) ||
-            (p is ContentPart.Reasoning && p.streaming)
-    }
-    val running = turn.any { it.streaming } || groupBusy || (isLastTurn && sessionRunning && last.completedAt == null)
+    val stats = derived.stats
+    val hasGroup = derived.hasGroup
+    val running = turn.any { it.streaming } || derived.groupBusy || (isLastTurn && sessionRunning && last.completedAt == null)
     var liveNow by remember(first.id) { mutableStateOf(System.currentTimeMillis()) }
     val appForeground = vm.appInForeground
     // Live timer only while the UI is actually visible: 1 s ticks, paused completely in background.
@@ -2804,7 +3233,9 @@ private fun AssistantTurn(
     var turnMenu by remember(first.id) { mutableStateOf(false) }
     var turnMenuOffset by remember { mutableStateOf(DpOffset.Zero) }
     var selectable by remember(first.id) { mutableStateOf(false) }
-    val menuText = visibleTexts.joinToString("\n\n").trim()
+    // Built only while the menu is open: joining a long streaming answer on every delta was
+    // copying the whole transcript at ~30 fps even when the menu was closed.
+    val menuText = if (turnMenu) visibleTexts.joinToString("\n\n").trim() else ""
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -2899,11 +3330,9 @@ private fun AssistantTurn(
                     )
                 }
                 is TurnSegment.Chain -> {
-                    val chainSubs = remember(seg.parts, vm.activeSessions) { chainSubagents(seg.parts) }
-                    val chainPlugins = remember(seg.parts, pluginIds, plugins) { chainPluginTools(seg.parts, pluginIds) }
-                    val groupParts = remember(seg.parts, showReasoning, pluginIds) {
-                        chainGroupParts(seg.parts, showReasoning, pluginIds)
-                    }
+                    val chainSubs = derived.subsBySeg[segIdx].orEmpty()
+                    val chainPlugins = derived.pluginsBySeg[segIdx].orEmpty()
+                    val groupParts = derived.groupsBySeg[segIdx].orEmpty()
                     // Subagents get their own blue row; tap opens the child chat, long-press its task.
                     chainSubs.forEach { (_, tool) ->
                         val info = remember(tool, vm.activeSessions) {
@@ -2988,8 +3417,10 @@ private fun AssistantTurn(
                             hasError = hasError,
                             groupKey = "turn_group_${first.id}_$segIdx",
                             defaultExpanded = autoExpandTools,
+                            todoItems = derived.todoBySeg[segIdx].orEmpty(),
                             onOpenTool = onOpenTool,
                             onLink = onLink,
+                            onUserScroll = onUserScroll,
                         )
                     }
                 }
@@ -3025,70 +3456,64 @@ private fun AssistantTurn(
                 costSum += vm.messageCost(m, modelRef)
             }
             val fullText = visibleTexts.joinToString("\n\n").trim()
-            // Compact footer: actions + cost on the first line, token counters on their own
-            // full-width line, speeds below. Nothing is pushed to the right edge under the
-            // floating "down" button, so stats never collide with it.
+            val tokenLine = if (tIn + tOut + tThink + tCache > 0) buildString {
+                append("↑${formatTokens(tIn)}")
+                append("  ↓${formatTokens(tOut)}")
+                if (tThink > 0) append("  МЫСЛЬ ${formatTokens(tThink)}")
+                if (tCache > 0) append("  КЭШ ${formatTokens(tCache)}")
+            } else ""
+            val speedLine = buildString {
+                stats.tps?.let { append(if (isNotEmpty()) "  ·  " else "").append("TPS ${formatRate(it)}") }
+                stats.pp?.let { append(if (isNotEmpty()) "  ·  " else "").append("PP ${formatRate(it)}") }
+                stats.avgTtftMs?.let { append(if (isNotEmpty()) "  ·  " else "").append("TTFT ${formatDuration(it)}") }
+            }
+            // Compact footer: action icons + cost on one line, counters/speeds in a single
+            // multi-line Text (fewer text layouts per row while scrolling).
             Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                if (fullText.isNotEmpty() || costSum > 0) {
+                if (fullText.isNotEmpty()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (fullText.isNotEmpty()) {
-                            Icon(
-                                Icons.Rounded.ContentCopy, contentDescription = "Скопировать ответ",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(14.dp).clickable { copyText(context, fullText) },
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            val speakingThis = vm.speakingText == fullText
-                            Icon(
-                                if (speakingThis) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
-                                contentDescription = if (speakingThis) "Остановить озвучку" else "Озвучить ответ",
-                                tint = if (speakingThis) AccentAmber else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(14.dp).clickable { vm.toggleSpeak(fullText) },
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Icon(
-                                Icons.Rounded.Undo, contentDescription = "Сбросить до этого момента",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(14.dp).clickable { onReset(resetId) },
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Icon(
-                                Icons.Rounded.Share, contentDescription = "Поделиться ответом",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(14.dp).clickable { shareText(context, fullText) },
-                            )
-                        }
+                        Icon(
+                            Icons.Rounded.ContentCopy, contentDescription = "Скопировать ответ",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(14.dp).clickable { copyText(context, fullText) },
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        val speakingThis = vm.speakingText == fullText
+                        Icon(
+                            if (speakingThis) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                            contentDescription = if (speakingThis) "Остановить озвучку" else "Озвучить ответ",
+                            tint = if (speakingThis) AccentAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(14.dp).clickable { vm.toggleSpeak(fullText) },
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Icon(
+                            Icons.Rounded.Undo, contentDescription = "Сбросить до этого момента",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(14.dp).clickable { onReset(resetId) },
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Icon(
+                            Icons.Rounded.Share, contentDescription = "Поделиться ответом",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(14.dp).clickable { shareText(context, fullText) },
+                        )
                         if (costSum > 0) {
-                            if (fullText.isNotEmpty()) Spacer(Modifier.width(14.dp))
+                            Spacer(Modifier.width(14.dp))
                             Text(formatCost(costSum), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                         }
                     }
                 }
-                if (tIn + tOut + tThink + tCache > 0) {
-                    val parts = ArrayList<String>()
-                    parts += "↑${formatTokens(tIn)}"
-                    parts += "↓${formatTokens(tOut)}"
-                    if (tThink > 0) parts += "МЫСЛЬ ${formatTokens(tThink)}"
-                    if (tCache > 0) parts += "КЭШ ${formatTokens(tCache)}"
-                    Text(
-                        text = parts.joinToString("  "),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                val statsLines = buildList {
+                    if (fullText.isEmpty() && costSum > 0) add(formatCost(costSum))
+                    if (tokenLine.isNotEmpty()) add(tokenLine)
+                    if (speedLine.isNotEmpty()) add(speedLine)
                 }
-                val speedParts = ArrayList<String>()
-                stats.tps?.let { speedParts += "TPS ${formatRate(it)}" }
-                stats.pp?.let { speedParts += "PP ${formatRate(it)}" }
-                stats.avgTtftMs?.let { speedParts += "TTFT ${formatDuration(it)}" }
-                if (speedParts.isNotEmpty()) {
+                if (statsLines.isNotEmpty()) {
                     Text(
-                        text = speedParts.joinToString("  ·  "),
+                        text = statsLines.joinToString("\n"),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
+                        maxLines = statsLines.size,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -3154,22 +3579,14 @@ private fun TurnGroup(
     hasError: Boolean,
     groupKey: String,
     defaultExpanded: Boolean,
+    todoItems: List<TodoItem> = emptyList(),
     onOpenTool: (ContentPart.Tool) -> Unit,
     onLink: (String) -> Unit,
+    onUserScroll: () -> Unit = {},
 ) {
     val groupStateKey = statePrefix + "group:" + groupKey
     val expanded = vm.isChatNodeExpanded(groupStateKey, defaultExpanded)
     val toggleExpanded = { vm.toggleChatNodeExpanded(groupStateKey, defaultExpanded) }
-    val todoItems = remember(parts) {
-        var latest: List<TodoItem> = emptyList()
-        parts.forEach { (_, p) ->
-            if (p is ContentPart.Tool && isTodoToolName(p.name)) {
-                val t = parseTodoItems(p.input, p.metadata)
-                if (t.isNotEmpty()) latest = t
-            }
-        }
-        latest
-    }
     val label = turnGroupLabel(tools, thoughts) +
         if (todoItems.isNotEmpty() && todoItems.any { !it.isDone }) " · Todo ${todoItems.count { it.isDone }}/${todoItems.size}" else ""
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -3240,8 +3657,12 @@ private fun TurnGroup(
                             is ContentPart.Reasoning -> {
                                 val partKey = "${msg.id}:r:$i"
                                 val stateKey = statePrefix + "reasoning:" + partKey
-                                val tokenInfo = remember(p.text, totalReasoningChars, msgReasoningTokens) {
-                                    reasoningPartTokens(p.text, totalReasoningChars, msgReasoningTokens)
+                                val tokenInfo = if (vm.reasoningMetric == "tokens") {
+                                    remember(p.text, totalReasoningChars, msgReasoningTokens) {
+                                        reasoningPartTokens(p.text, totalReasoningChars, msgReasoningTokens)
+                                    }
+                                } else {
+                                    ReasoningTokenInfo(0L, estimated = true)
                                 }
                                 ReasoningBlock(
                                     part = p,
@@ -3249,6 +3670,7 @@ private fun TurnGroup(
                                     onToggle = { vm.toggleChatNodeExpanded(stateKey, false) },
                                     metric = vm.reasoningMetric,
                                     tokenInfo = tokenInfo,
+                                    onUserScroll = onUserScroll,
                                 )
                             }
                             is ContentPart.Tool -> {
@@ -3287,6 +3709,7 @@ private fun ReasoningBlock(
     onToggle: () -> Unit,
     metric: String = "chars",
     tokenInfo: ReasoningTokenInfo = ReasoningTokenInfo(0L, estimated = true),
+    onUserScroll: () -> Unit = {},
 ) {
     val sizeLabel = if (metric == "tokens") {
         (if (tokenInfo.estimated) "≈ " else "") + formatCount(tokenInfo.tokens) + " ТОК."
@@ -3329,29 +3752,52 @@ private fun ReasoningBlock(
             if (expanded) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 // Follow live reasoning while the user stays at the bottom (or just expanded a
-                // streaming thought); scrolling up releases the pin, scrolling back re-pins it.
+                // streaming thought); any user drag releases the pin and also stops the outer
+                // chat from auto-following, so scrolling up through an expanded thought works.
                 val reasoningScroll = rememberScrollState()
                 LaunchedEffect(reasoningScroll) {
                     var stick = part.streaming
+                    var wasScrolling = false
                     snapshotFlow {
                         Triple(reasoningScroll.value, reasoningScroll.maxValue, reasoningScroll.isScrollInProgress)
                     }.collect { (value, max, scrolling) ->
                         if (max <= 0) return@collect
                         if (scrolling) {
-                            stick = value >= max - 24
-                        } else if (stick && value < max) {
-                            reasoningScroll.scrollTo(max)
+                            if (!wasScrolling) {
+                                stick = false
+                                onUserScroll()
+                            }
+                            wasScrolling = true
+                        } else {
+                            if (wasScrolling) {
+                                wasScrolling = false
+                                stick = value >= max - 24
+                            }
+                            if (stick && value < max) reasoningScroll.scrollTo(max)
                         }
                     }
                 }
                 Box(modifier = Modifier.fillMaxWidth().heightIn(max = 340.dp).verticalScroll(reasoningScroll).padding(12.dp)) {
-                    MarkdownText(
-                        text = part.text,
-                        onLink = {},
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        selectable = !part.streaming,
-                        streaming = part.streaming,
-                    )
+                    if (part.streaming) {
+                        // While thoughts stream, keep it plain text: re-parsing Markdown on every
+                        // token is expensive and the block is usually being read as fast notes.
+                        Text(
+                            text = part.text,
+                            style = MaterialTheme.typography.bodyLarge.copy(
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                lineHeight = 24.sp,
+                            ),
+                        )
+                    } else {
+                        MarkdownText(
+                            text = part.text,
+                            onLink = {},
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            selectable = true,
+                            streaming = false,
+                            cacheScope = "reasoning",
+                        )
+                    }
                 }
             }
         }

@@ -8,12 +8,45 @@ import androidx.compose.ui.text.font.FontWeight
 
 private val imageMarkerRegex = Regex("\\[Image (\\d+)]")
 
-/** Styled text with every `[Image N]` marker highlighted in amber (yellow). */
-fun highlightImageMarkers(text: String, markerColor: Color = AccentAmber): AnnotatedString = buildAnnotatedString {
-    append(text)
-    imageMarkerRegex.findAll(text).forEach { m ->
-        addStyle(SpanStyle(color = markerColor, fontWeight = FontWeight.SemiBold), m.range.first, m.range.last + 1)
+private data class MarkerCacheKey(val text: String, val color: Long)
+private object MarkerCache {
+    private const val MAX_CHARS = 300_000
+    private data class Entry(val value: AnnotatedString, val size: Int)
+    private val map = LinkedHashMap<MarkerCacheKey, Entry>(32, 0.75f, true)
+    private var total = 0
+
+    @Synchronized
+    fun get(key: MarkerCacheKey): AnnotatedString? = map[key]?.value
+
+    @Synchronized
+    fun put(key: MarkerCacheKey, value: AnnotatedString) {
+        val size = key.text.length
+        if (size > MAX_CHARS / 2) return
+        map.remove(key)?.let { total -= it.size }
+        map[key] = Entry(value, size)
+        total += size
+        val it = map.entries.iterator()
+        while (total > MAX_CHARS && it.hasNext()) {
+            val eldest = it.next()
+            total -= eldest.value.size
+            it.remove()
+        }
     }
+}
+
+/** Styled text with every `[Image N]` marker highlighted in amber (yellow). */
+fun highlightImageMarkers(text: String, markerColor: Color = AccentAmber): AnnotatedString {
+    if (text.isEmpty()) return AnnotatedString("")
+    val key = MarkerCacheKey(text, markerColor.value.toLong())
+    MarkerCache.get(key)?.let { return it }
+    val built = buildAnnotatedString {
+        append(text)
+        imageMarkerRegex.findAll(text).forEach { m ->
+            addStyle(SpanStyle(color = markerColor, fontWeight = FontWeight.SemiBold), m.range.first, m.range.last + 1)
+        }
+    }
+    MarkerCache.put(key, built)
+    return built
 }
 
 /** Emoji-free attachment marker inserted into the composer text for the N-th image in a message. */

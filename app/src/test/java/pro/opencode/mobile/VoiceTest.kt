@@ -7,6 +7,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import pro.opencode.mobile.data.DeepSeekTtsVoices
 import pro.opencode.mobile.data.DEEPSEEK_ASR_MAX_BYTES
+import pro.opencode.mobile.data.KIE_DEFAULT_ELEVEN_VOICE
+import pro.opencode.mobile.data.KIE_DEFAULT_GEMINI_VOICE
+import pro.opencode.mobile.data.ModelInfo
+import pro.opencode.mobile.data.ModelRef
+import pro.opencode.mobile.data.isSupportedKieTtsModel
+import pro.opencode.mobile.data.kieSpeechInput
+import pro.opencode.mobile.data.parseKieModels
+import pro.opencode.mobile.data.parseKieTask
+import pro.opencode.mobile.data.parseVoicePrices
+import pro.opencode.mobile.data.voiceModelPriceLabel
 import pro.opencode.mobile.data.TtsProviders
 import pro.opencode.mobile.data.VoiceProviders
 import pro.opencode.mobile.data.deepSeekTtsRequest
@@ -17,7 +27,9 @@ import pro.opencode.mobile.data.ttsProviderLabel
 import pro.opencode.mobile.data.parseDeepSeekAsr
 import pro.opencode.mobile.data.parseGoogleSpeech
 import pro.opencode.mobile.data.pcm16ToWav
+import pro.opencode.mobile.data.parseVoiceModelKey
 import pro.opencode.mobile.data.resamplePcm16Mono
+import pro.opencode.mobile.data.voiceModelKey
 import pro.opencode.mobile.data.voiceMaxRecordingMs
 import pro.opencode.mobile.data.voiceProviderLabel
 import pro.opencode.mobile.data.voiceProviderTitle
@@ -114,8 +126,10 @@ class VoiceTest {
         assertEquals("DEEPSEEK ASR", voiceProviderLabel("deepseek"))
         assertEquals("GOOGLE SPEECH", voiceProviderLabel("google"))
         assertEquals("OPENCODE", voiceProviderLabel("opencode"))
+        assertEquals("KIE.AI", voiceProviderLabel("kie"))
         assertEquals("DeepSeek ASR", voiceProviderTitle("deepseek"))
         assertNotNull(VoiceProviders.all.firstOrNull { it == VoiceProviders.GOOGLE })
+        assertNotNull(VoiceProviders.all.firstOrNull { it == VoiceProviders.KIE })
         assertEquals(120_000L, voiceMaxRecordingMs("deepseek"))
         assertEquals(58_000L, voiceMaxRecordingMs("google"))
     }
@@ -127,7 +141,8 @@ class VoiceTest {
         assertEquals(TtsProviders.DEEPSEEK, TtsProviders.normalize("deepseek"))
         assertEquals("DEEPSEEK TTS", ttsProviderLabel("deepseek"))
         assertEquals("OPENCODE", ttsProviderLabel("opencode"))
-        assertEquals(listOf("opencode", "deepseek", "system"), TtsProviders.all)
+        assertEquals("KIE.AI", ttsProviderLabel("kie"))
+        assertEquals(listOf("opencode", "kie", "deepseek", "system"), TtsProviders.all)
         assertEquals("СИСТЕМНЫЙ TTS", ttsProviderLabel("system"))
 
         assertEquals(DeepSeekTtsVoices.STELLA, DeepSeekTtsVoices.normalize(null))
@@ -146,6 +161,85 @@ class VoiceTest {
 
         val long = "я".repeat(10_000)
         assertEquals(8000, deepSeekTtsTextLimit(long).length)
+    }
+
+    @Test
+    fun voiceModelKeyRoundTrip() {
+        val ref = ModelRef("whisper-large-v3-turbo", "opencode")
+        assertEquals("opencode/whisper-large-v3-turbo", voiceModelKey(ref))
+        assertEquals(ref, parseVoiceModelKey("opencode/whisper-large-v3-turbo"))
+        assertEquals(ModelRef("meta/model", "commandcode"), parseVoiceModelKey("commandcode/meta/model"))
+        assertEquals(null, parseVoiceModelKey(""))
+        assertEquals(null, parseVoiceModelKey("no-provider"))
+        assertEquals(null, parseVoiceModelKey("/model"))
+        assertEquals(null, parseVoiceModelKey("provider/"))
+    }
+
+    @Test
+    fun voicePricesParseFromConsoleMarkdownAndFallback() {
+        val md = """
+            | Model | Price | Notes |
+            | --- | --- | --- |
+            | Whisper Large v3 Turbo | $0.0002 / minute | $0.012 per hour. |
+            | Sonic 3 | $65.00 / 1M characters | |
+            | Gemini 3.8 Flash TTS | $0.50 / $9.00 per 1M tokens | Input text / audio output. Prices double on January 1, 2027. |
+            | GPT Image 2.5 Sunburst | $1.00 / image | |
+        """.trimIndent()
+        val parsed = parseVoicePrices(md)
+        assertEquals("$0.0002 / мин · $0.012 / ч", parsed["whisper large v3 turbo"])
+        assertEquals("$65.00 за 1M символов", parsed["sonic 3"])
+        assertEquals("$0.50 / $9.00 за 1M токенов · текст → аудио", parsed["gemini 3.8 flash tts"])
+        assertEquals(null, parsed["gpt image 2.5 sunburst"])
+
+        val sonic = ModelInfo.parse(JSONObject("""{"id":"sonic-3","providerID":"opencode","name":"Sonic 3","cost":[{"input":0,"output":0}]}"""))
+        assertEquals("$65.00 за 1M символов", voiceModelPriceLabel(sonic))
+        val unknown = ModelInfo.parse(JSONObject("""{"id":"x","providerID":"opencode","name":"Unknown","cost":[{"input":0,"output":0}]}"""))
+        assertEquals("цена не указана", voiceModelPriceLabel(unknown))
+    }
+
+    @Test
+    fun kieCatalogAndTaskParsers() {
+        val raw = """
+            {"code":200,"msg":"success","data":{"total":2,"models":[
+              {"model":"elevenlabs/text-to-speech-v4-turbo","title":"Elevenlabs Eleven V4 Turbo","provider":"Elevenlabs","taskType":["Text to Speech"],"pricingDesc":"ElevenLabs Eleven v4 Turbo: 5.6 credits per 1,000 characters.\n\nHigh-tier top-ups."},
+              {"model":"nvidia/nemotron-3-5-transcribe","title":"Nemotron 3.5 Transcribe","provider":"NVIDIA","taskType":["Speech to Text"],"pricingDesc":"0.3 credits per minute."}
+            ]}}
+        """.trimIndent()
+        val models = parseKieModels(raw)
+        assertEquals(2, models.size)
+        assertEquals("Elevenlabs Eleven V4 Turbo", models[0].displayTitle)
+        assertEquals("ElevenLabs Eleven v4 Turbo: 5.6 credits per 1,000 characters.", models[0].priceLabel)
+        assertEquals("Speech to Text", models[1].taskTypes.single())
+        assertTrue(isSupportedKieTtsModel("elevenlabs/text-to-speech-v4"))
+        assertTrue(isSupportedKieTtsModel("google/gemini-3-8-flash-tts"))
+        assertTrue(!isSupportedKieTtsModel("gemini-omni-audio"))
+
+        val stt = parseKieTask(JSONObject("""{"state":"success","taskId":"t1","resultJson":"{\"resultObject\":{\"text\":\"Привет\"}}"}"""))
+        assertEquals("Привет", stt.text)
+        val tts = parseKieTask(JSONObject("""{"state":"success","response":{"resultUrls":["https://a/b.mp3"]}}"""))
+        assertEquals(listOf("https://a/b.mp3"), tts.urls)
+        val fail = parseKieTask(JSONObject("""{"state":"fail","failCode":"500","failMsg":"boom"}"""))
+        assertEquals("boom", fail.failMsg)
+    }
+
+    @Test
+    fun kieSpeechInputsFollowModelSchemas() {
+        val eleven = kieSpeechInput("elevenlabs/text-to-speech-v4", " Привет ")
+        assertEquals("Привет", eleven.getString("text"))
+        assertEquals(KIE_DEFAULT_ELEVEN_VOICE, eleven.getString("voice"))
+
+        val dialogue = kieSpeechInput("elevenlabs/text-to-dialogue-v3", "Привет")
+        val line = dialogue.getJSONArray("dialogue").getJSONObject(0)
+        assertEquals("Привет", line.getString("text"))
+        assertEquals(KIE_DEFAULT_ELEVEN_VOICE, line.getString("voice"))
+
+        val gemini = kieSpeechInput("google/gemini-3-8-flash-tts", "Привет")
+        val speaker = gemini.getJSONArray("speakers").getJSONObject(0)
+        assertEquals("Speaker 1", speaker.getString("speaker_id"))
+        assertEquals(KIE_DEFAULT_GEMINI_VOICE, speaker.getString("voice_name"))
+        val turn = gemini.getJSONArray("dialogue_turns").getJSONObject(0)
+        assertEquals("Speaker 1", turn.getString("speaker_id"))
+        assertEquals("Привет", turn.getString("text"))
     }
 
     @Test

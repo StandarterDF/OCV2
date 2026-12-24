@@ -698,6 +698,26 @@ fun ProjectsScreen(vm: AppViewModel, onOpenChats: () -> Unit, onNewChat: (String
     val projectCount = remember(vm.projects, vm.hiddenProjects, vm.removedProjects, showHidden) {
         vm.projects.count { it.id !in vm.removedProjects && (showHidden || it.id !in vm.hiddenProjects) }
     }
+    val activeRoots = vm.activeRootSessions
+    // Per-project counters are computed once instead of filtering all sessions inside every row.
+    data class ProjectSessionStats(val count: Int, val running: Int, val last: Long)
+    val sessionStats = remember(vm.sessions, activeRoots) {
+        val stats = HashMap<String, ProjectSessionStats>()
+        val count = HashMap<String, Int>()
+        val running = HashMap<String, Int>()
+        val last = HashMap<String, Long>()
+        for (s in vm.sessions) {
+            if (s.parentID != null) continue
+            val pid = s.projectID
+            count[pid] = (count[pid] ?: 0) + 1
+            if (s.id in activeRoots) running[pid] = (running[pid] ?: 0) + 1
+            if (s.updated > (last[pid] ?: 0L)) last[pid] = s.updated
+        }
+        for ((pid, n) in count) {
+            stats[pid] = ProjectSessionStats(n, running[pid] ?: 0, last[pid] ?: 0L)
+        }
+        stats
+    }
     LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
         item(key = "hdr") {
             Column {
@@ -745,9 +765,9 @@ fun ProjectsScreen(vm: AppViewModel, onOpenChats: () -> Unit, onNewChat: (String
             }
         }
         items(projects, key = { it.id }) { p ->
-            val projectSessions = vm.sessions.filter { it.parentID == null && it.projectID == p.id }
-            val running = projectSessions.count { vm.activeRootSessions.contains(it.id) }
-            val last = projectSessions.maxOfOrNull { it.updated } ?: maxOf(p.active, p.updated)
+            val stat = sessionStats[p.id] ?: ProjectSessionStats(0, 0, 0L)
+            val running = stat.running
+            val last = stat.last.takeIf { it > 0 } ?: maxOf(p.active, p.updated)
             Column {
                 Row(
                     modifier = Modifier.fillMaxWidth().clickable { vm.applyProjectFilter(p.id); onOpenChats() }.padding(start = 18.dp, end = 8.dp, top = 13.dp, bottom = 13.dp),
@@ -767,7 +787,7 @@ fun ProjectsScreen(vm: AppViewModel, onOpenChats: () -> Unit, onNewChat: (String
                         Text(compactPath(p.canonical, 52), style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "${projectSessions.size} СЕССИЙ · ${formatRelativeTime(last).uppercase()}",
+                            text = "${stat.count} СЕССИЙ · ${formatRelativeTime(last).uppercase()}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
                         )

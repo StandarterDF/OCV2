@@ -102,6 +102,13 @@ fun PluginHubSheet(vm: AppViewModel, onDismiss: () -> Unit) {
     val filtered = remember(vm.catalogPlugins, query, sourceFilter, aliases) {
         filterCatalogPlugins(vm.catalogPlugins, query, sourceFilter, aliases)
     }
+    // Deep JSON comparison + plugin file reads are expensive; compute once, not per card/recompose.
+    val needsUpdateById = remember(vm.catalogPlugins, installed, aliases) {
+        vm.catalogPlugins.associate {
+            val id = it.plugin.id
+            id to (installedById[id] != null && vm.catalogNeedsUpdate(it))
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -259,7 +266,7 @@ fun PluginHubSheet(vm: AppViewModel, onDismiss: () -> Unit) {
                             displayName = alias ?: item.plugin.name,
                             sourceName = sources.firstOrNull { it.id == item.sourceId }?.name ?: item.sourceName,
                             installed = installedById[item.plugin.id],
-                            needsUpdate = vm.catalogNeedsUpdate(item),
+                            needsUpdate = needsUpdateById[item.plugin.id] == true,
                             onInstall = {
                                 val err = vm.installCatalogPlugin(item)
                                 vm.notice = if (err == null) {

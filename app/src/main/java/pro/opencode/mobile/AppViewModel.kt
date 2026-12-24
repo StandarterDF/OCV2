@@ -9,6 +9,7 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.util.Base64
+import android.util.LruCache
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -25,6 +26,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.isActive
@@ -42,6 +44,7 @@ import pro.opencode.mobile.data.ContextUsage
 import pro.opencode.mobile.data.FileDiff
 import pro.opencode.mobile.data.FormInfo
 import pro.opencode.mobile.data.InboxItem
+import pro.opencode.mobile.data.KieVoiceModel
 import pro.opencode.mobile.data.LocalSites
 import pro.opencode.mobile.data.MessageSearchHit
 import pro.opencode.mobile.data.McpServer
@@ -111,6 +114,18 @@ private data class CachedContext(
     val agents: List<AgentInfo>?,
     val skills: List<SkillInfo>?,
     val commands: List<CommandInfo>?,
+)
+
+private data class HistoryPage(
+    val messages: List<UiMessage>,
+    val next: String?,
+    val hasMore: Boolean,
+)
+
+private data class CachedHistory(
+    val messages: List<UiMessage>,
+    val next: String?,
+    val hasMore: Boolean,
 )
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
@@ -433,23 +448,56 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val liveActiveRootSessions: Set<String>
         get() = resolveActiveRootSessions(activeSessions + shellActiveSessions, sessionParents)
 
+    private var cachedRootIdsSource: List<SessionInfo>? = null
+    private var cachedRootIds: Set<String> = emptySet()
+    private var activeRootsMemoRoots: Set<String> = emptySet()
+    private var activeRootsMemoLive: Set<String> = emptySet()
+    private var activeRootsMemoLinger: Map<String, Long> = emptyMap()
+    private var activeRootsMemoMinutes = -1
+    private var activeRootsMemoAt = 0L
+    private var activeRootsMemoValue: Set<String> = emptySet()
+
+    private fun rootSessionIds(): Set<String> {
+        val list = sessions
+        if (list !== cachedRootIdsSource) {
+            cachedRootIdsSource = list
+            cachedRootIds = list.asSequence().filter { it.parentID == null }.map { it.id }.toHashSet()
+        }
+        return cachedRootIds
+    }
+
     /**
      * Root sessions that are busy right now or finished within the configured linger period
-     * ("сколько ещё считать сессию активной после конца работы").
+     * ("сколько ещё считать сессию активной после конца работы"). Cached for short intervals:
+     * session rows and chat headers read it many times while scrolling.
      */
     val activeRootSessions: Set<String>
         get() {
             val live = liveActiveRootSessions
             val now = System.currentTimeMillis()
-            val ms = activeLingerMinutes * 60_000L
-            val lingering = lingerEndedAt.filterValues { now - it < ms }.keys
+            val linger = lingerEndedAt
+            val roots = rootSessionIds()
+            val minutes = activeLingerMinutes
+            if (roots === activeRootsMemoRoots && live == activeRootsMemoLive && linger == activeRootsMemoLinger &&
+                minutes == activeRootsMemoMinutes && now - activeRootsMemoAt in 0..900
+            ) return activeRootsMemoValue
+            val ms = minutes * 60_000L
+            val lingering = if (linger.isEmpty()) emptySet() else linger.filterValues { now - it < ms }.keys
             // Count/show only root sessions that actually exist in the list: active subagent
             // children and just-deleted roots must not inflate «РАБОТАЕТ N».
-            val roots = sessions.asSequence().filter { it.parentID == null }.map { it.id }.toHashSet()
             val out = HashSet<String>()
-            if (roots.isEmpty()) return live
-            for (id in live) if (id in roots) out.add(id)
-            for (id in lingering) if (id in roots && id !in live) out.add(id)
+            if (roots.isEmpty()) {
+                out.addAll(live)
+            } else {
+                for (id in live) if (id in roots) out.add(id)
+                for (id in lingering) if (id in roots && id !in live) out.add(id)
+            }
+            activeRootsMemoRoots = roots
+            activeRootsMemoLive = live
+            activeRootsMemoLinger = linger
+            activeRootsMemoMinutes = minutes
+            activeRootsMemoAt = now
+            activeRootsMemoValue = out
             return out
         }
 
@@ -742,16 +790,62 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var ttsVoice by mutableStateOf(settings.ttsVoice)
         private set
+    var voiceModel by mutableStateOf(settings.voiceModel)
+        private set
+    var ttsModel by mutableStateOf(settings.ttsModel)
+        private set
+    var transcriptionModels by mutableStateOf<List<ModelInfo>>(emptyList())
+        private set
+    var speechModels by mutableStateOf<List<ModelInfo>>(emptyList())
+        private set
+    var transcriptionModelsLoading by mutableStateOf(false)
+        private set
+    var speechModelsLoading by mutableStateOf(false)
+        private set
+    var transcriptionModelsError by mutableStateOf<String?>(null)
+        private set
+    var speechModelsError by mutableStateOf<String?>(null)
+        private set
+    var voicePrices by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
     var deepseekApiKey by mutableStateOf(settings.deepseekApiKey)
         private set
     var googleApiKey by mutableStateOf(settings.googleApiKey)
         private set
     var googleSpeechLanguage by mutableStateOf(settings.googleSpeechLanguage)
         private set
+    var kieApiKey by mutableStateOf(settings.kieApiKey)
+        private set
+    var kieVoiceModel by mutableStateOf(settings.kieVoiceModel)
+        private set
+    var kieTtsModel by mutableStateOf(settings.kieTtsModel)
+        private set
+    var kieTranscriptionModels by mutableStateOf<List<KieVoiceModel>>(emptyList())
+        private set
+    var kieSpeechModels by mutableStateOf<List<KieVoiceModel>>(emptyList())
+        private set
+    var kieTranscriptionModelsLoading by mutableStateOf(false)
+        private set
+    var kieSpeechModelsLoading by mutableStateOf(false)
+        private set
+    var kieTranscriptionModelsError by mutableStateOf<String?>(null)
+        private set
+    var kieSpeechModelsError by mutableStateOf<String?>(null)
+        private set
     val voiceProviderLabel: String get() = pro.opencode.mobile.data.voiceProviderLabel(voiceProvider)
     val voiceMaxRecordingMs: Long get() = pro.opencode.mobile.data.voiceMaxRecordingMs(voiceProvider)
     val ttsProviderLabel: String get() = pro.opencode.mobile.data.ttsProviderLabel(ttsProvider)
     val ttsVoiceLabel: String get() = pro.opencode.mobile.data.deepSeekTtsVoiceTitle(ttsVoice)
+    val voiceModelLabel: String
+        get() = voiceModelName(pro.opencode.mobile.data.parseVoiceModelKey(voiceModel), transcriptionModels)
+    val ttsModelLabel: String
+        get() = voiceModelName(pro.opencode.mobile.data.parseVoiceModelKey(ttsModel), speechModels)
+    val kieVoiceModelLabel: String
+        get() = kieVoiceModel.ifBlank { pro.opencode.mobile.data.KIE_DEFAULT_TRANSCRIPTION_MODEL }
+            .let { id -> kieTranscriptionModels.firstOrNull { it.model == id }?.displayTitle ?: id }
+    val kieTtsModelLabel: String
+        get() = kieTtsModel.ifBlank { pro.opencode.mobile.data.KIE_DEFAULT_TTS_MODEL }
+            .let { id -> kieSpeechModels.firstOrNull { it.model == id }?.displayTitle ?: id }
     var cacheBytes by mutableStateOf(0L)
         private set
 
@@ -762,13 +856,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** True while the SSE stream is deliberately closed because the app is idle in background. */
     private var ssePaused = false
     private var sessionsRefreshJob: Job? = null
+    private var sessionsRefreshRunJob: Job? = null
+    private var sessionsRefreshQueued = false
     private var resyncJob: Job? = null
     private var mcpPollJob: Job? = null
     private var backgroundCatchupJob: Job? = null
     /** Read from the SSE reader thread; mirrors [appInForeground] for event filtering. */
     @Volatile private var foregroundFlag = true
     private val streamIndex = HashMap<String, Int>()
-    /** Buffered streaming deltas (flushed at ~30 fps to keep the UI smooth). */
+    /** Buffered streaming deltas (flushed at ~20 fps: smoother layout, fewer recompositions). */
     private val pendingDeltaBuffers = LinkedHashMap<String, StringBuilder>()
     private var deltaFlushJob: Job? = null
     private var contextLoadJob: Job? = null
@@ -855,6 +951,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun purgeCacheKeysForSession(sessionId: String, removeSessionState: Boolean = false) {
         if (sessionId.isBlank()) return
         cache.remove("messages:$sessionId")
+        cache.remove("messages_meta:$sessionId")
         cache.remove("overview_preview:$sessionId")
         cache.remove("subagent_stats:$sessionId")
         subagentStats = subagentStats - sessionId
@@ -892,7 +989,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (archivedRoots.isEmpty() || archivedRoots == lastPurgedArchivedRoots) return
         lastPurgedArchivedRoots = archivedRoots
         val ids = HashSet<String>()
-        for (prefix in listOf("messages:", "overview_preview:", "subagent_stats:")) {
+        for (prefix in listOf("messages:", "messages_meta:", "overview_preview:", "subagent_stats:")) {
             for (key in cache.keys(prefix)) {
                 val sid = key.removePrefix(prefix)
                 if (sid in archivedRoots || sessionTreeRoot(sid, sessionParents) in archivedRoots || isSessionArchivedForCache(sid)) {
@@ -909,29 +1006,59 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // Connection
     // =======================================================================
 
+    /**
+     * Connects using the fastest reachable gateway: a local address on the phone's subnet is
+     * probed first with a short timeout, then the current/remote URL. Avoids waiting on a stale
+     * remote URL or tunnel when the server is right there in the local network.
+     */
     fun connect() {
         sseJob?.cancel()
         connection = ConnState.CONNECTING
         connectionError = null
         viewModelScope.launch {
-            try {
-                val started = System.nanoTime()
-                val info = withContext(Dispatchers.IO) { api.getInfo() }
+            val started = System.nanoTime()
+            val current = normalizeGatewayUrl(settings.serverUrl)
+            val ordered = orderedServerUrls()
+            val candidates = ArrayList<String>()
+            ordered.firstOrNull()?.let { candidates.add(it) }
+            // If the server is currently reachable over LAN, try it before any public tunnel.
+            if (!LocalSites.isRemoteServer(current)) candidates.add(current)
+            candidates.addAll(ordered)
+            candidates.add(current)
+            val tried = LinkedHashSet<String>()
+            var chosenUrl: String? = null
+            var info: ServerInfo? = null
+            var lastError: Throwable? = null
+            for (candidate in candidates) {
+                if (!tried.add(normalizeGatewayUrl(candidate))) continue
+                val remote = LocalSites.isRemoteServer(candidate)
+                // Quick fail for a local address; remote tunnel gets a bit more time.
+                val timeout = if (remote) 6L else 2L
+                val res = testConnection(candidate, settings.password, timeoutSec = timeout)
+                val value = res.getOrNull()
+                if (value != null) {
+                    chosenUrl = normalizeGatewayUrl(candidate)
+                    info = value
+                    break
+                }
+                lastError = res.exceptionOrNull()
+            }
+            val connectedInfo = info
+            if (connectedInfo != null && chosenUrl != null) {
+                if (chosenUrl != current) switchServerAddress(chosenUrl)
                 pingMs = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
-                serverInfo = info
-                rememberServerUrls(info.urls + settings.serverUrl)
+                failedImages.clear()
+                imageCache.evictAll()
+                serverInfo = connectedInfo
+                rememberServerUrls(connectedInfo.urls + chosenUrl)
                 connection = ConnState.ONLINE
                 connectionError = null
                 startSse()
                 refreshAll()
-                // Prefer a local address from the phone's current subnet when it is reachable.
-                scheduleGatewayProbe(700, force = true)
-            } catch (e: Exception) {
+            } else {
                 pingMs = null
                 connection = ConnState.OFFLINE
-                connectionError = e.message ?: "Сервер недоступен"
-                // Current address may be from another network (left home / changed Wi-Fi):
-                // try the other known gateways (same-subnet LAN or public tunnel).
+                connectionError = lastError?.message ?: "Сервер недоступен"
                 scheduleGatewayProbe(150, force = true)
             }
         }
@@ -1030,7 +1157,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         try {
             val password = settings.password
             for (candidate in ordered) {
-                val info = testConnection(candidate, password, timeoutSec = 3).getOrNull() ?: continue
+                val timeout = if (LocalSites.isRemoteServer(candidate)) 4L else 2L
+                val info = testConnection(candidate, password, timeoutSec = timeout).getOrNull() ?: continue
                 val normalized = normalizeGatewayUrl(candidate)
                 if (normalized != current) {
                     applyGateway(normalized, info)
@@ -1039,13 +1167,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     } else {
                         "Подключено через локальную сеть"
                     }
-                } else {
+                } else if (connection != ConnState.ONLINE) {
+                    // Same address came back: reconnect without refetching everything.
                     serverInfo = info
                     connection = ConnState.ONLINE
                     connectionError = null
                     rememberServerUrls(info.urls + normalized)
                     startSse()
                     refreshAll()
+                } else {
+                    // Already online on this gateway: just refresh the server metadata.
+                    serverInfo = info
+                    connectionError = null
+                    rememberServerUrls(info.urls + normalized)
                 }
                 return
             }
@@ -1058,9 +1192,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Switch to a reachable gateway of the current server without wiping the open chat. */
-    private suspend fun applyGateway(url: String, info: ServerInfo) {
+    /** Persist a different gateway address for the active server profile. */
+    private fun switchServerAddress(url: String) {
         val normalized = normalizeGatewayUrl(url)
+        if (settings.serverUrl == normalized) return
         settings.serverUrl = normalized
         val pid = activeProfileId
         if (pid.isNotBlank()) {
@@ -1070,6 +1205,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 settings.serverProfiles = updated
             }
         }
+    }
+
+    /** Switch to a reachable gateway of the current server without wiping the open chat. */
+    private suspend fun applyGateway(url: String, info: ServerInfo) {
+        val normalized = normalizeGatewayUrl(url)
+        switchServerAddress(normalized)
         rememberServerUrls(info.urls + normalized)
         serverInfo = info
         connection = ConnState.ONLINE
@@ -1202,6 +1343,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun disconnectServer() {
         sseJob?.cancel()
         sessionsRefreshJob?.cancel()
+        sessionsRefreshRunJob?.cancel()
+        sessionsRefreshQueued = false
         backgroundCatchupJob?.cancel()
         clearPendingDeltas()
         streamIndex.clear()
@@ -1636,14 +1779,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             speakWithSystemTts(text)
             return
         }
-        val model = currentSession?.model ?: defaultModel?.let { ModelRef(it.modelID, it.providerID) }
+        val selectedModel = pro.opencode.mobile.data.parseVoiceModelKey(ttsModel)
         when (provider) {
-            pro.opencode.mobile.data.TtsProviders.OPENCODE -> if (model == null) {
-                notice = "Сначала выберите модель"
-                return
-            }
             pro.opencode.mobile.data.TtsProviders.DEEPSEEK -> if (deepseekApiKey.isBlank()) {
                 notice = "Укажите API-ключ DeepSeek в настройках: Чат → Озвучка ответов"
+                return
+            }
+            pro.opencode.mobile.data.TtsProviders.KIE -> if (kieApiKey.isBlank()) {
+                notice = "Укажите API-ключ KIE в настройках: Чат → Озвучка ответов"
                 return
             }
         }
@@ -1651,13 +1794,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         speakingText = text
         val voice = ttsVoice
         val key = deepseekApiKey
+        val kieKey = kieApiKey
+        val kieModel = kieTtsModel.ifBlank { pro.opencode.mobile.data.KIE_DEFAULT_TTS_MODEL }
         speakJob = viewModelScope.launch {
             var audioFile: java.io.File? = null
             try {
+                val model = if (provider == pro.opencode.mobile.data.TtsProviders.OPENCODE) {
+                    resolveServerVoiceModel(
+                        selectedModel,
+                        listOf(pro.opencode.mobile.data.VOICE_MODEL_TYPE_SPEECH),
+                        isTts = true,
+                    )
+                } else null
+                if (provider == pro.opencode.mobile.data.TtsProviders.OPENCODE && model == null) {
+                    throw IllegalStateException("Нужна модель с поддержкой озвучки речи (TTS). Выберите её в настройках: Чат → Озвучка ответов")
+                }
                 val (bytes, ext) = withContext(Dispatchers.IO) {
                     when (provider) {
                         pro.opencode.mobile.data.TtsProviders.DEEPSEEK ->
                             api.synthesizeDeepSeek(key, text, voice) to "wav"
+                        pro.opencode.mobile.data.TtsProviders.KIE ->
+                            api.synthesizeKie(kieKey, kieModel, text.take(4000)) to "mp3"
                         else ->
                             api.speech(model!!, text.take(4000)) to "mp3"
                     }
@@ -1725,10 +1882,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (speakingText == text) speakingText = null
                 val raw = e.message ?: ""
                 notice = when {
-                    provider == pro.opencode.mobile.data.TtsProviders.DEEPSEEK ->
+                    provider == pro.opencode.mobile.data.TtsProviders.DEEPSEEK ||
+                        provider == pro.opencode.mobile.data.TtsProviders.KIE ->
                         raw.ifBlank { "Не удалось озвучить ответ" }
                     raw.contains("UnsupportedModelError", true) || raw.contains("speech", true) || raw.contains("tts", true) ->
-                        "Нужна модель с поддержкой озвучки речи (TTS). Выберите DeepSeek TTS в настройках"
+                        "Нужна модель с поддержкой озвучки речи (TTS). Выберите её в настройках: Чат → Озвучка ответов"
                     else -> raw.ifBlank { "Не удалось озвучить ответ" }
                 }
             }
@@ -1838,13 +1996,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun transcribeAudio(audioPath: String, mime: String, onResult: (String?) -> Unit) {
         if (transcribing) return
         val provider = pro.opencode.mobile.data.VoiceProviders.normalize(voiceProvider)
-        val model = currentSession?.model ?: defaultModel?.let { ModelRef(it.modelID, it.providerID) }
-        if (provider == pro.opencode.mobile.data.VoiceProviders.OPENCODE && model == null) {
-            notice = "Сначала выберите модель"
-            runCatching { java.io.File(audioPath).delete() }
-            onResult(null)
-            return
-        }
+        val selectedModel = pro.opencode.mobile.data.parseVoiceModelKey(voiceModel)
         if (provider == pro.opencode.mobile.data.VoiceProviders.DEEPSEEK && deepseekApiKey.isBlank()) {
             notice = "Укажите API-ключ DeepSeek в настройках: Чат → Распознавание речи"
             runCatching { java.io.File(audioPath).delete() }
@@ -1857,9 +2009,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             onResult(null)
             return
         }
+        if (provider == pro.opencode.mobile.data.VoiceProviders.KIE && kieApiKey.isBlank()) {
+            notice = "Укажите API-ключ KIE в настройках: Чат → Распознавание речи"
+            runCatching { java.io.File(audioPath).delete() }
+            onResult(null)
+            return
+        }
         transcribing = true
         viewModelScope.launch {
             try {
+                val model = if (provider == pro.opencode.mobile.data.VoiceProviders.OPENCODE) {
+                    resolveServerVoiceModel(
+                        selectedModel,
+                        listOf(pro.opencode.mobile.data.VOICE_MODEL_TYPE_TRANSCRIPTION),
+                        isTts = false,
+                    )
+                } else null
+                if (provider == pro.opencode.mobile.data.VoiceProviders.OPENCODE && model == null) {
+                    throw IOException("Нужна модель для распознавания речи. Выберите её в настройках: Чат → Распознавание речи")
+                }
+                val kieKey = kieApiKey
+                val kieModel = kieVoiceModel.ifBlank { pro.opencode.mobile.data.KIE_DEFAULT_TRANSCRIPTION_MODEL }
                 val text = withContext(Dispatchers.IO) {
                     when (provider) {
                         pro.opencode.mobile.data.VoiceProviders.DEEPSEEK -> {
@@ -1873,6 +2043,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             val wav = pro.opencode.mobile.data.AudioDecoder.decodeToWav16k(audioPath)
                                 ?: throw IOException("Не удалось подготовить аудио для Google Speech")
                             api.transcribeGoogle(googleApiKey, googleSpeechLanguage, wav.bytes, wav.sampleRate)
+                        }
+                        pro.opencode.mobile.data.VoiceProviders.KIE -> {
+                            val wav = pro.opencode.mobile.data.AudioDecoder.decodeToWav16k(audioPath)
+                                ?: throw IOException("Не удалось подготовить аудио для KIE")
+                            api.transcribeKie(kieKey, kieModel, wav.bytes)
                         }
                         else -> {
                             val bytes = java.io.File(audioPath).readBytes()
@@ -2321,9 +2496,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun refreshSessionsInternal(light: Boolean = false) {
-        val page = withContext(Dispatchers.IO) { api.listSessions(limit = 200, parentID = "null", order = "desc") }
-        val active = runCatching { withContext(Dispatchers.IO) { api.getActiveSessions() } }.getOrDefault(activeSessions)
-        val projs = if (light) projects else runCatching { withContext(Dispatchers.IO) { api.listProjects() } }.getOrDefault(projects)
+        val fallbackActive = activeSessions
+        val fallbackProjects = projects
+        val (page, active, projs) = coroutineScope {
+            val pageDeferred = async(Dispatchers.IO) {
+                api.listSessions(limit = 200, parentID = "null", order = "desc")
+            }
+            val activeDeferred = async(Dispatchers.IO) {
+                runCatching { api.getActiveSessions() }.getOrDefault(fallbackActive)
+            }
+            val projectsDeferred = if (light) null else async(Dispatchers.IO) {
+                runCatching { api.listProjects() }.getOrDefault(fallbackProjects)
+            }
+            Triple(pageDeferred.await(), activeDeferred.await(), projectsDeferred?.await() ?: fallbackProjects)
+        }
         val root = page.data.filter { it.parentID == null }
         // Resolve active session ids that are not root rows (running subagent children) to their
         // parent, so the root session is still shown as working while its subagents run.
@@ -2364,7 +2550,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
-        autoArchiveOldSessions()
+        // Scheduled SSE-driven refreshes are light; only explicit/full refreshes auto-archive.
+        if (!light) autoArchiveOldSessions()
     }
 
     /**
@@ -2415,13 +2602,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Debounced light refresh of the session list. Local connections get a short coalescing
+     * window; remote/tunnel connections are throttled harder and never fetch the project list
+     * here (projects change rarely — full [refreshAll] handles them).
+     */
     private fun scheduleSessionsRefresh(delayMs: Long = 700) {
         sessionsRefreshJob?.cancel()
-        if (!appInForeground) return
+        if (!appInForeground || !configured) return
+        val effectiveDelay = if (networkRemote) maxOf(delayMs, 1200L) else delayMs
         sessionsRefreshJob = viewModelScope.launch {
-            delay(delayMs)
+            delay(effectiveDelay)
             if (!configured || !appInForeground) return@launch
-            runCatching { refreshSessionsInternal() }.onFailure { onNetworkError(it) }
+            launchLightSessionsRefresh()
+        }
+    }
+
+    private fun launchLightSessionsRefresh() {
+        if (sessionsRefreshRunJob?.isActive == true) {
+            sessionsRefreshQueued = true
+            return
+        }
+        sessionsRefreshRunJob = viewModelScope.launch {
+            do {
+                sessionsRefreshQueued = false
+                runCatching { refreshSessionsInternal(light = true) }.onFailure { onNetworkError(it) }
+                if (sessionsRefreshQueued) delay(if (networkRemote) 1200L else 350L)
+            } while (sessionsRefreshQueued && configured && appInForeground)
         }
     }
 
@@ -2524,8 +2731,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun refreshFormsAndInbox(id: String) {
-        val f = runCatching { withContext(Dispatchers.IO) { api.listForms(id) } }.getOrNull()
-        val ib = runCatching { withContext(Dispatchers.IO) { api.listInbox(id) } }.getOrNull()
+        val (f, ib) = coroutineScope {
+            val forms = async(Dispatchers.IO) { runCatching { api.listForms(id) }.getOrNull() }
+            val inbox = async(Dispatchers.IO) { runCatching { api.listInbox(id) }.getOrNull() }
+            forms.await() to inbox.await()
+        }
         if (currentSessionId == id) {
             if (f != null) {
                 val manual = ArrayList<FormInfo>()
@@ -2572,11 +2782,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     cached.skills?.let { skills = it }
                     cached.commands?.let { commands = it }
                 }
-                val m = withContext(Dispatchers.IO) { api.listModels(dir.ifBlank { null }) }
-                val a = withContext(Dispatchers.IO) { api.listAgents(dir.ifBlank { null }) }
-                val d = runCatching { withContext(Dispatchers.IO) { api.getDefaultModel(dir.ifBlank { null }) } }.getOrNull()
-                val sk = runCatching { withContext(Dispatchers.IO) { api.listSkills(dir.ifBlank { null }) } }.getOrNull()
-                val cm = runCatching { withContext(Dispatchers.IO) { api.listCommands(dir.ifBlank { null }) } }.getOrNull()
+                val targetDir = dir.ifBlank { null }
+                val providers = runCatching {
+                    withContext(Dispatchers.IO) { api.listProviders() }
+                }.getOrDefault(emptyMap()).takeIf { it.isNotEmpty() }
+                val mDeferred = async(Dispatchers.IO) { api.listModels(targetDir, providers = providers) }
+                val aDeferred = async(Dispatchers.IO) { api.listAgents(targetDir) }
+                val dDeferred = async(Dispatchers.IO) {
+                    runCatching { api.getDefaultModel(targetDir, providers = providers) }.getOrNull()
+                }
+                val skDeferred = async(Dispatchers.IO) {
+                    runCatching { api.listSkills(targetDir) }.getOrNull()
+                }
+                val cmDeferred = async(Dispatchers.IO) {
+                    runCatching { api.listCommands(targetDir) }.getOrNull()
+                }
+                val m = mDeferred.await()
+                val a = aDeferred.await()
+                val d = dDeferred.await()
+                val sk = skDeferred.await()
+                val cm = cmDeferred.await()
                 if (lastContextDir != dir) return@launch
                 models = m
                 agents = a
@@ -2971,7 +3196,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (currentSessionId == id && mcpSessionId == id) refreshMcp()
             }
         }
-        // Load the cached transcript off the main thread; the network refresh below overwrites it.
+        // Show cached transcript immediately (including any older pages loaded before);
+        // the network refresh below merges fresh pages into the same history.
         messages = emptyList()
         hasMoreOlder = false
         olderCursor = null
@@ -2982,43 +3208,64 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val cached = withContext(Dispatchers.IO) {
                 if (archived) {
                     cache.remove("messages:$id")
-                    emptyList()
+                    cache.remove("messages_meta:$id")
+                    CachedHistory(emptyList(), null, false)
                 } else {
-                    val raw = cache.get("messages:$id") ?: return@withContext emptyList()
-                    runCatching { parseMessages(JSONArray(raw)) }.getOrDefault(emptyList())
+                    val raw = cache.get("messages:$id") ?: return@withContext CachedHistory(emptyList(), null, false)
+                    val list = runCatching { parseMessages(JSONArray(raw)) }.getOrDefault(emptyList())
+                    val meta = readHistoryMeta(id)
+                    CachedHistory(list, meta?.first, meta?.second ?: false)
                 }
             }
-            if (currentSessionId == id && messages.isEmpty() && cached.isNotEmpty()) {
-                messages = cached
-                reconcileShellMessages(id, cached, s?.locationDir.orEmpty())
+            if (currentSessionId == id && messages.isEmpty() && cached.messages.isNotEmpty()) {
+                messages = cached.messages
+                olderCursor = cached.next
+                hasMoreOlder = cached.hasMore && cached.next != null
+                reconcileShellMessages(id, cached.messages, s?.locationDir.orEmpty())
                 resumeShellOutputPolling()
                 messagesLoading = false
             }
         }
         val dir = s?.locationDir ?: ""
         if (dir.isNotBlank()) ensureContext(dir)
+        // Opening a chat fires independent requests in parallel: session meta, transcript
+        // pages, usage, permissions and forms/inbox; total latency = the slowest one, not the sum.
         viewModelScope.launch {
-            try {
-                runCatching {
-                    val fresh = withContext(Dispatchers.IO) { api.getSession(id) }
-                    if (currentSessionId == id) {
-                        currentSession = fresh
-                        if (fresh.locationDir.isNotBlank()) ensureContext(fresh.locationDir)
-                        sessions = sessions.map { if (it.id == id) fresh else it }
-                        if (fresh.hasUnreadReply && !overviewOpen) markSessionViewed(id, fresh.idle)
+            supervisorScope {
+                launch {
+                    runCatching {
+                        val fresh = withContext(Dispatchers.IO) { api.getSession(id) }
+                        if (currentSessionId == id) {
+                            currentSession = fresh
+                            if (fresh.locationDir.isNotBlank()) ensureContext(fresh.locationDir)
+                            sessions = sessions.map { if (it.id == id) fresh else it }
+                            if (fresh.hasUnreadReply && !overviewOpen) markSessionViewed(id, fresh.idle)
+                        }
+                    }.onFailure { onNetworkError(it) }
+                }
+                launch {
+                    try {
+                        refreshMessagesInternal(id)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (currentSessionId == id) {
+                            messagesLoading = false
+                            chatError = e.message ?: "Не удалось загрузить сообщения"
+                        }
+                        onNetworkError(e)
                     }
                 }
-                refreshMessagesInternal(id)
-                loadUsageInternal(id)
-                val perms = withContext(Dispatchers.IO) { api.listPermissions(dir.ifBlank { null }) }
-                if (currentSessionId == id) permissions = perms.filter { it.sessionID == id }
-                refreshFormsAndInbox(id)
-            } catch (e: Exception) {
-                if (currentSessionId == id) {
-                    messagesLoading = false
-                    chatError = e.message ?: "Не удалось загрузить сообщения"
+                launch {
+                    runCatching { loadUsageInternal(id) }.onFailure { onNetworkError(it) }
                 }
-                onNetworkError(e)
+                launch {
+                    runCatching {
+                        val perms = withContext(Dispatchers.IO) { api.listPermissions(dir.ifBlank { null }) }
+                        if (currentSessionId == id) permissions = perms.filter { it.sessionID == id }
+                    }
+                }
+                launch { refreshFormsAndInbox(id) }
             }
         }
     }
@@ -3076,35 +3323,79 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return raw to next
     }
 
+    private fun readHistoryMeta(id: String): Pair<String?, Boolean>? {
+        val raw = cache.get("messages_meta:$id") ?: return null
+        return runCatching {
+            val o = JSONObject(raw)
+            val next = o.optString("next").takeIf { it.isNotBlank() && it != "null" }
+            next to o.optBoolean("hasMore", next != null)
+        }.getOrNull()
+    }
+
+    private fun writeHistoryMeta(id: String, next: String?, hasMore: Boolean) {
+        runCatching {
+            cache.put(
+                "messages_meta:$id",
+                JSONObject().put("next", next.orEmpty()).put("hasMore", hasMore && next != null).toString(),
+            )
+        }
+    }
+
+    private fun rawObjects(raw: String?): List<JSONObject> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+        }.getOrDefault(emptyList())
+    }
+
     private suspend fun refreshMessagesInternal(id: String) {
         val (raw, next) = fetchRecentMessages(id, startCursor = null, targetUserMessages = 10)
         if (currentSessionId != id) return
         val archived = isSessionArchivedForCache(id) || currentSession?.isArchived == true
-        val (parsed, cacheBytesNow) = withContext(Dispatchers.IO) {
-            val asc = raw.reversed()
-            val msgs = asc.map { parseMessage(it) }
-            val rawArr = JSONArray()
-            asc.forEach { rawArr.put(it) }
+        val page = withContext(Dispatchers.IO) {
+            val freshAsc = raw.reversed()
+            var finalAsc: List<JSONObject> = freshAsc
+            var finalNext = next
+            var finalHasMore = next != null
             if (archived) {
                 // Archived chats are loaded from the server only and never grow the cache again.
                 cache.remove("messages:$id")
+                cache.remove("messages_meta:$id")
             } else {
-                cache.put("messages:$id", rawArr.toString())
+                // Keep older pages already cached before the fresh recent window.
+                val cachedObjs = rawObjects(cache.get("messages:$id"))
+                val freshFirstId = freshAsc.firstOrNull()?.optString("id")
+                val idx = if (freshFirstId.isNullOrBlank()) -1 else cachedObjs.indexOfFirst { it.optString("id") == freshFirstId }
+                if (idx > 0) {
+                    finalAsc = cachedObjs.subList(0, idx) + freshAsc
+                    val meta = readHistoryMeta(id)
+                    if (meta != null) {
+                        finalNext = meta.first
+                        finalHasMore = meta.second && meta.first != null
+                    }
+                }
+                val arr = JSONArray()
+                finalAsc.forEach { arr.put(it) }
+                cache.put("messages:$id", arr.toString())
+                writeHistoryMeta(id, finalNext, finalHasMore)
             }
-            msgs to cache.approximateBytes()
+            val msgs = finalAsc.map { parseMessage(it) }
+            HistoryPage(msgs, finalNext, finalHasMore) to cache.approximateBytes()
         }
         if (currentSessionId != id) return
-        messages = parsed
-        reconcileShellMessages(id, parsed, currentSession?.locationDir.orEmpty())
+        val history = page.first
+        messages = history.messages
+        reconcileShellMessages(id, history.messages, currentSession?.locationDir.orEmpty())
         resumeShellOutputPolling()
         // Latest pages are requested newest-first, so older messages are behind cursor.next.
-        hasMoreOlder = next != null
-        olderCursor = next
+        hasMoreOlder = history.hasMore
+        olderCursor = history.next.takeIf { history.hasMore }
         messagesLoading = false
         chatError = null
         streamIndex.clear()
         clearPendingDeltas()
-        cacheBytes = cacheBytesNow
+        cacheBytes = page.second
     }
 
     fun loadOlder() {
@@ -3116,12 +3407,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val (raw, next) = fetchRecentMessages(id, startCursor = cursor, targetUserMessages = 10)
                 if (currentSessionId != id) return@launch
-                val older = withContext(Dispatchers.IO) { raw.reversed().map { parseMessage(it) } }
+                val currentMessages = messages
+                val knownIds = currentMessages.mapTo(HashSet()) { it.id }
+                val olderAsc = raw.reversed().filter { it.optString("id") !in knownIds }
+                val archived = isSessionArchivedForCache(id) || currentSession?.isArchived == true
+                val result = withContext(Dispatchers.IO) {
+                    val parsed = olderAsc.map { parseMessage(it) }
+                    if (!archived && olderAsc.isNotEmpty()) {
+                        val existingRaw = rawObjects(cache.get("messages:$id"))
+                        val existingIds = existingRaw.mapTo(HashSet()) { it.optString("id") }
+                        val arr = JSONArray()
+                        olderAsc.filter { it.optString("id") !in existingIds }.forEach { arr.put(it) }
+                        existingRaw.forEach { arr.put(it) }
+                        cache.put("messages:$id", arr.toString())
+                        writeHistoryMeta(id, next, next != null)
+                    } else if (!archived && olderAsc.isEmpty()) {
+                        writeHistoryMeta(id, next, next != null)
+                    }
+                    parsed to cache.approximateBytes()
+                }
                 if (currentSessionId != id) return@launch
-                messages = older + messages
+                if (result.first.isNotEmpty()) messages = result.first + messages
                 reconcileShellMessages(id, messages, currentSession?.locationDir.orEmpty())
                 olderCursor = next
                 hasMoreOlder = next != null
+                cacheBytes = result.second
             } catch (e: Exception) {
                 notice = e.message ?: "Не удалось загрузить историю"
             } finally {
@@ -3747,13 +4057,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val networkRemote: Boolean
         get() = LocalSites.isRemoteServer(settings.serverUrl)
 
-    private val imageCache = java.util.concurrent.ConcurrentHashMap<String, Bitmap>()
+    /** Byte-budget LRU: keeps recently viewed images warm without clearing all on overflow. */
+    private val imageCache = object : LruCache<String, Bitmap>(64 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    }
+    /** Failed image loads are remembered briefly so scrolling a row back does not retry the network. */
+    private val failedImages = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val imageHttp: okhttp3.OkHttpClient = okhttp3.OkHttpClient.Builder()
         .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
         .readTimeout(25, java.util.concurrent.TimeUnit.SECONDS)
         .build()
 
-    fun cachedImage(src: String): Bitmap? = imageCache[src]
+    private fun imageCacheKey(src: String, full: Boolean): String {
+        val prefix = if (full) "full|" else "preview|"
+        // Data URLs can be megabytes; hash them instead of copying the whole string into a key.
+        return if (src.length > 512) {
+            prefix + src.length + ":" + src.hashCode()
+        } else {
+            prefix + src
+        }
+    }
+
+    fun cachedImage(src: String, full: Boolean = false): Bitmap? = imageCache.get(imageCacheKey(src, full))
 
     private fun directHttpBytes(url: String): ByteArray {
         val req = okhttp3.Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 OCV2/2.0").build()
@@ -3768,8 +4093,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun loadImage(src: String, full: Boolean = false): Bitmap? {
         val s = src.trim()
         if (s.isEmpty()) return null
-        val key = (if (full) "full|" else "preview|") + s
-        imageCache[key]?.let { return it }
+        val key = imageCacheKey(s, full)
+        imageCache.get(key)?.let { return it }
+        val now = System.currentTimeMillis()
+        failedImages[key]?.let { until ->
+            if (now < until) return null
+            failedImages.remove(key)
+        }
         val remote = networkRemote
         val compressPreview = remote && !full
         val bmp = withContext(Dispatchers.IO) {
@@ -3820,8 +4150,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }.getOrNull()
         }
         if (bmp != null) {
-            if (imageCache.size > 48) imageCache.clear()
-            imageCache[key] = bmp
+            failedImages.remove(key)
+            imageCache.put(key, bmp)
+        } else {
+            failedImages[key] = now + 60_000L
         }
         return bmp
     }
@@ -3871,29 +4203,200 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         settings.reasoningMetric = normalized
     }
 
-    /** Saves the speech-to-text provider choice, keys and Google language in one step. */
-    fun saveVoiceSettings(provider: String, deepseekKey: String, googleKey: String, googleLanguage: String) {
+    private fun voiceModelsDir(): String? =
+        currentSession?.locationDir?.ifBlank { null } ?: settings.lastDirectory.ifBlank { null }
+
+    private fun voiceModelName(ref: ModelRef?, extra: List<ModelInfo>): String {
+        if (ref == null) return ""
+        val found = (extra + models).firstOrNull { it.modelID == ref.id && it.providerID == ref.providerID }
+        return found?.name ?: ref.id
+    }
+
+    private fun usableVoiceModels(list: List<ModelInfo>): List<ModelInfo> =
+        list.filter { it.enabled && it.status != "deprecated" }
+
+    private var voicePricesLoaded = false
+
+    private fun ensureVoicePrices() {
+        if (voicePricesLoaded) return
+        voicePricesLoaded = true
+        viewModelScope.launch {
+            val doc = api.fetchVoicePriceDoc() ?: return@launch
+            val parsed = pro.opencode.mobile.data.parseVoicePrices(doc)
+            if (parsed.isNotEmpty()) voicePrices = parsed
+        }
+    }
+
+    /** Loads transcription-capable models (GET /api/model?types=transcription) for the settings picker. */
+    fun loadTranscriptionModels() {
+        if (transcriptionModelsLoading) return
+        transcriptionModelsLoading = true
+        transcriptionModelsError = null
+        ensureVoicePrices()
+        viewModelScope.launch {
+            try {
+                val list = api.listModels(
+                    voiceModelsDir(),
+                    listOf(pro.opencode.mobile.data.VOICE_MODEL_TYPE_TRANSCRIPTION),
+                )
+                transcriptionModels = usableVoiceModels(list)
+                // Keep a previously picked model selectable even if the server no longer lists it.
+                pro.opencode.mobile.data.parseVoiceModelKey(voiceModel)?.let { ref ->
+                    if (transcriptionModels.none { it.modelID == ref.id && it.providerID == ref.providerID }) {
+                        transcriptionModels = transcriptionModels + ModelInfo(
+                            id = ref.id, modelID = ref.id, providerID = ref.providerID,
+                            providerName = ref.providerID, name = ref.id, variants = emptyList(),
+                            defaultVariant = null, enabled = true, status = "active",
+                            contextLimit = 0, inputLimit = 0, outputLimit = 0, costIn = 0.0, costOut = 0.0,
+                            inputModalities = listOf("audio"),
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                transcriptionModelsError = e.message ?: "Не удалось загрузить модели"
+            } finally {
+                transcriptionModelsLoading = false
+            }
+        }
+    }
+
+    /** Loads speech (TTS) models (GET /api/model?types=speech) for the settings picker. */
+    fun loadSpeechModels() {
+        if (speechModelsLoading) return
+        speechModelsLoading = true
+        speechModelsError = null
+        ensureVoicePrices()
+        viewModelScope.launch {
+            try {
+                val list = api.listModels(
+                    voiceModelsDir(),
+                    listOf(pro.opencode.mobile.data.VOICE_MODEL_TYPE_SPEECH),
+                )
+                speechModels = usableVoiceModels(list)
+                pro.opencode.mobile.data.parseVoiceModelKey(ttsModel)?.let { ref ->
+                    if (speechModels.none { it.modelID == ref.id && it.providerID == ref.providerID }) {
+                        speechModels = speechModels + ModelInfo(
+                            id = ref.id, modelID = ref.id, providerID = ref.providerID,
+                            providerName = ref.providerID, name = ref.id, variants = emptyList(),
+                            defaultVariant = null, enabled = true, status = "active",
+                            contextLimit = 0, inputLimit = 0, outputLimit = 0, costIn = 0.0, costOut = 0.0,
+                            inputModalities = emptyList(),
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                speechModelsError = e.message ?: "Не удалось загрузить модели"
+            } finally {
+                speechModelsLoading = false
+            }
+        }
+    }
+
+    /** Saved voice model or the first server-provided one; remembers an automatic pick. */
+    private suspend fun resolveServerVoiceModel(selected: ModelRef?, types: List<String>, isTts: Boolean): ModelRef? {
+        if (selected != null) return selected
+        val list = usableVoiceModels(runCatching { api.listModels(voiceModelsDir(), types) }.getOrDefault(emptyList()))
+        val picked = list.firstOrNull() ?: return null
+        val key = pro.opencode.mobile.data.voiceModelKey(picked.ref)
+        if (isTts) {
+            ttsModel = key
+            settings.ttsModel = key
+            speechModels = list
+        } else {
+            voiceModel = key
+            settings.voiceModel = key
+            transcriptionModels = list
+        }
+        return picked.ref
+    }
+
+    private fun supportedKieTtsModels(list: List<KieVoiceModel>): List<KieVoiceModel> =
+        list.filter { pro.opencode.mobile.data.isSupportedKieTtsModel(it.model) }
+
+    /** Loads KIE speech-to-text models from the KIE catalog for the API key being configured. */
+    fun loadKieTranscriptionModels(apiKey: String) {
+        val key = apiKey.trim()
+        if (key.isBlank() || kieTranscriptionModelsLoading) return
+        kieTranscriptionModelsLoading = true
+        kieTranscriptionModelsError = null
+        viewModelScope.launch {
+            try {
+                kieTranscriptionModels = api.listKieModels(key, "Speech to Text")
+            } catch (e: Exception) {
+                kieTranscriptionModelsError = e.message ?: "Не удалось загрузить модели KIE"
+            } finally {
+                kieTranscriptionModelsLoading = false
+            }
+        }
+    }
+
+    /** Loads KIE text-to-speech models from the KIE catalog, keeping models with plain-text input. */
+    fun loadKieSpeechModels(apiKey: String) {
+        val key = apiKey.trim()
+        if (key.isBlank() || kieSpeechModelsLoading) return
+        kieSpeechModelsLoading = true
+        kieSpeechModelsError = null
+        viewModelScope.launch {
+            try {
+                kieSpeechModels = supportedKieTtsModels(api.listKieModels(key, "Text to Speech"))
+            } catch (e: Exception) {
+                kieSpeechModelsError = e.message ?: "Не удалось загрузить модели KIE"
+            } finally {
+                kieSpeechModelsLoading = false
+            }
+        }
+    }
+
+    /** Saves the speech-to-text provider choice, models, keys and Google language in one step. */
+    fun saveVoiceSettings(
+        provider: String,
+        deepseekKey: String,
+        googleKey: String,
+        googleLanguage: String,
+        modelKey: String,
+        kieKey: String,
+        kieModel: String,
+    ) {
         val p = pro.opencode.mobile.data.VoiceProviders.normalize(provider)
         voiceProvider = p
         settings.voiceProvider = p
+        voiceModel = modelKey.trim()
+        settings.voiceModel = voiceModel
         deepseekApiKey = deepseekKey.trim()
         settings.deepseekApiKey = deepseekApiKey
         googleApiKey = googleKey.trim()
         settings.googleApiKey = googleApiKey
         googleSpeechLanguage = googleLanguage.trim().ifBlank { "ru-RU" }
         settings.googleSpeechLanguage = googleSpeechLanguage
+        kieApiKey = kieKey.trim()
+        settings.kieApiKey = kieApiKey
+        kieVoiceModel = kieModel.trim()
+        settings.kieVoiceModel = kieVoiceModel
     }
 
-    /** Saves the text-to-speech provider, DeepSeek voice and the shared DeepSeek API key. */
-    fun saveTtsSettings(provider: String, voice: String, deepseekKey: String) {
+    /** Saves the text-to-speech provider, models, DeepSeek voice and shared provider keys. */
+    fun saveTtsSettings(
+        provider: String,
+        voice: String,
+        deepseekKey: String,
+        modelKey: String,
+        kieKey: String,
+        kieModel: String,
+    ) {
         val p = pro.opencode.mobile.data.TtsProviders.normalize(provider)
         ttsProvider = p
         settings.ttsProvider = p
         val v = pro.opencode.mobile.data.DeepSeekTtsVoices.normalize(voice)
         ttsVoice = v
         settings.ttsVoice = v
+        ttsModel = modelKey.trim()
+        settings.ttsModel = ttsModel
         deepseekApiKey = deepseekKey.trim()
         settings.deepseekApiKey = deepseekApiKey
+        kieApiKey = kieKey.trim()
+        settings.kieApiKey = kieApiKey
+        kieTtsModel = kieModel.trim()
+        settings.kieTtsModel = kieTtsModel
     }
 
     fun clearCache() {
@@ -3912,31 +4415,63 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // Helpers for UI
     // =======================================================================
 
+    private var modelIndexSource: List<ModelInfo>? = null
+    private var modelIndexByKey: Map<String, ModelInfo> = emptyMap()
+    private var modelIndexById: Map<String, ModelInfo> = emptyMap()
+    private var agentIndexSource: List<AgentInfo>? = null
+    private var agentIndexById: Map<String, AgentInfo> = emptyMap()
+    private var projectIndexSource: List<ProjectInfo>? = null
+    private var projectIndexById: Map<String, ProjectInfo> = emptyMap()
+
+    private fun modelInfoLookup(ref: ModelRef): ModelInfo? {
+        val list = models
+        if (list !== modelIndexSource) {
+            modelIndexSource = list
+            val byKey = HashMap<String, ModelInfo>(list.size * 2)
+            val byId = HashMap<String, ModelInfo>(list.size * 2)
+            for (m in list) {
+                byKey["${m.providerID}/${m.modelID}"] = m
+                byId.putIfAbsent(m.modelID, m)
+            }
+            modelIndexByKey = byKey
+            modelIndexById = byId
+        }
+        return modelIndexByKey["${ref.providerID}/${ref.id}"] ?: modelIndexById[ref.id]
+    }
+
     fun modelName(ref: ModelRef?): String {
         if (ref == null) return "Модель не выбрана"
-        val info = models.firstOrNull { it.modelID == ref.id && it.providerID == ref.providerID }
-            ?: models.firstOrNull { it.modelID == ref.id }
-        return info?.name ?: ref.id
+        return modelInfoLookup(ref)?.name ?: ref.id
     }
 
     fun modelProvider(ref: ModelRef?): String {
         if (ref == null) return ""
-        val info = models.firstOrNull { it.modelID == ref.id && it.providerID == ref.providerID }
-        return info?.providerName ?: ref.providerID
+        return modelInfoLookup(ref)?.providerName ?: ref.providerID
     }
 
     fun modelInfo(ref: ModelRef?): ModelInfo? {
         if (ref == null) return null
-        return models.firstOrNull { it.modelID == ref.id && it.providerID == ref.providerID }
-            ?: models.firstOrNull { it.modelID == ref.id }
+        return modelInfoLookup(ref)
     }
 
     fun agentName(id: String?): String {
         if (id == null) return "Агент"
-        return agents.firstOrNull { it.id == id }?.name ?: id
+        val list = agents
+        if (list !== agentIndexSource) {
+            agentIndexSource = list
+            agentIndexById = list.associateBy { it.id }
+        }
+        return agentIndexById[id]?.name ?: id
     }
 
-    fun projectFor(session: SessionInfo): ProjectInfo? = projects.firstOrNull { it.id == session.projectID }
+    fun projectFor(session: SessionInfo): ProjectInfo? {
+        val list = projects
+        if (list !== projectIndexSource) {
+            projectIndexSource = list
+            projectIndexById = list.associateBy { it.id }
+        }
+        return projectIndexById[session.projectID]
+    }
 
     fun projectNameFor(session: SessionInfo): String {
         projectFor(session)?.name?.let { return it }
@@ -4368,7 +4903,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         pendingDeltaBuffers.getOrPut(key) { StringBuilder() }.append(delta)
         if (deltaFlushJob?.isActive != true) {
             deltaFlushJob = viewModelScope.launch {
-                delay(33L)
+                delay(50L)
                 deltaFlushJob = null
                 flushPendingDeltas()
             }

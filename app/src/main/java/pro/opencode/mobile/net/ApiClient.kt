@@ -33,6 +33,11 @@ import pro.opencode.mobile.data.FsEntry
 import pro.opencode.mobile.data.FsFile
 import pro.opencode.mobile.data.InboxItem
 import pro.opencode.mobile.data.IntegrationInfo
+import pro.opencode.mobile.data.KieTaskInfo
+import pro.opencode.mobile.data.KieVoiceModel
+import pro.opencode.mobile.data.kieSpeechInput
+import pro.opencode.mobile.data.parseKieModels
+import pro.opencode.mobile.data.parseKieTask
 import pro.opencode.mobile.data.McpServer
 import pro.opencode.mobile.data.BlobInfo
 import pro.opencode.mobile.data.ProviderInfo
@@ -112,6 +117,12 @@ class ApiClient(
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(150, TimeUnit.SECONDS)
         .writeTimeout(150, TimeUnit.SECONDS)
+        .build()
+
+    /** Client for public documentation (model price reference). */
+    private val publicDocsClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
         .build()
 
     val baseUrl: String get() = baseUrlProvider().trim().trimEnd('/')
@@ -203,18 +214,24 @@ class ApiClient(
         return map
     }
 
-    suspend fun listModels(dir: String?): List<ModelInfo> {
-        val providers = runCatching { listProviders() }.getOrDefault(emptyMap())
-        val o = JSONObject(get("/api/model", loc(dir)))
+    /** Lists models for the location; [types] such as "transcription" or "speech" selects non-chat models. */
+    suspend fun listModels(
+        dir: String?,
+        types: List<String> = emptyList(),
+        providers: Map<String, String>? = null,
+    ): List<ModelInfo> {
+        val providerNames = providers ?: runCatching { listProviders() }.getOrDefault(emptyMap())
+        val query = loc(dir) + types.map { "types" to it }
+        val o = JSONObject(get("/api/model", query))
         val arr = o.optJSONArray("data") ?: JSONArray()
-        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let { m -> ModelInfo.parse(m, providers) } }
+        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let { m -> ModelInfo.parse(m, providerNames) } }
     }
 
-    suspend fun getDefaultModel(dir: String?): ModelInfo? {
-        val providers = runCatching { listProviders() }.getOrDefault(emptyMap())
+    suspend fun getDefaultModel(dir: String?, providers: Map<String, String>? = null): ModelInfo? {
+        val providerNames = providers ?: runCatching { listProviders() }.getOrDefault(emptyMap())
         val o = JSONObject(get("/api/model/default", loc(dir)))
         val data = o.optJSONObject("data") ?: return null
-        return ModelInfo.parse(data, providers)
+        return ModelInfo.parse(data, providerNames)
     }
 
     suspend fun listAgents(dir: String?): List<AgentInfo> {
@@ -405,6 +422,16 @@ class ApiClient(
         )
     }
 
+    /** Public OpenCode Console model reference with voice prices absent from /api/model. */
+    suspend fun fetchVoicePriceDoc(): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder().url("https://opencode.ai/docs/console/models.md").get().build()
+            publicDocsClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) null else resp.body?.string()
+            }
+        }.getOrNull()
+    }
+
     /** Stateless text generation with the server's default model (used for auto session titles). */
     suspend fun generateText(prompt: String): String {
         val o = JSONObject(send("POST", "/api/experimental/generate/text", emptyList(), JSONObject().put("prompt", prompt)))
@@ -562,6 +589,168 @@ class ApiClient(
                 bytes
             }
         }
+    }
+
+    // ---- KIE AI (api.kie.ai) ------------------------------------------------
+
+    private fun kieErrorMessage(code: Int, raw: String): String {
+        val msg = runCatching { JSONObject(raw).optString("msg") }.getOrNull().orEmpty()
+            .ifBlank { errorMessageOf(raw) }
+            .take(240)
+        return when (code) {
+            401, 403 -> "Неверный API-ключ KIE"
+            402 -> "Недостаточно кредитов на счёте KIE"
+            422 -> msg.ifBlank { "KIE не принял параметры запроса" }
+            429 -> "Слишком много запросов к KIE, повторите позже"
+            433 -> "Превышен лимит суб-ключа KIE"
+            455 -> "KIE временно недоступен, повторите позже"
+            else -> msg.ifBlank { "Ошибка KIE (код $code)" }
+        }
+    }
+
+    private suspend fun kieRequest(url: HttpUrl, method: String, apiKey: String, body: JSONObject? = null): String =
+        withContext(Dispatchers.IO) {
+            if (apiKey.isBlank()) throw ApiException(401, "Не указан API-ключ KIE")
+            val builder = Request.Builder().url(url).header("Authorization", "Bearer ${apiKey.trim()}")
+            if (method == "POST") {
+                builder.post((body?.toString() ?: "{}").toRequestBody(jsonType))
+            } else {
+                builder.get()
+            }
+            voiceClient.newCall(builder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) throw ApiException(resp.code, kieErrorMessage(resp.code, raw))
+                raw
+            }
+        }
+
+    private fun kieChecked(raw: String): JSONObject {
+        val o = runCatching { JSONObject(raw) }.getOrNull()
+            ?: throw ApiException(502, "KIE вернул неожиданный ответ")
+        val code = o.optInt("code", 200)
+        if (code != 200) throw ApiException(code, kieErrorMessage(code, raw))
+        return o
+    }
+
+    /** KIE catalog filtered by task type, e.g. "Speech to Text" or "Text to Speech". */
+    suspend fun listKieModels(apiKey: String, taskType: String): List<KieVoiceModel> {
+        val base = "https://api.kie.ai/api/v1/models".toHttpUrlOrNull()
+            ?: throw ApiException(0, "Некорректный адрес KIE")
+        val url = base.newBuilder().addQueryParameter("taskType", taskType).build()
+        val raw = kieRequest(url, "GET", apiKey)
+        kieChecked(raw)
+        return parseKieModels(raw)
+    }
+
+    /** KIE temporary file upload (base64 JSON); returns a public download URL. */
+    private suspend fun uploadKieFile(
+        apiKey: String,
+        bytes: ByteArray,
+        mime: String,
+        fileName: String,
+        uploadPath: String,
+    ): String {
+        if (bytes.isEmpty()) throw ApiException(400, "Пустой файл для KIE")
+        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        val body = JSONObject()
+            .put("base64Data", "data:$mime;base64,$b64")
+            .put("uploadPath", uploadPath)
+            .put("fileName", fileName)
+        val url = "https://kieai.redpandaai.co/api/file-base64-upload".toHttpUrlOrNull()
+            ?: throw ApiException(0, "Некорректный адрес загрузки KIE")
+        val raw = kieRequest(url, "POST", apiKey, body)
+        val o = runCatching { JSONObject(raw) }.getOrNull()
+            ?: throw ApiException(502, "KIE не принял файл")
+        val code = o.optInt("code", 200)
+        if (o.optBoolean("success", true).not() || code != 200) {
+            throw ApiException(code, kieErrorMessage(code, raw))
+        }
+        val downloadUrl = o.optJSONObject("data")?.optString("downloadUrl").orEmpty()
+        if (downloadUrl.isBlank()) throw ApiException(502, "KIE не вернул ссылку на загруженный файл")
+        return downloadUrl
+    }
+
+    private suspend fun createKieTask(apiKey: String, model: String, input: JSONObject): String {
+        val url = "https://api.kie.ai/api/v1/jobs/createTask".toHttpUrlOrNull()
+            ?: throw ApiException(0, "Некорректный адрес KIE")
+        val body = JSONObject().put("model", model).put("input", input)
+        val raw = kieRequest(url, "POST", apiKey, body)
+        val o = kieChecked(raw)
+        val taskId = o.optJSONObject("data")?.optString("taskId").orEmpty()
+        if (taskId.isBlank()) throw ApiException(502, "KIE не вернул taskId")
+        return taskId
+    }
+
+    private suspend fun getKieTask(apiKey: String, taskId: String): KieTaskInfo {
+        val base = "https://api.kie.ai/api/v1/jobs/recordInfo".toHttpUrlOrNull()
+            ?: throw ApiException(0, "Некорректный адрес KIE")
+        val url = base.newBuilder().addQueryParameter("taskId", taskId).build()
+        val raw = kieRequest(url, "GET", apiKey)
+        val o = kieChecked(raw)
+        val data = o.optJSONObject("data")
+            ?: throw ApiException(502, "KIE вернул пустой статус задачи")
+        return parseKieTask(data)
+    }
+
+    private suspend fun waitKieTask(apiKey: String, taskId: String, timeoutMs: Long): KieTaskInfo {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            val info = getKieTask(apiKey, taskId)
+            when (info.state.lowercase()) {
+                "success" -> return info
+                "fail" -> throw ApiException(
+                    502,
+                    "KIE: " + info.failMsg.ifBlank { info.failCode.ifBlank { "задача завершилась ошибкой" } },
+                )
+            }
+            if (System.currentTimeMillis() >= deadline) throw ApiException(504, "KIE не ответил вовремя")
+            delay(2_000)
+        }
+    }
+
+    private suspend fun downloadKieResult(url: String): ByteArray = withContext(Dispatchers.IO) {
+        val u = url.toHttpUrlOrNull() ?: throw ApiException(502, "Некорректная ссылка на результат KIE")
+        val req = Request.Builder().url(u).get().build()
+        voiceClient.newCall(req).execute().use { resp ->
+            val bytes = resp.body?.bytes() ?: ByteArray(0)
+            if (!resp.isSuccessful) {
+                throw ApiException(resp.code, "Не удалось скачать результат KIE (HTTP ${resp.code})")
+            }
+            bytes
+        }
+    }
+
+    /**
+     * KIE speech-to-text: uploads the recording to the temporary file service, creates a
+     * task for [model] (e.g. nvidia/nemotron-3-5-transcribe) and polls until the transcript is ready.
+     */
+    suspend fun transcribeKie(apiKey: String, model: String, wav: ByteArray): String {
+        if (apiKey.isBlank()) throw ApiException(401, "Не указан API-ключ KIE")
+        val audioUrl = uploadKieFile(apiKey, wav, "audio/wav", "voice.wav", "audio/user-uploads")
+        val taskId = createKieTask(
+            apiKey,
+            model,
+            JSONObject().put("audio_url", audioUrl),
+        )
+        val info = waitKieTask(apiKey, taskId, 180_000)
+        if (info.text.isNotBlank()) return info.text
+        throw ApiException(502, "KIE не вернул текст распознавания")
+    }
+
+    /**
+     * KIE text-to-speech: creates a task for [model], polls it and downloads the audio bytes.
+     * Supports ElevenLabs (single voice/dialogue) and Gemini TTS models.
+     */
+    suspend fun synthesizeKie(apiKey: String, model: String, text: String, voice: String? = null): ByteArray {
+        if (apiKey.isBlank()) throw ApiException(401, "Не указан API-ключ KIE")
+        val bodyText = text.trim()
+        if (bodyText.isEmpty()) throw ApiException(400, "Пустой текст для озвучки")
+        val taskId = createKieTask(apiKey, model, kieSpeechInput(model, bodyText, voice))
+        val info = waitKieTask(apiKey, taskId, 240_000)
+        val audioUrl = info.urls.firstOrNull() ?: throw ApiException(502, "KIE не вернул аудио")
+        val bytes = downloadKieResult(audioUrl)
+        if (bytes.isEmpty()) throw ApiException(502, "KIE вернул пустое аудио")
+        return bytes
     }
 
     /**

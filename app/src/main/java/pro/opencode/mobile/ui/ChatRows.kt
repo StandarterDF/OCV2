@@ -13,11 +13,15 @@ import pro.opencode.mobile.data.UiMessage
  * a single "Tools N · Thoughts M" line (like the official app), leaving only the
  * final answer text visible. Tapping the line expands the whole activity log of the turn.
  */
+@androidx.compose.runtime.Immutable
 sealed interface ChatRow {
     val key: String
 
     data class UserRow(override val key: String, val msg: UiMessage) : ChatRow
-    data class AssistantTurn(override val key: String, val messages: List<UiMessage>) : ChatRow
+    class AssistantTurn(override val key: String, val messages: List<UiMessage>) : ChatRow {
+        /** Render-time derived data cached on this row instance and reused when it scrolls back. */
+        internal val runtime: AssistantTurnRuntime = AssistantTurnRuntime()
+    }
     data class SubagentResultRow(override val key: String, val msg: UiMessage) : ChatRow
     data class ShellResultRow(override val key: String, val msg: UiMessage) : ChatRow
     data class OtherRow(override val key: String, val msg: UiMessage) : ChatRow
@@ -146,6 +150,156 @@ fun backgroundResultPreview(body: String): String {
     return first.replace("**", "").replace("`", "").trim().take(160)
 }
 
+/**
+ * Incremental row builder for LazyColumn: reuses the same ChatRow instances for turns whose
+ * messages did not change (historical rows are immutable once finished). Reusing instances
+ * lets Compose skip their item composables while another turn streams or the list recomposes.
+ */
+class ChatRowsCache {
+    private var lastMessages: List<UiMessage> = emptyList()
+    private var lastRows: List<ChatRow> = emptyList()
+    private val byKey = HashMap<String, ChatRow>()
+    private var lastTodoSize = -1
+    private var lastTodoMessage: UiMessage? = null
+    private var lastTodos: List<pro.opencode.mobile.data.TodoItem> = emptyList()
+
+    fun todos(messages: List<UiMessage>): List<pro.opencode.mobile.data.TodoItem> {
+        val last = messages.lastOrNull()
+        if (messages.size == lastTodoSize && last === lastTodoMessage) return lastTodos
+        val fresh = pro.opencode.mobile.data.extractTodos(messages)
+        lastTodoSize = messages.size
+        lastTodoMessage = last
+        lastTodos = fresh
+        return fresh
+    }
+
+    fun build(messages: List<UiMessage>): List<ChatRow> {
+        if (messages === lastMessages) return lastRows
+        if (messages.isEmpty()) {
+            lastMessages = messages
+            lastRows = emptyList()
+            byKey.clear()
+            return lastRows
+        }
+        // Fast path 1: only the last message changed (streaming delta).
+        if (lastMessages.isNotEmpty() && messages.size == lastMessages.size &&
+            sameRefs(messages, 0, lastMessages, 0, messages.size - 1)
+        ) {
+            val lastNew = messages.last()
+            val lastOld = lastMessages.last()
+            val oldLastRow = lastRows.lastOrNull()
+            if (lastNew !== lastOld && lastNew.type == lastOld.type && oldLastRow != null) {
+                val newRow = when {
+                    lastNew.type == "assistant" && oldLastRow is ChatRow.AssistantTurn -> {
+                        val turn = ArrayList<UiMessage>(oldLastRow.messages.size + 1)
+                        turn.addAll(oldLastRow.messages.dropLast(1))
+                        turn.add(lastNew)
+                        ChatRow.AssistantTurn(oldLastRow.key, turn)
+                    }
+                    lastNew.type != "assistant" -> buildChatRows(listOf(lastNew)).firstOrNull()
+                    else -> buildChatRows(listOf(lastNew)).firstOrNull()
+                }
+                if (newRow != null) {
+                    val out = ArrayList<ChatRow>(lastRows.size)
+                    out.addAll(lastRows.subList(0, lastRows.size - 1))
+                    out.add(newRow)
+                    return commit(messages, out)
+                }
+            }
+        }
+        // Fast path 2: one message appended (new step / sent message).
+        if (lastMessages.isNotEmpty() && messages.size == lastMessages.size + 1 &&
+            sameRefs(messages, 0, lastMessages, 0, lastMessages.size)
+        ) {
+            val lastNew = messages.last()
+            val oldLastRow = lastRows.lastOrNull()
+            val extendTurn = lastNew.type == "assistant" && oldLastRow is ChatRow.AssistantTurn
+            val newRow = if (extendTurn) {
+                val oldTurn = oldLastRow as ChatRow.AssistantTurn
+                val turn = ArrayList<UiMessage>(oldTurn.messages.size + 1)
+                turn.addAll(oldTurn.messages)
+                turn.add(lastNew)
+                ChatRow.AssistantTurn(oldTurn.key, turn)
+            } else {
+                buildChatRows(listOf(lastNew)).firstOrNull()
+            }
+            if (newRow != null) {
+                val out = ArrayList<ChatRow>(lastRows.size + 1)
+                if (extendTurn) {
+                    out.addAll(lastRows.subList(0, lastRows.size - 1))
+                    out.add(newRow)
+                } else {
+                    out.addAll(lastRows)
+                    out.add(newRow)
+                }
+                return commit(messages, out)
+            }
+        }
+        // Fast path 3: older history prepended.
+        if (lastMessages.isNotEmpty() && messages.size > lastMessages.size) {
+            val offset = messages.size - lastMessages.size
+            if (sameRefs(messages, offset, lastMessages, 0, lastMessages.size)) {
+                val olderRows = buildChatRows(messages.subList(0, offset))
+                val out = ArrayList<ChatRow>(olderRows.size + lastRows.size)
+                val olderLast = olderRows.lastOrNull()
+                val oldFirst = lastRows.firstOrNull()
+                if (olderLast is ChatRow.AssistantTurn && oldFirst is ChatRow.AssistantTurn) {
+                    out.addAll(olderRows.subList(0, olderRows.size - 1))
+                    val merged = ArrayList<UiMessage>(olderLast.messages.size + oldFirst.messages.size)
+                    merged.addAll(olderLast.messages)
+                    merged.addAll(oldFirst.messages)
+                    out.add(ChatRow.AssistantTurn(olderLast.key, merged))
+                    out.addAll(lastRows.subList(1, lastRows.size))
+                } else {
+                    out.addAll(olderRows)
+                    out.addAll(lastRows)
+                }
+                return commit(messages, out)
+            }
+        }
+        // Fallback: rebuild rows and reuse unchanged row instances by key.
+        val fresh = buildChatRows(messages)
+        val out = ArrayList<ChatRow>(fresh.size)
+        for (row in fresh) {
+            val old = byKey[row.key]
+            val reused = when {
+                row is ChatRow.AssistantTurn && old is ChatRow.AssistantTurn ->
+                    if (sameMessageRefs(row.messages, old.messages)) old else row
+                row is ChatRow.UserRow && old is ChatRow.UserRow ->
+                    if (row.msg === old.msg) old else row
+                row is ChatRow.SubagentResultRow && old is ChatRow.SubagentResultRow ->
+                    if (row.msg === old.msg) old else row
+                row is ChatRow.ShellResultRow && old is ChatRow.ShellResultRow ->
+                    if (row.msg === old.msg) old else row
+                row is ChatRow.OtherRow && old is ChatRow.OtherRow ->
+                    if (row.msg === old.msg) old else row
+                else -> row
+            }
+            out.add(reused)
+        }
+        return commit(messages, out)
+    }
+
+    private fun commit(messages: List<UiMessage>, rows: List<ChatRow>): List<ChatRow> {
+        lastMessages = messages
+        lastRows = rows
+        byKey.clear()
+        rows.forEach { byKey[it.key] = it }
+        return rows
+    }
+
+    private fun sameRefs(a: List<UiMessage>, ai: Int, b: List<UiMessage>, bi: Int, count: Int): Boolean {
+        for (k in 0 until count) if (a[ai + k] !== b[bi + k]) return false
+        return true
+    }
+
+    private fun sameMessageRefs(a: List<UiMessage>, b: List<UiMessage>): Boolean {
+        if (a.size != b.size) return false
+        for (i in a.indices) if (a[i] !== b[i]) return false
+        return true
+    }
+}
+
 fun buildChatRows(messages: List<UiMessage>): List<ChatRow> {
     val rows = ArrayList<ChatRow>()
     val turn = ArrayList<UiMessage>()
@@ -153,6 +307,7 @@ fun buildChatRows(messages: List<UiMessage>): List<ChatRow> {
     fun flush() {
         if (turn.isNotEmpty()) {
             rows.add(ChatRow.AssistantTurn("turn_" + turn.first().id, turn.toList()))
+
             turn.clear()
         }
     }

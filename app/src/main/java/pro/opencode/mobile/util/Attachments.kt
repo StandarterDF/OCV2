@@ -110,3 +110,39 @@ fun decodeBase64Image(data: String?, maxSide: Int? = null): Bitmap? {
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
     }.getOrNull()
 }
+
+// Chat rows are disposed when scrolled out of LazyColumn; re-decoding the same attachment on
+// every scroll back into view made photo-heavy chats stutter. Keep decoded bitmaps within a
+// byte budget instead of a tiny fixed entry count.
+private const val DECODED_IMAGE_CACHE_BYTES = 40 * 1024 * 1024
+private val decodedImageCache = object : LinkedHashMap<String, Bitmap>(16, 0.75f, true) {
+    var totalBytes = 0
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean {
+        if (totalBytes <= DECODED_IMAGE_CACHE_BYTES) return false
+        totalBytes -= eldest?.value?.byteCount ?: 0
+        return true
+    }
+}
+private val decodedImageLock = Any()
+
+private fun decodedImageKey(data: String, maxSide: Int?): String =
+    "${maxSide ?: "full"}|${data.length}|${data.hashCode()}"
+
+fun cachedBase64Image(data: String?, maxSide: Int? = null): Bitmap? {
+    if (data.isNullOrBlank()) return null
+    val key = decodedImageKey(data, maxSide)
+    return synchronized(decodedImageLock) { decodedImageCache[key] }
+}
+
+fun decodeBase64ImageCached(data: String?, maxSide: Int? = null): Bitmap? {
+    if (data.isNullOrBlank()) return null
+    val key = decodedImageKey(data, maxSide)
+    synchronized(decodedImageLock) { decodedImageCache[key] }?.let { return it }
+    val bmp = decodeBase64Image(data, maxSide) ?: return null
+    synchronized(decodedImageLock) {
+        decodedImageCache.remove(key)?.let { decodedImageCache.totalBytes -= it.byteCount }
+        decodedImageCache[key] = bmp
+        decodedImageCache.totalBytes += bmp.byteCount
+    }
+    return bmp
+}

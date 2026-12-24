@@ -507,7 +507,15 @@ fun SettingsScreen(vm: AppViewModel) {
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("Распознавание речи", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
-                                Text("Провайдер: ${vm.voiceProviderLabel}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    "Провайдер: ${vm.voiceProviderLabel}" + when {
+                                        vm.voiceProvider == pro.opencode.mobile.data.VoiceProviders.OPENCODE && vm.voiceModelLabel.isNotBlank() -> " · ${vm.voiceModelLabel}"
+                                        vm.voiceProvider == pro.opencode.mobile.data.VoiceProviders.KIE && vm.kieVoiceModelLabel.isNotBlank() -> " · ${vm.kieVoiceModelLabel}"
+                                        else -> ""
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                             Icon(Icons.Rounded.ChevronRight, contentDescription = "Выбрать провайдера", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
                         }
@@ -521,7 +529,12 @@ fun SettingsScreen(vm: AppViewModel) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("Озвучка ответов", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
                                 Text(
-                                    "Провайдер: ${vm.ttsProviderLabel}" + if (vm.ttsProvider == pro.opencode.mobile.data.TtsProviders.DEEPSEEK) " · ${vm.ttsVoiceLabel}" else "",
+                                    "Провайдер: ${vm.ttsProviderLabel}" + when {
+                                        vm.ttsProvider == pro.opencode.mobile.data.TtsProviders.DEEPSEEK -> " · ${vm.ttsVoiceLabel}"
+                                        vm.ttsProvider == pro.opencode.mobile.data.TtsProviders.OPENCODE && vm.ttsModelLabel.isNotBlank() -> " · ${vm.ttsModelLabel}"
+                                        vm.ttsProvider == pro.opencode.mobile.data.TtsProviders.KIE -> " · ${vm.kieTtsModelLabel}"
+                                        else -> ""
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )

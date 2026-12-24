@@ -547,7 +547,12 @@ private fun SubagentMessageRow(m: UiMessage, agent: String, onLink: (String) -> 
             }
             m.content.forEach { p ->
                 when (p) {
-                    is ContentPart.Text -> if (p.text.isNotBlank()) MarkdownText(text = p.text, onLink = onLink)
+                    is ContentPart.Text -> if (p.text.isNotBlank()) MarkdownText(
+                        text = p.text,
+                        onLink = onLink,
+                        streaming = p.streaming,
+                        cacheScope = "subagent",
+                    )
                     is ContentPart.Tool -> ToolLogRow(p)
                     is ContentPart.Reasoning -> Unit
                 }

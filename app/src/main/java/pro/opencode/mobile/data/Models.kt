@@ -76,6 +76,7 @@ data class ModelInfo(
     val costCacheRead: Double = 0.0,
     val costCacheWrite: Double = 0.0,
     val inputModalities: List<String>,
+    val type: String = "chat",
 ) {
     val ref: ModelRef get() = ModelRef(modelID, providerID)
     val key: String get() = "$providerID/$modelID"
@@ -108,6 +109,7 @@ data class ModelInfo(
                 costCacheRead = cost?.obj("cache")?.doubleOr("read") ?: 0.0,
                 costCacheWrite = cost?.obj("cache")?.doubleOr("write") ?: 0.0,
                 inputModalities = inputs,
+                type = o.strOr("type", "chat"),
             )
         }
     }
@@ -463,6 +465,7 @@ data class AttachmentInfo(
     val uri: String?,
 )
 
+@Immutable
 data class TodoItem(val content: String, val status: String, val priority: String? = null) {
     val isDone: Boolean get() = status == "completed"
     val isActive: Boolean get() = status == "in_progress" || status == "in-progress" || status == "active"
@@ -503,6 +506,7 @@ data class RunningShell(
     val cwd: String = "",
 )
 
+@Immutable
 data class UiMessage(
     val id: String,
     val type: String, // user | assistant | system | synthetic | shell | compaction | skill | agent-switched | model-switched | location-switched | idle | error
@@ -740,6 +744,16 @@ fun formatCost(cost: Double): String = when {
     cost <= 0.0 -> "—"
     cost < 0.01 -> String.format(Locale.US, "$%.4f", cost)
     else -> String.format(Locale.US, "$%.2f", cost)
+}
+
+/** Model price line for pickers: input/output USD per 1M tokens, or a note when the server reports none. */
+fun formatModelPrice(model: ModelInfo): String {
+    val hasIn = model.costIn > 0.0
+    val hasOut = model.costOut > 0.0
+    if (!hasIn && !hasOut) return "цена не указана"
+    val input = if (hasIn) formatCost(model.costIn) else "—"
+    val output = if (hasOut) formatCost(model.costOut) else "—"
+    return "вход $input · выход $output за 1M"
 }
 
 /**

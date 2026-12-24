@@ -43,6 +43,7 @@ import pro.opencode.mobile.data.toJson
 import pro.opencode.mobile.data.isTodoToolName
 import pro.opencode.mobile.data.parseTodoItems
 import pro.opencode.mobile.ui.ChatRow
+import pro.opencode.mobile.ui.ChatRowsCache
 import pro.opencode.mobile.ui.ComposerSuggestion
 import pro.opencode.mobile.ui.ComposerTokenKind
 import pro.opencode.mobile.ui.agentColor
@@ -73,6 +74,7 @@ import pro.opencode.mobile.data.sessionTreeHasActive
 import pro.opencode.mobile.data.sessionTreeRoot
 import pro.opencode.mobile.data.extractTodos
 import pro.opencode.mobile.data.formatCost
+import pro.opencode.mobile.data.formatModelPrice
 import pro.opencode.mobile.data.formatRate
 import pro.opencode.mobile.data.globMatches
 import pro.opencode.mobile.data.parsePlugins
@@ -110,6 +112,7 @@ import pro.opencode.mobile.ui.formatShortRelativeTime
 import pro.opencode.mobile.ui.formatRelativeTime
 import pro.opencode.mobile.ui.formatTokens
 import pro.opencode.mobile.ui.parseMarkdown
+import pro.opencode.mobile.ui.parseMarkdownCached
 import pro.opencode.mobile.ui.StreamingMarkdownParser
 
 class CoreTest {
@@ -151,6 +154,18 @@ class CoreTest {
         val visible = visibleModels(listOf(a, b), setOf("p1/a"))
         assertEquals(listOf("p2/b"), visible.map { it.key })
         assertEquals(2, visibleModels(listOf(a, b), emptySet()).size)
+    }
+
+    @Test
+    fun modelPriceLineShowsInputOutputOrUnspecified() {
+        val paid = ModelInfo.parse(
+            JSONObject("""{"id":"m","providerID":"p","name":"M","cost":[{"input":1.25,"output":7.5}]}"""),
+        )
+        assertEquals("вход $1.25 · выход $7.50 за 1M", formatModelPrice(paid))
+        val free = ModelInfo.parse(
+            JSONObject("""{"id":"f","providerID":"p","name":"F","cost":[{"input":0,"output":0}]}"""),
+        )
+        assertEquals("цена не указана", formatModelPrice(free))
     }
 
     @Test
@@ -398,6 +413,34 @@ class CoreTest {
     }
 
     @Test
+    fun chatRowsCacheMatchesFullBuildForStreamingAppendAndPrepend() {
+        val u1 = UiMessage(id = "u1", type = "user", created = 1, text = "q1")
+        val a1 = UiMessage(
+            id = "a1", type = "assistant", created = 2,
+            content = listOf(ContentPart.Text("a")),
+        )
+        val a2 = UiMessage(
+            id = "a2", type = "assistant", created = 3,
+            content = listOf(ContentPart.Text("b")),
+        )
+        val cache = ChatRowsCache()
+        fun keys(msgs: List<UiMessage>, expected: List<ChatRow>): List<String> {
+            val actual = cache.build(msgs)
+            assertEquals(expected.map { it.key }, actual.map { it.key })
+            assertEquals(expected.map { it::class }, actual.map { it::class })
+            return actual.map { it.key }
+        }
+        val base = listOf(u1, a1)
+        keys(base, buildChatRows(base))
+        val appended = listOf(u1, a1, a2)
+        keys(appended, buildChatRows(appended))
+        val changedTail = listOf(u1, a1.copy(content = listOf(ContentPart.Text("a2"))))
+        keys(changedTail, buildChatRows(changedTail))
+        val older = listOf(UiMessage(id = "u0", type = "user", created = 0, text = "old")) + changedTail
+        keys(older, buildChatRows(older))
+    }
+
+    @Test
     fun streamingMarkdownParserMatchesFullParseOnEveryDelta() {
         val md = "Заголовок\n\nАбзац с **жирным** и `кодом`.\n\n```kotlin\nline1\n\nline2\n```\n\n" +
             "- пункт 1\n- пункт 2\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n" +
@@ -411,6 +454,19 @@ class CoreTest {
         // A rewritten source must reset the cache rather than reuse stale blocks.
         val replaced = "Новый текст\n\nвторая строка"
         assertEquals(parseMarkdown(replaced), parser.parse(replaced))
+
+        // Streaming snapshot: completed blocks are parsed, the unfinished tail stays plain.
+        val stream = StreamingMarkdownParser()
+        val snap = stream.parseStreaming("# Заголовок\n\nАбзац **жирный**\n\n```\nкод")
+        assertEquals(
+            listOf(MdBlock.Heading(1, "Заголовок"), MdBlock.Paragraph("Абзац **жирный**")),
+            snap.blocks,
+        )
+        assertEquals("```\nкод", snap.tail)
+        val done = stream.parseStreaming("# Заголовок\n\nАбзац **жирный**\n\n")
+        assertEquals(parseMarkdown("# Заголовок\n\nАбзац **жирный**\n\n"), done.blocks)
+        assertEquals("", done.tail)
+        assertEquals(parseMarkdown("**x**"), parseMarkdownCached("**x**"))
     }
 
     @Test

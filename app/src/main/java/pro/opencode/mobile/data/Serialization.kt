@@ -54,6 +54,7 @@ fun ModelInfo.toJson(): JSONObject = JSONObject().apply {
     put("cost", JSONArray().put(JSONObject().put("input", costIn).put("output", costOut)
         .put("cache", JSONObject().put("read", costCacheRead).put("write", costCacheWrite))))
     put("capabilities", JSONObject().put("input", JSONArray(inputModalities)))
+    put("type", type)
 }
 
 fun parseCachedModels(raw: String): List<ModelInfo> = runCatching {

@@ -70,8 +70,9 @@ fun OverviewScreen(vm: AppViewModel, onClose: () -> Unit) {
         }
     }
 
-    val entries = remember(vm.sessions, vm.activeRootSessions) {
-        unreadOverviewSessions(vm.sessions, vm.activeRootSessions)
+    val activeRoots = vm.activeRootSessions
+    val entries = remember(vm.sessions, activeRoots) {
+        unreadOverviewSessions(vm.sessions, activeRoots)
     }
     val query = search.trim()
     val filtered = remember(entries, query, vm.overviewPreviews, vm.projects) {
@@ -181,7 +182,7 @@ fun OverviewScreen(vm: AppViewModel, onClose: () -> Unit) {
                         vm = vm,
                         session = s,
                         preview = vm.overviewPreviews[s.id],
-                        running = vm.activeRootSessions.contains(s.id),
+                        running = s.id in activeRoots,
                         loading = vm.overviewLoading,
                         now = now,
                         onOpen = { vm.openSession(s.id) },
