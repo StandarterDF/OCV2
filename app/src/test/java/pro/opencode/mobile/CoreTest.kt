@@ -64,7 +64,13 @@ import pro.opencode.mobile.ui.turnGroupParts
 import pro.opencode.mobile.ui.turnSkills
 import pro.opencode.mobile.ui.turnSubagents
 import pro.opencode.mobile.ui.turnVisibleTexts
+import pro.opencode.mobile.ui.TurnSegment
+import pro.opencode.mobile.ui.buildTurnSegments
+import pro.opencode.mobile.ui.chainGroupParts
 import pro.opencode.mobile.data.aggregateSpeeds
+import pro.opencode.mobile.data.sessionTokensWithSubagents
+import pro.opencode.mobile.data.sessionTreeHasActive
+import pro.opencode.mobile.data.sessionTreeRoot
 import pro.opencode.mobile.data.extractTodos
 import pro.opencode.mobile.data.formatCost
 import pro.opencode.mobile.data.formatRate
@@ -104,6 +110,7 @@ import pro.opencode.mobile.ui.formatShortRelativeTime
 import pro.opencode.mobile.ui.formatRelativeTime
 import pro.opencode.mobile.ui.formatTokens
 import pro.opencode.mobile.ui.parseMarkdown
+import pro.opencode.mobile.ui.StreamingMarkdownParser
 
 class CoreTest {
 
@@ -391,6 +398,22 @@ class CoreTest {
     }
 
     @Test
+    fun streamingMarkdownParserMatchesFullParseOnEveryDelta() {
+        val md = "Заголовок\n\nАбзац с **жирным** и `кодом`.\n\n```kotlin\nline1\n\nline2\n```\n\n" +
+            "- пункт 1\n- пункт 2\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n" +
+            "$$\nx = 1\n\ny = 2\n$$\n\nХвост ответа"
+        val parser = StreamingMarkdownParser()
+        val sb = StringBuilder()
+        for (ch in md) {
+            sb.append(ch)
+            assertEquals(parseMarkdown(sb.toString()), parser.parse(sb.toString()))
+        }
+        // A rewritten source must reset the cache rather than reuse stale blocks.
+        val replaced = "Новый текст\n\nвторая строка"
+        assertEquals(parseMarkdown(replaced), parser.parse(replaced))
+    }
+
+    @Test
     fun inlineMathConvertsToUnicode() {
         assertEquals("α ≤ β", mathToUnicode("\\alpha \\le \\beta"))
         assertEquals("a/b", mathToUnicode("\\frac{a}{b}"))
@@ -482,16 +505,25 @@ class CoreTest {
         val turn2 = rows[3] as ChatRow.AssistantTurn
         assertEquals(listOf("a4"), turn2.messages.map { it.id })
 
-        // Whole turn between user messages: 2 tools + 1 reasoning + intermediate narration inside one group.
+        // An assistant message breaks the chain: chain(a1) -> text(a2) -> chain(t2) -> text(a3).
+        val segs = buildTurnSegments(turn1.messages, showReasoning = true)
+        assertEquals(4, segs.size)
+        assertTrue(segs[0] is TurnSegment.Chain)
+        assertTrue(segs[1] is TurnSegment.Message)
+        assertTrue(segs[2] is TurnSegment.Chain)
+        assertTrue(segs[3] is TurnSegment.Message)
+        assertEquals("intermediate narration", (segs[1] as TurnSegment.Message).part.text)
+        assertEquals("final answer", (segs[3] as TurnSegment.Message).part.text)
+
         val parts = turnGroupParts(turn1.messages, showReasoning = true)
-        assertEquals(4, parts.size)
+        assertEquals(3, parts.size)
         assertEquals(2, parts.count { it.second is ContentPart.Tool })
         assertEquals(1, parts.count { it.second is ContentPart.Reasoning })
-        assertEquals(listOf("final answer"), turnVisibleTexts(turn1.messages, showReasoning = true))
+        assertEquals(listOf("intermediate narration", "final answer"), turnVisibleTexts(turn1.messages, showReasoning = true))
 
         // Reasoning hidden by setting: it disappears from the group and from the counts.
         val noThoughts = turnGroupParts(turn1.messages, showReasoning = false)
-        assertEquals(3, noThoughts.size)
+        assertEquals(2, noThoughts.size)
         assertEquals(0, noThoughts.count { it.second is ContentPart.Reasoning })
 
         // Text-only turn: nothing to collapse, all text visible.
@@ -529,7 +561,7 @@ class CoreTest {
 
         val subs = turnSubagents(turn)
         assertEquals(1, subs.size)
-        val info = subagentInfo(subs[0].second)
+        val info = subagentInfo(subs[0].second, childActive = true)
         assertEquals("coder", info.agent)
         assertEquals("Fix exe", info.description)
         assertEquals("Do it", info.prompt)
@@ -544,6 +576,66 @@ class CoreTest {
         assertEquals(1, parts.count { it.second is ContentPart.Tool })
         assertEquals(listOf("final"), turnVisibleTexts(turn, showReasoning = true))
         assertEquals("Tools 1 · Thoughts 1", turnGroupLabel(1, 1))
+    }
+
+    @Test
+    fun imageSkillAndCompactionBreakTheChainWhileSubagentDoesNot() {
+        val shell1 = ContentPart.Tool(callId = "t1", name = "shell", status = "completed", created = 1)
+        val image = ContentPart.Tool(callId = "img", name = "read", status = "completed", created = 1, input = JSONObject("""{"path":"E:/p/a.png"}"""))
+        val shell2 = ContentPart.Tool(callId = "t2", name = "shell", status = "completed", created = 1)
+        val skill = ContentPart.Tool(callId = "sk", name = "skill", status = "completed", created = 1, input = JSONObject("""{"id":"docs"}"""))
+        val shell3 = ContentPart.Tool(callId = "t3", name = "shell", status = "completed", created = 1)
+        val compact = ContentPart.Tool(callId = "cp", name = "compact", status = "completed", created = 1)
+        val sub = ContentPart.Tool(callId = "sub", name = "subagent", status = "completed", created = 1)
+        val shell4 = ContentPart.Tool(callId = "t4", name = "shell", status = "completed", created = 1)
+        val msg = UiMessage(
+            id = "a", type = "assistant", created = 1,
+            content = listOf(
+                ContentPart.Reasoning("think"), shell1, ContentPart.Text("промежуточный ответ"),
+                shell2, image, shell3, skill, compact, sub, shell4,
+            ),
+        )
+        val segs = buildTurnSegments(listOf(msg), showReasoning = true)
+        assertEquals(8, segs.size)
+        assertTrue(segs[0] is TurnSegment.Chain) // reasoning + shell1
+        assertTrue(segs[1] is TurnSegment.Message)
+        assertTrue(segs[2] is TurnSegment.Chain) // shell2 before image
+        assertTrue(segs[3] is TurnSegment.Image)
+        assertTrue(segs[4] is TurnSegment.Chain) // shell3 before skill
+        assertTrue(segs[5] is TurnSegment.Skill)
+        assertTrue(segs[6] is TurnSegment.Compaction)
+        assertTrue(segs[7] is TurnSegment.Chain) // subagent + shell4, not broken by subagent
+        val lastChain = (segs[7] as TurnSegment.Chain).parts
+        assertEquals(listOf("sub", "t4"), lastChain.mapNotNull { (it.second as? ContentPart.Tool)?.callId })
+        val lastGroup = chainGroupParts(lastChain, showReasoning = true)
+        assertEquals(listOf("t4"), lastGroup.mapNotNull { (it.second as? ContentPart.Tool)?.callId })
+        assertEquals(listOf("промежуточный ответ"), turnVisibleTexts(listOf(msg), showReasoning = true))
+    }
+
+    @Test
+    fun sessionTreeAndTokensIncludeSubagentsForRootOnly() {
+        val parents = mapOf("child" to "root", "grand" to "child", "other" to "root2")
+        assertEquals("root", sessionTreeRoot("grand", parents))
+        assertEquals("root", sessionTreeRoot("root", parents))
+        assertTrue(sessionTreeHasActive("root", setOf("grand"), parents))
+        assertFalse(sessionTreeHasActive("root2", setOf("grand"), parents))
+        assertTrue(sessionTreeHasActive("root2", setOf("other"), parents))
+
+        val root = SessionInfo(
+            id = "root", title = "Root", projectID = "p", parentID = null, agent = null, model = null,
+            cost = 0.0, tokens = TokenUsage(input = 10, output = 5, reasoning = 2, cacheRead = 100),
+            created = 1, updated = 2, archived = null, locationDir = "E:\\x", outcome = null, subpath = null,
+        )
+        val child = root.copy(id = "child", parentID = "root", tokens = TokenUsage(input = 20, output = 7, reasoning = 3, cacheWrite = 4))
+        val grand = root.copy(id = "grand", parentID = "child", tokens = TokenUsage(input = 1, output = 1))
+        val total = sessionTokensWithSubagents(root, listOf(child, grand))
+        assertEquals(31L, total.input)
+        assertEquals(13L, total.output)
+        assertEquals(5L, total.reasoning)
+        assertEquals(100L, total.cacheRead)
+        assertEquals(4L, total.cacheWrite)
+        // A subagent chat shows only what that concrete child spent itself.
+        assertEquals(child.tokens, sessionTokensWithSubagents(child, listOf(grand)))
     }
 
     @Test
@@ -1028,6 +1120,7 @@ class CoreTest {
 
         assertEquals("text/html", ExplorerFiles.mimeForPath("a/index.html"))
         assertEquals("image/png", ExplorerFiles.mimeForPath("a/pic.png"))
+        assertEquals("application/vnd.android.package-archive", ExplorerFiles.mimeForPath("dist/OCV2-release.apk"))
         assertTrue(ExplorerFiles.isProbablyText("привет, мир".toByteArray()))
         assertFalse(ExplorerFiles.isProbablyText(byteArrayOf(0x7F, 0x45, 0x4C, 0x46, 0, 0, 1)))
 
@@ -1317,8 +1410,8 @@ class CoreTest {
         val form = pro.opencode.mobile.data.parseFormInfo(
             JSONObject(
                 """{"id":"f1","sessionID":"s1","title":"Выбери план","fields":[
-                    {"key":"plan","type":"string","title":"План","required":true,"options":[{"value":"fast","label":"Быстро"},{"value":"full","label":"Полностью","description":"больше шагов"}]},
-                    {"key":"targets","type":"multiselect","title":"Цели","default":["web"],"options":[{"value":"web","label":"Web"},{"value":"android","label":"Android"}]},
+                    {"key":"plan","type":"string","title":"План","required":true,"custom":true,"options":[{"value":"fast","label":"Быстро"},{"value":"full","label":"Полностью","description":"больше шагов"}]},
+                    {"key":"targets","type":"multiselect","title":"Цели","custom":true,"default":["web"],"options":[{"value":"web","label":"Web"},{"value":"android","label":"Android"}]},
                     {"key":"dry","type":"boolean","title":"Без записи","default":true},
                     {"key":"name","type":"string","title":"Имя","placeholder":"как вас звать"},
                     {"key":"secret","type":"string","title":"Скрытое","hidden":true}
@@ -1331,7 +1424,9 @@ class CoreTest {
         assertTrue(plan.required)
         assertEquals(listOf("fast", "full"), plan.options.map { it.value })
         assertEquals("больше шагов", plan.options[1].description)
+        assertTrue(plan.custom)
         assertEquals(listOf("web"), form.fields[1].defaultList)
+        assertTrue(form.fields[1].custom)
         assertTrue(form.fields[2].defaultBool)
         assertEquals("как вас звать", form.fields[3].placeholder)
         assertTrue(form.fields[4].hidden)

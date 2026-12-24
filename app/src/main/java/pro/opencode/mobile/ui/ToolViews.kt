@@ -36,11 +36,13 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SmartToy
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.TaskAlt
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.CircularProgressIndicator
@@ -106,6 +108,7 @@ fun toolIcon(name: String): ImageVector = when (name.lowercase()) {
     "todowrite", "todo_write", "todos", "todo", "todoupdate", "todo_update", "todoread", "todo_read" -> Icons.Rounded.TaskAlt
     "skill" -> Icons.Rounded.Build
     "task", "agent", "subagent" -> Icons.Rounded.SmartToy
+    "question" -> Icons.Rounded.HelpOutline
     else -> Icons.Rounded.Code
 }
 
@@ -182,6 +185,16 @@ fun toolSummary(tool: ContentPart.Tool): String {
         }
         "task", "agent" -> input.optString("description").ifEmpty { input.optString("subagent_type") }
         "skill" -> input.optString("id").ifEmpty { input.optString("name") }
+        "question" -> {
+            val q = parseQuestionTool(input).firstOrNull()
+            when {
+                q == null -> "вопрос к пользователю"
+                q.header.isNotEmpty() && q.question.isNotEmpty() && !q.question.contains(q.header, ignoreCase = true) -> "${q.header} · ${q.question}"
+                q.question.isNotEmpty() -> q.question
+                q.header.isNotEmpty() -> q.header
+                else -> "вопрос к пользователю"
+            }
+        }
         else -> input.keys().asSequence().firstOrNull { k ->
             val v = input.optString(k)
             v.isNotBlank() && v.length < 120
@@ -208,6 +221,7 @@ fun ToolCard(
     onLink: (String) -> Unit = {},
     expanded: Boolean? = null,
     onToggleExpanded: (() -> Unit)? = null,
+    onInterrupt: (() -> Unit)? = null,
 ) {
     val plugin = pro.opencode.mobile.data.PluginEngine.pick(LocalPlugins.current, tool)
     if (plugin != null) {
@@ -258,15 +272,19 @@ fun ToolCard(
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                         )
-                        Spacer(Modifier.width(7.dp))
-                        Text(
-                            text = tool.name.lowercase(),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
+                        if (tool.name.lowercase() != "question") {
+                            Spacer(Modifier.width(7.dp))
+                            Text(
+                                text = tool.name.lowercase(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                        } else {
+                            Spacer(Modifier.weight(1f))
+                        }
                         if (duration != null && duration > 0 && !running) {
                             Spacer(Modifier.width(7.dp))
                             Text(formatDuration(duration), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -313,6 +331,13 @@ fun ToolCard(
                             Spacer(Modifier.width(6.dp))
                             Text("ПОДРОБНЕЕ", style = MaterialTheme.typography.labelSmall)
                         }
+                        if (running && onInterrupt != null) {
+                            TextButton(onClick = onInterrupt) {
+                                Icon(Icons.Rounded.Stop, contentDescription = null, tint = AccentRed, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("ПРЕРВАТЬ", style = MaterialTheme.typography.labelSmall, color = AccentRed, fontWeight = FontWeight.Bold)
+                            }
+                        }
                         Spacer(Modifier.weight(1f))
                         val copyValue = tool.output.ifBlank { tool.inputText }
                         if (copyValue.isNotBlank()) {
@@ -325,6 +350,22 @@ fun ToolCard(
             }
         }
     }
+}
+
+/** Returns the last [count] lines without allocating a list for the whole output. */
+private fun tailLines(text: String, count: Int): String {
+    val t = text.trimEnd()
+    if (count <= 0 || t.isEmpty()) return ""
+    var idx = t.length
+    var lines = 0
+    while (idx > 0 && lines < count) {
+        val nl = t.lastIndexOf('\n', idx - 1)
+        if (nl < 0) return t
+        idx = nl
+        lines++
+    }
+    if (idx <= 0) return t
+    return t.substring(idx + 1)
 }
 
 @Composable
@@ -346,7 +387,7 @@ private fun ToolInlineBody(tool: ContentPart.Tool, onLink: (String) -> Unit) {
             }
             name == "edit" || name == "write" || name == "apply_patch" || name == "patch" -> {
                 if (tool.files.isNotEmpty()) {
-                    tool.files.forEach { DiffBlock(it) }
+                    tool.files.forEach { DiffBlock(it, maxLines = 24) }
                 } else {
                     val path = toolInputText(tool, "path") ?: toolInputText(tool, "filePath")
                     if (path != null) FilePathLine(path)
@@ -358,8 +399,15 @@ private fun ToolInlineBody(tool: ContentPart.Tool, onLink: (String) -> Unit) {
             name == "shell" || name == "bash" -> {
                 toolInputText(tool, "command")?.let { MonoBlock(it, label = "Команда", prefix = "$ ") }
                 if (tool.output.isNotBlank()) {
+                    val shellRunning = tool.status == "running" || tool.status == "streaming"
+                    val shown = if (shellRunning) tailLines(tool.output, 16) else tool.output
                     val exit = tool.metadata?.optInt("exit", 0) ?: 0
-                    MonoBlock(tool.output, label = if (exit != 0) "Вывод · код $exit" else "Вывод", color = if (exit != 0) AccentRed else null, maxLines = 16)
+                    MonoBlock(
+                        shown,
+                        label = if (shellRunning) "Вывод · поток" else if (exit != 0) "Вывод · код $exit" else "Вывод",
+                        color = if (!shellRunning && exit != 0) AccentRed else null,
+                        maxLines = 16,
+                    )
                 }
             }
             name == "read" -> {
@@ -391,6 +439,15 @@ private fun ToolInlineBody(tool: ContentPart.Tool, onLink: (String) -> Unit) {
             name == "grep" || name == "glob" -> {
                 if (tool.output.isNotBlank()) MonoBlock(tool.output, maxLines = 16)
                 else if (tool.inputText.isNotBlank()) MonoBlock(prettyJson(tool.inputText), maxLines = 8)
+            }
+            name == "question" -> {
+                val items = remember(tool.input, tool.inputText) { questionToolItems(tool) }
+                if (items.isNotEmpty()) {
+                    QuestionToolBody(tool, items)
+                } else {
+                    if (tool.inputText.isNotBlank()) MonoBlock(prettyJson(tool.inputText), label = "Вход", maxLines = 12)
+                    if (tool.output.isNotBlank()) MonoBlock(tool.output, label = "Результат", maxLines = 16)
+                }
             }
             else -> {
                 if (tool.images.isNotEmpty()) ToolImagesBlock(tool.images)
@@ -495,7 +552,13 @@ fun MonoBlock(
 }
 
 @Composable
-fun DiffBlock(diff: FileDiff) {
+fun DiffBlock(diff: FileDiff, maxLines: Int = Int.MAX_VALUE) {
+    val allLines = remember(diff.patch) {
+        diff.patch.split('\n').filter { l -> !l.startsWith("Index:") && !l.startsWith("===") && !l.startsWith("---") && !l.startsWith("+++") }
+    }
+    val inline = maxLines != Int.MAX_VALUE
+    val lines = if (inline) allLines.take(maxLines) else allLines
+    val hidden = allLines.size - lines.size
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -516,14 +579,10 @@ fun DiffBlock(diff: FileDiff) {
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            val lines = remember(diff.patch) {
-                diff.patch.split('\n').filter { l -> !l.startsWith("Index:") && !l.startsWith("===") && !l.startsWith("---") && !l.startsWith("+++") }
-            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 320.dp)
-                    .verticalScroll(rememberScrollState())
+                    .then(if (inline) Modifier else Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()))
                     .horizontalScroll(rememberScrollState())
                     .padding(vertical = 6.dp)
             ) {
@@ -539,6 +598,14 @@ fun DiffBlock(diff: FileDiff) {
                         style = TextStyle(fontFamily = Mono, fontSize = 11.5.sp, lineHeight = 17.sp, color = fg),
                         softWrap = false,
                         modifier = Modifier.fillMaxWidth().background(bg).padding(horizontal = 10.dp),
+                    )
+                }
+                if (hidden > 0) {
+                    Text(
+                        text = "… ещё $hidden строк — откройте «Подробнее»",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                     )
                 }
             }
@@ -653,13 +720,14 @@ fun TodosSheet(items: List<TodoItem>, onDismiss: () -> Unit) {
 // ---------------------------------------------------------------------------
 
 @Composable
-fun ToolDetailSheet(tool: ContentPart.Tool, onDismiss: () -> Unit) {
+fun ToolDetailSheet(tool: ContentPart.Tool, onDismiss: () -> Unit, onInterrupt: (() -> Unit)? = null) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val accent = toolStatusColor(tool.status)
     val name = tool.name.lowercase()
     val plugin = pro.opencode.mobile.data.PluginEngine.pick(LocalPlugins.current, tool)
     val imageSources = remember(tool) { toolImageSources(tool) }
+    val questionItems = remember(tool.input, tool.inputText) { if (name == "question") questionToolItems(tool) else emptyList() }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(
             modifier = Modifier
@@ -686,7 +754,7 @@ fun ToolDetailSheet(tool: ContentPart.Tool, onDismiss: () -> Unit) {
                     } else {
                         Text(toolTitle(tool.name), style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
                         Text(
-                            text = "${tool.name} · ${toolStatusLabel(tool.status).uppercase()}" + (tool.completed?.let { c -> if (tool.created > 0 && c > tool.created) " · ${formatDuration(c - tool.created)}" else "" } ?: ""),
+                            text = (if (name == "question") "" else "${tool.name} · ") + toolStatusLabel(tool.status).uppercase() + (tool.completed?.let { c -> if (tool.created > 0 && c > tool.created) " · ${formatDuration(c - tool.created)}" else "" } ?: ""),
                             style = MaterialTheme.typography.labelSmall,
                             color = accent,
                         )
@@ -721,6 +789,10 @@ fun ToolDetailSheet(tool: ContentPart.Tool, onDismiss: () -> Unit) {
                 }
             }
 
+            if (questionItems.isNotEmpty()) {
+                QuestionToolBody(tool, questionItems)
+            }
+
             if (tool.files.isNotEmpty()) {
                 tool.files.forEach { diff -> DiffBlock(diff) }
             }
@@ -728,6 +800,7 @@ fun ToolDetailSheet(tool: ContentPart.Tool, onDismiss: () -> Unit) {
             val inputToShow: String? = when {
                 plugin != null && name == "execute" -> null // nested MCP call is shown via plugin body
                 name == "shell" || name == "bash" -> toolInputText(tool, "command")?.let { "$ $it" }
+                questionItems.isNotEmpty() -> null
                 tool.input != null -> prettyJson(tool.input.toString())
                 tool.inputText.isNotBlank() -> prettyJson(tool.inputText)
                 else -> null
@@ -740,7 +813,7 @@ fun ToolDetailSheet(tool: ContentPart.Tool, onDismiss: () -> Unit) {
             val todoAlreadyShown = isTodoName(name) && parseTodosFromTool(tool).isNotEmpty()
             // For an image read the picture above replaces the raw "Image read successfully..." text.
             val imageReadStatus = imageSources.isNotEmpty() && name == "read"
-            if (tool.output.isNotBlank() && !todoAlreadyShown && !imageReadStatus) {
+            if (tool.output.isNotBlank() && !todoAlreadyShown && !imageReadStatus && questionItems.isEmpty()) {
                 DetailSection(title = "Результат", text = tool.output) { copyText(context, tool.output) }
             }
             if (!tool.error.isNullOrBlank()) {
@@ -759,7 +832,26 @@ fun ToolDetailSheet(tool: ContentPart.Tool, onDismiss: () -> Unit) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.8.dp, color = AccentAmber)
                     Spacer(Modifier.width(8.dp))
-                    Text("ИНСТРУМЕНТ ЕЩЁ ВЫПОЛНЯЕТСЯ…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("ИНСТРУМЕНТ ЕЩЁ ВЫПОЛНЯЕТСЯ…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                }
+            }
+            if (onInterrupt != null && (tool.status == "streaming" || tool.status == "running")) {
+                Surface(
+                    onClick = onInterrupt,
+                    shape = RoundedCornerShape(6.dp),
+                    color = AccentRed.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, AccentRed.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(Icons.Rounded.Stop, contentDescription = null, tint = AccentRed, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(7.dp))
+                        Text("ПРЕРВАТЬ ВЫПОЛНЕНИЕ", style = MaterialTheme.typography.labelSmall, color = AccentRed, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }

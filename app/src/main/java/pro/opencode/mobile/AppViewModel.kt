@@ -17,8 +17,10 @@ import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.flow.collect
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -58,6 +60,8 @@ import pro.opencode.mobile.data.SkillInfo
 import pro.opencode.mobile.data.TokenUsage
 import pro.opencode.mobile.data.UiMessage
 import pro.opencode.mobile.data.activeRootSessions as resolveActiveRootSessions
+import pro.opencode.mobile.data.sessionTreeHasActive
+import pro.opencode.mobile.data.sessionTreeRoot
 import pro.opencode.mobile.data.autoFormAnswer
 import pro.opencode.mobile.data.currentDeviceIpv4
 import pro.opencode.mobile.data.gatewayCandidates
@@ -102,6 +106,13 @@ import pro.opencode.mobile.net.PluginHubClient
 import pro.opencode.mobile.net.normalizeServerUrl
 import java.io.IOException
 
+private data class CachedContext(
+    val models: List<ModelInfo>?,
+    val agents: List<AgentInfo>?,
+    val skills: List<SkillInfo>?,
+    val commands: List<CommandInfo>?,
+)
+
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     val settings = SettingsStore(app)
     val cache = CacheDb(app)
@@ -110,6 +121,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val pluginStore = pro.opencode.mobile.data.PluginStore(app)
     val pluginHub = PluginHubClient()
     val appContext: Application get() = getApplication()
+
+    /** Single-threaded dispatcher for cache writes: keeps their order and offloads disk/JSON work from the UI thread. */
+    private val cacheDispatcher = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ocv2-cache").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
 
     // ---- connection --------------------------------------------------------
     var configured by mutableStateOf(settings.isConfigured)
@@ -136,12 +152,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     private val sessionParentChecked = HashSet<String>()
 
-    /** A session shell/terminal job that is running right now (from SSE or loaded shell messages). */
+    /** A session shell/terminal job that is running right now (from SSE, tools or loaded shell messages). */
     private var runningShellList by mutableStateOf<List<RunningShell>>(emptyList())
     val runningShells: List<RunningShell>
         get() = runningShellList
+    /** Live output of tracked background shells, keyed by shell id (read by the shells sheet only). */
+    private var shellOutputsMap by mutableStateOf<Map<String, String>>(emptyMap())
+    val backgroundShellOutputs: Map<String, String>
+        get() = shellOutputsMap
+    private val bgShellJobs = HashMap<String, Job>()
+    private val shellIdInText = Regex("shell ID:\\s*(sh_[A-Za-z0-9]+)")
+
     private val shellActiveSessions: Set<String>
         get() = runningShellList.asSequence().map { it.sessionId }.toSet()
+
+    private fun resolveSessionDir(sessionId: String): String {
+        if (sessionId.isBlank()) return ""
+        currentSession?.takeIf { it.id == sessionId }?.locationDir?.takeIf { it.isNotBlank() }?.let { return it }
+        sessions.firstOrNull { it.id == sessionId }?.locationDir?.takeIf { it.isNotBlank() }?.let { return it }
+        return currentSession?.locationDir.orEmpty()
+    }
 
     private fun upsertRunningShell(entry: RunningShell) {
         if (entry.sessionId.isBlank()) return
@@ -149,68 +179,190 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val normalized = if (entry.shellId.isBlank()) entry.copy(shellId = shellId) else entry
         val existing = runningShellList.indexOfFirst { it.sessionId == normalized.sessionId && it.shellId == normalized.shellId }
         if (existing >= 0) {
-            if (runningShellList[existing] == normalized) return
-            runningShellList = runningShellList.toMutableList().also { it[existing] = normalized }
+            val cur = runningShellList[existing]
+            val merged = cur.copy(
+                command = normalized.command.ifBlank { cur.command },
+                started = if (normalized.started > 0) normalized.started else cur.started,
+                cwd = normalized.cwd.ifBlank { cur.cwd },
+            )
+            if (merged == cur) return
+            runningShellList = runningShellList.toMutableList().also { it[existing] = merged }
         } else {
             runningShellList = runningShellList + normalized
         }
     }
 
+    private fun stopBackgroundShellTracking(shellId: String) {
+        bgShellJobs.remove(shellId)?.cancel()
+    }
+
     private fun removeRunningShell(sessionId: String, shellId: String) {
         if (sessionId.isBlank()) return
+        val removed = ArrayList<RunningShell>()
         val next = runningShellList.filterNot {
-            it.sessionId == sessionId && (shellId.isBlank() || it.shellId == shellId)
+            val match = it.sessionId == sessionId && (shellId.isBlank() || it.shellId == shellId)
+            if (match) removed.add(it)
+            match
         }
-        if (next.size != runningShellList.size) runningShellList = next
+        if (next.size != runningShellList.size) {
+            runningShellList = next
+            var outputs = shellOutputsMap
+            for (r in removed) {
+                stopBackgroundShellTracking(r.shellId)
+                if (next.none { it.shellId == r.shellId }) outputs = outputs - r.shellId
+            }
+            if (outputs !== shellOutputsMap) shellOutputsMap = outputs
+        }
+    }
+
+    private fun removeRunningShellById(shellId: String): String? {
+        if (shellId.isBlank()) return null
+        val match = runningShellList.firstOrNull { it.shellId == shellId } ?: return null
+        removeRunningShell(match.sessionId, shellId)
+        return match.sessionId
     }
 
     private fun onShellStarted(sessionId: String, shell: JSONObject?) {
         if (sessionId.isBlank()) return
         val shellId = shell?.optString("id").orEmpty()
+        if (shellId.isBlank()) return
         val time = shell?.optJSONObject("time")
         val started = time?.optLong("started", System.currentTimeMillis()) ?: System.currentTimeMillis()
-        upsertRunningShell(
-            RunningShell(
-                sessionId = sessionId,
-                shellId = shellId,
-                command = shell?.optString("command").orEmpty(),
-                started = started,
-                cwd = shell?.optString("cwd").orEmpty(),
-            )
+        val entry = RunningShell(
+            sessionId = sessionId,
+            shellId = shellId,
+            command = shell?.optString("command").orEmpty(),
+            started = started,
+            cwd = shell?.optString("cwd").orEmpty().ifBlank { resolveSessionDir(sessionId) },
         )
+        upsertRunningShell(entry)
+        ensureBackgroundShellTracking(entry)
     }
 
     private fun onShellEnded(sessionId: String, shellId: String) {
         removeRunningShell(sessionId, shellId)
     }
 
-    private fun reconcileShellMessages(sessionId: String, msgs: List<UiMessage>) {
+    /** Polls status/output of a background shell, keeping its live output and removing it on exit. */
+    private fun ensureBackgroundShellTracking(entry: RunningShell) {
+        val shellId = entry.shellId
+        if (shellId.isBlank() || shellId == "shell") return
+        if (bgShellJobs[shellId]?.isActive == true) return
+        bgShellJobs[shellId] = viewModelScope.launch {
+            var failures = 0
+            while (isActive) {
+                if (!appInForeground) {
+                    delay(1500)
+                    continue
+                }
+                val cur = runningShellList.firstOrNull { it.shellId == shellId } ?: break
+                val dir = cur.cwd.ifBlank { resolveSessionDir(cur.sessionId) }
+                val queryDir = dir.ifBlank { null }
+                val info = withContext(Dispatchers.IO) {
+                    runCatching { api.getShell(shellId, queryDir) }.getOrNull()
+                }
+                if (info == null) {
+                    failures++
+                    if (failures >= 3) {
+                        val sid = cur.sessionId
+                        removeRunningShell(sid, shellId)
+                        if (sid == currentSessionId) scheduleChatReconcile(sid, 250)
+                        break
+                    }
+                    delay(1200)
+                    continue
+                }
+                failures = 0
+                if (info.status != "running") {
+                    val sid = cur.sessionId
+                    removeRunningShell(sid, shellId)
+                    if (sid == currentSessionId) scheduleChatReconcile(sid, 250)
+                    if (appInForeground) scheduleSessionsRefresh(300)
+                    break
+                }
+                val page = withContext(Dispatchers.IO) {
+                    runCatching { api.getShellOutput(shellId, limit = 120_000, dir = queryDir) }.getOrNull()
+                }
+                if (page != null && page.output.isNotEmpty()) {
+                    val tail = if (page.output.length > 120_000) page.output.takeLast(120_000) else page.output
+                    if (shellOutputsMap[shellId] != tail) shellOutputsMap = shellOutputsMap + (shellId to tail)
+                }
+                delay(900)
+            }
+            if (isActive) bgShellJobs.remove(shellId)
+        }
+    }
+
+    private fun reconcileShellMessages(sessionId: String, msgs: List<UiMessage>, dir: String = "") {
         if (sessionId.isBlank()) return
-        val current = runningShellList.toMutableList()
-        var changed = false
+        val effectiveDir = dir.ifBlank { resolveSessionDir(sessionId) }
+
+        // Finished background shells come back as synthetic <background-result kind="shell"> messages.
+        val finishedIds = HashSet<String>()
+        for (m in msgs) {
+            if (m.type != "user" && m.type != "synthetic") continue
+            if (!m.text.trimStart().startsWith("<background-result")) continue
+            val bg = pro.opencode.mobile.ui.parseBackgroundResult(m.text) ?: continue
+            if (!bg.kind.equals("shell", ignoreCase = true)) continue
+            val id = bg.id?.trim().orEmpty()
+            if (id.isBlank()) continue
+            val st = bg.state?.lowercase()
+            val running = st == "running" || st == "pending" || st == "in_progress"
+            if (running) {
+                val entry = RunningShell(sessionId, id, bg.command.orEmpty(), m.created.takeIf { it > 0 } ?: System.currentTimeMillis(), effectiveDir)
+                upsertRunningShell(entry)
+                ensureBackgroundShellTracking(entry)
+            } else {
+                finishedIds.add(id)
+            }
+        }
+        finishedIds.forEach { removeRunningShellById(it) }
+
         for (m in msgs) {
             if (m.type != "shell") continue
             val shellId = m.shellID.ifBlank { m.id }
+            if (shellId in finishedIds) continue
             if (m.status == "running") {
-                val entry = RunningShell(sessionId, shellId, m.text, m.created)
-                val idx = current.indexOfFirst { it.sessionId == sessionId && it.shellId == entry.shellId }
-                if (idx >= 0) {
-                    if (current[idx] != entry) { current[idx] = entry; changed = true }
-                } else {
-                    current.add(entry); changed = true
-                }
+                val entry = RunningShell(sessionId, shellId, m.text, m.created, effectiveDir)
+                upsertRunningShell(entry)
+                ensureBackgroundShellTracking(entry)
             } else {
-                if (current.removeAll { it.sessionId == sessionId && it.shellId == shellId }) changed = true
+                removeRunningShell(sessionId, shellId)
             }
         }
-        if (changed) runningShellList = current
+        // Shell tool calls that are running or were moved to the background while still executing.
+        for (m in msgs) {
+            if (m.type != "assistant") continue
+            for (p in m.content) {
+                if (p !is ContentPart.Tool || !isShellToolName(p.name)) continue
+                val shellId = shellIdOf(p) ?: continue
+                if (shellId in finishedIds) {
+                    removeRunningShell(sessionId, shellId)
+                    continue
+                }
+                val out = p.output
+                val background = out.contains("moved to the background", ignoreCase = true) ||
+                    out.contains("You will be notified automatically", ignoreCase = true)
+                val runningTool = p.status == "running" || p.status == "streaming"
+                if (runningTool || background) {
+                    val command = p.input?.optString("command").orEmpty().ifBlank { p.inputText }
+                    val started = p.ran ?: p.created.takeIf { it > 0 } ?: System.currentTimeMillis()
+                    val entry = RunningShell(sessionId, shellId, command, started, effectiveDir)
+                    upsertRunningShell(entry)
+                    ensureBackgroundShellTracking(entry)
+                } else {
+                    removeRunningShell(sessionId, shellId)
+                }
+            }
+        }
     }
 
-    /** Stop a running session shell/terminal job (DELETE /api/shell/{id}). */
+    /** Stop a running session shell/terminal job (DELETE /api/shell/{id}) in its project location. */
     fun stopRunningShell(shell: RunningShell) {
         removeRunningShell(shell.sessionId, shell.shellId)
+        val dir = shell.cwd.ifBlank { resolveSessionDir(shell.sessionId) }
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { api.deleteShell(shell.shellId) }
+            withContext(Dispatchers.IO) { api.deleteShell(shell.shellId, dir.ifBlank { null }) }
             if (currentSessionId == shell.sessionId) scheduleChatReconcile(shell.sessionId, 150)
             scheduleSessionsRefresh(300)
             notice = "Терминал остановлен"
@@ -237,20 +389,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var lingerEndedAt by mutableStateOf<Map<String, Long>>(emptyMap())
     private var lingerJob: Job? = null
 
+    private fun isKnownChildSession(id: String): Boolean =
+        id in sessionParents || id in subagentSessionIds ||
+            sessions.any { it.id == id && it.parentID != null }
+
     private fun onLiveRootsChanged(live: Set<String>) {
         val now = System.currentTimeMillis()
         val prev = lastLiveRoots
         lastLiveRoots = live
         val map = (lingerEndedAt - live).toMutableMap()
-        (prev - live).forEach { map[it] = now }
-        lingerEndedAt = map
+        (prev - live).forEach { id ->
+            // A subagent child id may look like a root until its parent is learned: never
+            // keep it as a lingering "active" root, otherwise the counter drifts.
+            if (!isKnownChildSession(id)) map[id] = now
+        }
+        lingerEndedAt = map.filterKeys { !isKnownChildSession(it) }
         pruneLinger(now)
         ensureLingerTicker()
     }
 
     private fun pruneLinger(now: Long) {
         val ms = activeLingerMinutes * 60_000L
-        val next = lingerEndedAt.filterValues { now - it < ms }
+        val next = lingerEndedAt.filter { (id, at) -> now - at < ms && !isKnownChildSession(id) }
         if (next.size != lingerEndedAt.size) lingerEndedAt = next
     }
 
@@ -283,7 +443,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val now = System.currentTimeMillis()
             val ms = activeLingerMinutes * 60_000L
             val lingering = lingerEndedAt.filterValues { now - it < ms }.keys
-            return if (lingering.isEmpty()) live else live + lingering
+            // Count/show only root sessions that actually exist in the list: active subagent
+            // children and just-deleted roots must not inflate «РАБОТАЕТ N».
+            val roots = sessions.asSequence().filter { it.parentID == null }.map { it.id }.toHashSet()
+            val out = HashSet<String>()
+            if (roots.isEmpty()) return live
+            for (id in live) if (id in roots) out.add(id)
+            for (id in lingering) if (id in roots && id !in live) out.add(id)
+            return out
         }
 
     /** True when the session itself is actually running, has a running shell, or is a root with a running subagent. */
@@ -301,6 +468,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun rememberSessionParent(childId: String, parentId: String?) {
         if (childId.isBlank() || parentId.isNullOrBlank()) return
         subagentSessionIds += childId
+        if (lingerEndedAt.containsKey(childId)) lingerEndedAt = lingerEndedAt - childId
         if (sessionParents[childId] == parentId) return
         sessionParents = sessionParents + (childId to parentId)
         sessionParentChecked += childId
@@ -360,6 +528,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var mcpDir by mutableStateOf("")
         private set
+    /** Session whose MCP sheet is currently open (its own enabled set is persisted). */
+    var mcpSessionId by mutableStateOf("")
+        private set
     var mcpLoading by mutableStateOf(false)
         private set
     var mcpBusy by mutableStateOf<Set<String>>(emptySet())
@@ -411,6 +582,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Known subagent child sessions; they never post finish notifications (the root session does). */
     private val subagentSessionIds = HashSet<String>()
+    /** Pending root-finish notification checks keyed by root session id. */
+    private val finishNotifyJobs = HashMap<String, Job>()
+    /** Last outcome of the root execution while its subagent tree is still finishing. */
+    private val rootFinishOutcome = HashMap<String, Pair<Boolean, String?>>()
     var backgroundWorkMinutes by mutableStateOf(settings.backgroundWorkMinutes)
         private set
     var backgroundSyncChat by mutableStateOf(settings.backgroundSyncChat)
@@ -435,6 +610,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         settings.chatFontScale = v
     }
     var favoriteProjects by mutableStateOf(settings.favoriteProjects)
+        private set
+    var hiddenProjects by mutableStateOf(settings.hiddenProjects)
+        private set
+    var removedProjects by mutableStateOf(settings.removedProjects)
         private set
     /** Sessions where agent questions are answered automatically (second checkbox under auto-approve). */
     var autoAnswerForms by mutableStateOf(settings.autoAnswerForms)
@@ -492,7 +671,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 } while (cursor != null && pages < 10)
                 val stats = countSubagentStats(all.map { parseMessage(it) })
                 subagentStats = subagentStats + (sessionId to stats)
-                cache.put("subagent_stats:$sessionId", JSONObject().put("tools", stats.tools).put("thoughts", stats.thoughts).toString())
+                if (isSessionArchivedForCache(sessionId)) {
+                    cache.remove("subagent_stats:$sessionId")
+                } else {
+                    cache.put("subagent_stats:$sessionId", JSONObject().put("tools", stats.tools).put("thoughts", stats.thoughts).toString())
+                }
             } catch (_: Exception) {
             } finally {
                 subagentStatsLoading.remove(sessionId)
@@ -555,6 +738,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var voiceProvider by mutableStateOf(settings.voiceProvider)
         private set
+    var ttsProvider by mutableStateOf(settings.ttsProvider)
+        private set
+    var ttsVoice by mutableStateOf(settings.ttsVoice)
+        private set
     var deepseekApiKey by mutableStateOf(settings.deepseekApiKey)
         private set
     var googleApiKey by mutableStateOf(settings.googleApiKey)
@@ -563,10 +750,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     val voiceProviderLabel: String get() = pro.opencode.mobile.data.voiceProviderLabel(voiceProvider)
     val voiceMaxRecordingMs: Long get() = pro.opencode.mobile.data.voiceMaxRecordingMs(voiceProvider)
+    val ttsProviderLabel: String get() = pro.opencode.mobile.data.ttsProviderLabel(ttsProvider)
+    val ttsVoiceLabel: String get() = pro.opencode.mobile.data.deepSeekTtsVoiceTitle(ttsVoice)
     var cacheBytes by mutableStateOf(0L)
         private set
 
     private var sseJob: Job? = null
+    /** Live output pollers for running shell tools of the open chat (callId -> job/shellID). */
+    private val shellOutputJobs = HashMap<String, Job>()
+    private val shellOutputIds = HashMap<String, String>()
     /** True while the SSE stream is deliberately closed because the app is idle in background. */
     private var ssePaused = false
     private var sessionsRefreshJob: Job? = null
@@ -610,6 +802,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         networkCallback = null
         gatewayProbeJob?.cancel()
+        runCatching { systemTts?.stop() }
+        runCatching { systemTts?.shutdown() }
+        systemTts = null
+        runCatching { cacheDispatcher.close() }
         super.onCleared()
     }
 
@@ -635,6 +831,78 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         cache.get("default_model:$dir")?.let { raw ->
             defaultModel = parseCachedModels("[$raw]").firstOrNull()
         }
+        purgeArchivedSessionsCache()
+    }
+
+    /** True when [sessionId] (or its parent tree) is archived: its chat data must not stay cached. */
+    private fun isSessionArchivedForCache(sessionId: String): Boolean {
+        if (sessionId.isBlank()) return false
+        if (sessions.firstOrNull { it.id == sessionId }?.isArchived == true) return true
+        if (currentSession?.id == sessionId && currentSession?.isArchived == true) return true
+        var cur = sessionId
+        val seen = HashSet<String>()
+        while (seen.add(cur)) {
+            val parent = sessionParents[cur]
+                ?: sessions.firstOrNull { it.id == cur }?.parentID
+                ?: currentSession?.takeIf { it.id == cur }?.parentID
+                ?: break
+            if (sessions.firstOrNull { it.id == parent }?.isArchived == true) return true
+            cur = parent
+        }
+        return false
+    }
+
+    private fun purgeCacheKeysForSession(sessionId: String, removeSessionState: Boolean = false) {
+        if (sessionId.isBlank()) return
+        cache.remove("messages:$sessionId")
+        cache.remove("overview_preview:$sessionId")
+        cache.remove("subagent_stats:$sessionId")
+        subagentStats = subagentStats - sessionId
+        if (removeSessionState) {
+            settings.removeSessionMcpNames(sessionId)
+            settings.removeChatScroll(sessionId)
+        }
+    }
+
+    /** Persists the session list off the main thread (serialized, so writes stay in order). */
+    private fun persistSessionsCache() {
+        val snapshot = sessions
+        viewModelScope.launch(cacheDispatcher) {
+            runCatching { cache.put("sessions", snapshot.sessionsToJson()) }
+        }
+    }
+
+    /** Removes cached chat data of [rootId] and all its known subagent descendants. */
+    private fun purgeSessionCacheTree(rootId: String) {
+        if (rootId.isBlank()) return
+        val ids = HashSet<String>()
+        ids.add(rootId)
+        sessionParents.forEach { (child, parent) ->
+            if (parent == rootId || sessionTreeRoot(child, sessionParents) == rootId) ids.add(child)
+        }
+        ids.forEach { purgeCacheKeysForSession(it) }
+        cacheBytes = cache.approximateBytes()
+    }
+
+    private var lastPurgedArchivedRoots: Set<String>? = null
+
+    /** Removes cached transcripts/previews/stats of every archived session (including old leftovers). */
+    private fun purgeArchivedSessionsCache() {
+        val archivedRoots = sessions.filter { it.isArchived }.map { it.id }.toSet()
+        if (archivedRoots.isEmpty() || archivedRoots == lastPurgedArchivedRoots) return
+        lastPurgedArchivedRoots = archivedRoots
+        val ids = HashSet<String>()
+        for (prefix in listOf("messages:", "overview_preview:", "subagent_stats:")) {
+            for (key in cache.keys(prefix)) {
+                val sid = key.removePrefix(prefix)
+                if (sid in archivedRoots || sessionTreeRoot(sid, sessionParents) in archivedRoots || isSessionArchivedForCache(sid)) {
+                    ids.add(sid)
+                }
+            }
+        }
+        if (ids.isEmpty()) return
+        ids.forEach { purgeCacheKeysForSession(it) }
+        cacheBytes = cache.approximateBytes()
     }
 
     // =======================================================================
@@ -851,15 +1119,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         projects = emptyList()
         activeSessions = emptySet()
         mcpServers = emptyList()
-        cache.remove("sessions")
-        cache.remove("projects")
-        cache.remove("active")
-        cache.removePrefix("models:")
-        cache.removePrefix("agents:")
-        cache.removePrefix("skills:")
-        cache.removePrefix("commands:")
-        cache.removePrefix("mcp:")
-        cache.removePrefix("default_model:")
+        withContext(Dispatchers.IO) {
+            cache.remove("sessions")
+            cache.remove("projects")
+            cache.remove("active")
+            cache.removePrefix("models:")
+            cache.removePrefix("agents:")
+            cache.removePrefix("skills:")
+            cache.removePrefix("commands:")
+            cache.removePrefix("mcp:")
+            cache.removePrefix("default_model:")
+        }
         startSse()
         refreshAll()
     }
@@ -1074,16 +1344,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun revertFromMessage(messageID: String) {
         val id = currentSessionId ?: return
         viewModelScope.launch {
+            var staged = false
             try {
-                withContext(Dispatchers.IO) {
-                    api.stageRevert(id, messageID, files = true)
-                    api.commitRevert(id)
-                }
+                withContext(Dispatchers.IO) { api.stageRevert(id, messageID, files = true) }
+                staged = true
+                withContext(Dispatchers.IO) { api.commitRevert(id) }
                 notice = "Правки отменены"
                 scheduleResync()
                 scheduleSessionsRefresh(400)
             } catch (e: Exception) {
-                runCatching { withContext(Dispatchers.IO) { api.clearRevert(id) } }
+                if (staged) runCatching { withContext(Dispatchers.IO) { api.clearRevert(id) } }
                 notice = e.message ?: "Не удалось отменить правки"
             }
         }
@@ -1129,57 +1399,336 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var speakingText by mutableStateOf<String?>(null)
         private set
     private var speechPlayer: android.media.MediaPlayer? = null
+    private var speechTrack: android.media.AudioTrack? = null
+    private var speechFile: java.io.File? = null
+    private var speakJob: Job? = null
+    private var systemTts: android.speech.tts.TextToSpeech? = null
+    private var systemTtsReady = false
+    private var systemTtsIniting = false
+    private var pendingSystemSpeech: String? = null
+    private var systemSpeechGen = 0
+    private var systemSpeechLeft = 0
 
     fun stopSpeak() {
+        speakJob?.cancel()
+        speakJob = null
+        systemSpeechGen++
+        systemSpeechLeft = 0
+        pendingSystemSpeech = null
+        runCatching { systemTts?.stop() }
+        runCatching { speechTrack?.pause() }
+        runCatching { speechTrack?.flush() }
+        runCatching { speechTrack?.release() }
+        speechTrack = null
         runCatching { speechPlayer?.stop() }
         runCatching { speechPlayer?.release() }
         speechPlayer = null
+        runCatching { speechFile?.delete() }
+        speechFile = null
         speakingText = null
     }
 
-    /** Read the assistant reply aloud via POST /api/experimental/generate/speech; second tap stops it. */
+    private fun splitTtsChunks(text: String, maxChars: Int = 3000): List<String> {
+        if (text.length <= maxChars) return listOf(text)
+        val out = ArrayList<String>()
+        var start = 0
+        while (start < text.length) {
+            var end = minOf(start + maxChars, text.length)
+            if (end < text.length) {
+                val nl = text.lastIndexOf('\n', end - 1)
+                val dot = maxOf(
+                    text.lastIndexOf('.', end - 1),
+                    text.lastIndexOf('!', end - 1),
+                    text.lastIndexOf('?', end - 1),
+                )
+                val brk = maxOf(nl, dot)
+                if (brk > start + maxChars / 2) end = brk + 1
+            }
+            text.substring(start, end).trim().takeIf { it.isNotEmpty() }?.let { out.add(it) }
+            start = end
+        }
+        return out
+    }
+
+    private fun systemTtsFailed(gen: Int, text: String, silent: Boolean = false) {
+        if (gen != systemSpeechGen) return
+        systemSpeechLeft = 0
+        if (speakingText == text) speakingText = null
+        if (!silent) notice = "Не удалось озвучить ответ системным TTS"
+    }
+
+    private fun startSystemSpeak(text: String) {
+        val tts = systemTts
+        if (tts == null || !systemTtsReady) {
+            if (speakingText == text) speakingText = null
+            notice = "Системный синтез речи недоступен на устройстве"
+            return
+        }
+        val clean = text.trim()
+        if (clean.isEmpty()) {
+            if (speakingText == text) speakingText = null
+            return
+        }
+        val cyrillic = clean.any { it in '\u0400'..'\u04FF' }
+        var lang = tts.setLanguage(if (cyrillic) java.util.Locale("ru", "RU") else java.util.Locale.getDefault())
+        if (lang == android.speech.tts.TextToSpeech.LANG_MISSING_DATA ||
+            lang == android.speech.tts.TextToSpeech.LANG_NOT_SUPPORTED
+        ) {
+            lang = tts.setLanguage(java.util.Locale.getDefault())
+        }
+        if (lang == android.speech.tts.TextToSpeech.LANG_MISSING_DATA ||
+            lang == android.speech.tts.TextToSpeech.LANG_NOT_SUPPORTED
+        ) {
+            if (speakingText == text) speakingText = null
+            notice = "На устройстве нет русского голоса TTS (Настройки Android → Синтез речи)"
+            return
+        }
+        val chunks = splitTtsChunks(clean)
+        if (chunks.isEmpty()) {
+            if (speakingText == text) speakingText = null
+            return
+        }
+        systemSpeechGen++
+        val gen = systemSpeechGen
+        systemSpeechLeft = chunks.size
+        tts.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) = Unit
+            override fun onDone(utteranceId: String?) {
+                if (!utteranceId.orEmpty().startsWith("sys_${gen}_")) return
+                if (gen != systemSpeechGen) return
+                systemSpeechLeft--
+                if (systemSpeechLeft <= 0 && speakingText == text) speakingText = null
+            }
+
+            override fun onError(utteranceId: String?) = systemTtsFailed(gen, text)
+            override fun onError(utteranceId: String?, errorCode: Int) = systemTtsFailed(gen, text)
+            override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                if (utteranceId.orEmpty().startsWith("sys_${gen}_")) systemTtsFailed(gen, text, silent = true)
+            }
+        })
+        val params = android.os.Bundle()
+        params.putInt(android.speech.tts.TextToSpeech.Engine.KEY_PARAM_STREAM, android.media.AudioManager.STREAM_MUSIC)
+        chunks.forEachIndexed { index, chunk ->
+            val mode = if (index == 0) android.speech.tts.TextToSpeech.QUEUE_FLUSH else android.speech.tts.TextToSpeech.QUEUE_ADD
+            val code = tts.speak(chunk, mode, params, "sys_${gen}_$index")
+            if (code != android.speech.tts.TextToSpeech.SUCCESS) {
+                systemTtsFailed(gen, text)
+                return
+            }
+        }
+    }
+
+    private fun speakWithSystemTts(text: String) {
+        if (text.isBlank()) return
+        stopSpeak()
+        speakingText = text
+        if (systemTts != null && systemTtsReady) {
+            startSystemSpeak(text)
+            return
+        }
+        pendingSystemSpeech = text
+        if (systemTtsIniting) return
+        systemTtsIniting = true
+        var created: android.speech.tts.TextToSpeech? = null
+        created = android.speech.tts.TextToSpeech(appContext) { status ->
+            systemTtsIniting = false
+            val pending = pendingSystemSpeech
+            pendingSystemSpeech = null
+            if (status == android.speech.tts.TextToSpeech.SUCCESS) {
+                systemTts = created
+                systemTtsReady = true
+                if (pending != null && speakingText == pending) startSystemSpeak(pending)
+            } else {
+                systemTtsReady = false
+                if (pending != null && speakingText == pending) speakingText = null
+                if (pending != null) notice = "Системный синтез речи недоступен на устройстве"
+            }
+        }
+    }
+
+    /**
+     * Plays 16-bit mono PCM (WAV decoded by decodeWavTo16k) through AudioTrack directly.
+     * MediaPlayer rejects/crops some WAV streams on certain phones, while AudioTrack takes
+     * raw PCM reliably; the completion marker clears [speakingText].
+     */
+    private suspend fun playPcm16(text: String, wav16: ByteArray, sampleRate: Int) {
+        if (wav16.size <= 44) throw IllegalStateException("Сервер вернул пустое аудио")
+        val pcm = wav16.copyOfRange(44, wav16.size)
+        val frames = pcm.size / 2
+        if (frames <= 0) throw IllegalStateException("Сервер вернул пустое аудио")
+        val minBuf = android.media.AudioTrack.getMinBufferSize(
+            sampleRate,
+            android.media.AudioFormat.CHANNEL_OUT_MONO,
+            android.media.AudioFormat.ENCODING_PCM_16BIT,
+        )
+        if (minBuf <= 0) throw IllegalStateException("Аудиовыход недоступен")
+        val track = android.media.AudioTrack.Builder()
+            .setAudioAttributes(
+                android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+            .setAudioFormat(
+                android.media.AudioFormat.Builder()
+                    .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO)
+                    .build(),
+            )
+            .setTransferMode(android.media.AudioTrack.MODE_STREAM)
+            .setBufferSizeInBytes(maxOf(minBuf * 2, 8192))
+            .build()
+        if (track.state != android.media.AudioTrack.STATE_INITIALIZED) {
+            runCatching { track.release() }
+            throw IllegalStateException("Не удалось инициализировать аудиовыход")
+        }
+        speechTrack = track
+        track.setNotificationMarkerPosition(frames)
+        track.setPlaybackPositionUpdateListener(
+            object : android.media.AudioTrack.OnPlaybackPositionUpdateListener {
+                override fun onMarkerReached(t: android.media.AudioTrack) {
+                    if (speechTrack === t) speechTrack = null
+                    if (speakingText == text) speakingText = null
+                    runCatching { t.release() }
+                }
+
+                override fun onPeriodicNotification(t: android.media.AudioTrack) = Unit
+            },
+            android.os.Handler(android.os.Looper.getMainLooper()),
+        )
+        track.play()
+        var offset = 0
+        var failed = false
+        withContext(Dispatchers.IO) {
+            while (offset < pcm.size) {
+                if (speakingText != text || speechTrack !== track) break
+                val chunk = minOf(16_384, pcm.size - offset)
+                val written = track.write(pcm, offset, chunk, android.media.AudioTrack.WRITE_BLOCKING)
+                if (written <= 0) {
+                    failed = true
+                    break
+                }
+                offset += written
+            }
+        }
+        if (failed) {
+            if (speechTrack === track) speechTrack = null
+            if (speakingText == text) speakingText = null
+            runCatching { track.stop() }
+            runCatching { track.release() }
+            throw IllegalStateException("Не удалось воспроизвести озвучку")
+        }
+    }
+
+    /**
+     * Read a message aloud with the selected TTS provider (OpenCode server model or DeepSeek TTS);
+     * second tap stops it.
+     */
     fun toggleSpeak(text: String) {
         if (speakingText == text) {
             stopSpeak()
             return
         }
         if (text.isBlank()) return
-        val model = currentSession?.model ?: defaultModel?.let { ModelRef(it.modelID, it.providerID) }
-        if (model == null) {
-            notice = "Сначала выберите модель"
+        val provider = pro.opencode.mobile.data.TtsProviders.normalize(ttsProvider)
+        if (provider == pro.opencode.mobile.data.TtsProviders.SYSTEM) {
+            speakWithSystemTts(text)
             return
+        }
+        val model = currentSession?.model ?: defaultModel?.let { ModelRef(it.modelID, it.providerID) }
+        when (provider) {
+            pro.opencode.mobile.data.TtsProviders.OPENCODE -> if (model == null) {
+                notice = "Сначала выберите модель"
+                return
+            }
+            pro.opencode.mobile.data.TtsProviders.DEEPSEEK -> if (deepseekApiKey.isBlank()) {
+                notice = "Укажите API-ключ DeepSeek в настройках: Чат → Озвучка ответов"
+                return
+            }
         }
         stopSpeak()
         speakingText = text
-        viewModelScope.launch {
+        val voice = ttsVoice
+        val key = deepseekApiKey
+        speakJob = viewModelScope.launch {
+            var audioFile: java.io.File? = null
             try {
-                val bytes = withContext(Dispatchers.IO) { api.speech(model, text.take(4000)) }
+                val (bytes, ext) = withContext(Dispatchers.IO) {
+                    when (provider) {
+                        pro.opencode.mobile.data.TtsProviders.DEEPSEEK ->
+                            api.synthesizeDeepSeek(key, text, voice) to "wav"
+                        else ->
+                            api.speech(model!!, text.take(4000)) to "mp3"
+                    }
+                }
                 if (bytes.isEmpty()) throw IllegalStateException("Сервер вернул пустое аудио")
-                val f = java.io.File(appContext.cacheDir, "tts_reply.mp3")
+                val isWav = bytes.size >= 12 &&
+                    String(bytes, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+                    String(bytes, 8, 4, Charsets.US_ASCII) == "WAVE"
+                if (isWav) {
+                    // Decode WAV to 16 kHz mono PCM and play via AudioTrack (avoids MediaPlayer
+                    // system errors on some phones; unlike MediaPlayer this does not leave
+                    // speakingText stuck if the decoder fails silently).
+                    val wav16 = withContext(Dispatchers.IO) {
+                        pro.opencode.mobile.data.decodeWavTo16k(bytes)
+                    } ?: throw IllegalStateException("Не удалось разобрать WAV от DeepSeek TTS")
+                    playPcm16(text, wav16.bytes, wav16.sampleRate)
+                    return@launch
+                }
+                // Unique file per request: a cancelled request must never overwrite the new audio.
+                val f = java.io.File(appContext.cacheDir, "tts_reply_${System.nanoTime()}.$ext")
+                audioFile = f
                 withContext(Dispatchers.IO) { f.writeBytes(bytes) }
                 if (speakingText != text) return@launch
+                speechFile = f
                 val mp = android.media.MediaPlayer()
+                mp.setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build(),
+                )
                 mp.setDataSource(f.absolutePath)
-                mp.setOnCompletionListener { done ->
-                    if (speechPlayer === done) speechPlayer = null
-                    if (speakingText == text) speakingText = null
-                    runCatching { done.release() }
+                fun cleanup(p: android.media.MediaPlayer) {
+                    if (speechPlayer === p) speechPlayer = null
+                    if (speechFile === f) speechFile = null
+                    runCatching { p.release() }
+                    runCatching { f.delete() }
                 }
-                mp.setOnErrorListener { err, _, _ ->
-                    if (speechPlayer === err) speechPlayer = null
+                mp.setOnCompletionListener { done ->
                     if (speakingText == text) speakingText = null
-                    runCatching { err.release() }
+                    cleanup(done)
+                }
+                mp.setOnErrorListener { err, what, extra ->
+                    val active = speechPlayer === err && speakingText == text
+                    if (speakingText == text) speakingText = null
+                    cleanup(err)
+                    if (active) notice = "Не удалось воспроизвести озвучку (код $what/$extra)"
                     true
                 }
-                mp.prepare()
-                mp.start()
+                mp.setOnPreparedListener { ready ->
+                    if (speechPlayer !== ready || speakingText != text) {
+                        cleanup(ready)
+                    } else {
+                        ready.start()
+                    }
+                }
                 speechPlayer = mp
+                mp.prepareAsync()
+            } catch (e: CancellationException) {
+                audioFile?.let { runCatching { it.delete() } }
+                if (speakingText == text) speakingText = null
+                throw e
             } catch (e: Exception) {
+                audioFile?.let { runCatching { it.delete() } }
                 if (speakingText == text) speakingText = null
                 val raw = e.message ?: ""
                 notice = when {
+                    provider == pro.opencode.mobile.data.TtsProviders.DEEPSEEK ->
+                        raw.ifBlank { "Не удалось озвучить ответ" }
                     raw.contains("UnsupportedModelError", true) || raw.contains("speech", true) || raw.contains("tts", true) ->
-                        "Нужна модель с поддержкой озвучки речи (TTS)"
+                        "Нужна модель с поддержкой озвучки речи (TTS). Выберите DeepSeek TTS в настройках"
                     else -> raw.ifBlank { "Не удалось озвучить ответ" }
                 }
             }
@@ -1222,11 +1771,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             .filter { it.base64.isNotBlank() }
         if (newText.isBlank() && atts.isEmpty()) return
         viewModelScope.launch {
+            var staged = false
             try {
-                withContext(Dispatchers.IO) {
-                    api.stageRevert(id, messageID, files = false)
-                    api.commitRevert(id)
-                }
+                withContext(Dispatchers.IO) { api.stageRevert(id, messageID, files = false) }
+                staged = true
+                withContext(Dispatchers.IO) { api.commitRevert(id) }
                 val idx = messages.indexOfFirst { it.id == messageID }
                 if (idx >= 0) messages = messages.take(idx)
                 runError = null
@@ -1235,7 +1784,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 scheduleSessionsRefresh(400)
                 sendMessage(newText.trim(), atts)
             } catch (e: Exception) {
-                runCatching { withContext(Dispatchers.IO) { api.clearRevert(id) } }
+                if (staged) runCatching { withContext(Dispatchers.IO) { api.clearRevert(id) } }
                 notice = e.message ?: "Не удалось изменить сообщение"
             }
         }
@@ -1248,11 +1797,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun resetToMessage(messageID: String, revertFiles: Boolean) {
         val id = currentSessionId ?: return
         viewModelScope.launch {
+            var staged = false
             try {
-                withContext(Dispatchers.IO) {
-                    api.stageRevert(id, messageID, files = revertFiles)
-                    api.commitRevert(id)
-                }
+                withContext(Dispatchers.IO) { api.stageRevert(id, messageID, files = revertFiles) }
+                staged = true
+                withContext(Dispatchers.IO) { api.commitRevert(id) }
                 val idx = messages.indexOfFirst { it.id == messageID }
                 if (idx >= 0) messages = messages.take(idx)
                 runError = null
@@ -1261,7 +1810,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 scheduleResync()
                 scheduleSessionsRefresh(400)
             } catch (e: Exception) {
-                runCatching { withContext(Dispatchers.IO) { api.clearRevert(id) } }
+                if (staged) runCatching { withContext(Dispatchers.IO) { api.clearRevert(id) } }
                 notice = e.message ?: "Не удалось сбросить сессию"
             }
         }
@@ -1392,6 +1941,71 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         settings.favoriteProjects = favoriteProjects
     }
 
+    /** Hide/show a project in the Projects tab without touching its sessions or folder. */
+    fun toggleProjectHidden(id: String) {
+        if (id.isBlank()) return
+        hiddenProjects = if (id in hiddenProjects) hiddenProjects - id else hiddenProjects + id
+        settings.hiddenProjects = hiddenProjects
+    }
+
+    /** Remove a project from the app and delete all its root sessions (and subagent trees) on the server. */
+    fun deleteProject(project: ProjectInfo) {
+        val pid = project.id
+        if (pid.isBlank()) return
+        viewModelScope.launch {
+            val ids = LinkedHashSet<String>()
+            sessions.forEach { if (it.projectID == pid) ids.add(it.id) }
+            // Fetch every root session of this project from the server too; validate projectID
+            // in case the server ignores the project filter.
+            runCatching {
+                var cursor: String? = null
+                var pages = 0
+                do {
+                    val page = withContext(Dispatchers.IO) {
+                        api.listSessions(limit = 200, parentID = "null", project = pid, cursor = cursor, order = "desc")
+                    }
+                    page.data.forEach { s -> if (s.projectID == pid) ids.add(s.id) }
+                    cursor = page.nextCursor
+                    pages++
+                } while (cursor != null && pages < 25)
+            }
+            val deleted = ArrayList<String>()
+            var failed = 0
+            for (sid in ids) {
+                val ok = withContext(Dispatchers.IO) { runCatching { api.deleteSession(sid) }.isSuccess }
+                if (ok) deleted.add(sid) else failed++
+            }
+            val deletedSet = deleted.toSet()
+            if (deletedSet.isNotEmpty()) {
+                if (currentSessionId in deletedSet) closeChat()
+                sessions = sessions.filter { it.id !in deletedSet }
+                deletedSet.forEach { sid ->
+                    purgeSessionCacheTree(sid)
+                    settings.removeSessionMcpNames(sid)
+                    settings.removeChatScroll(sid)
+                }
+                persistSessionsCache()
+            }
+            removedProjects = removedProjects + pid
+            settings.removedProjects = removedProjects
+            if (pid in hiddenProjects) {
+                hiddenProjects = hiddenProjects - pid
+                settings.hiddenProjects = hiddenProjects
+            }
+            if (pid in favoriteProjects) {
+                favoriteProjects = favoriteProjects - pid
+                settings.favoriteProjects = favoriteProjects
+            }
+            if (projectFilter == pid) projectFilter = null
+            scheduleSessionsRefresh(400)
+            notice = when {
+                ids.isEmpty() -> "Проект удалён из приложения"
+                failed == 0 -> "Проект удалён · сессий: ${deleted.size}"
+                else -> "Проект скрыт · не удалось удалить сессий: $failed"
+            }
+        }
+    }
+
     fun setAppForeground(v: Boolean) {
         val was = appInForeground
         appInForeground = v
@@ -1415,6 +2029,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (v && !was && configured) {
             backgroundCatchupJob?.cancel()
             if (ssePaused || sseJob?.isActive != true) startSse()
+            resumeShellOutputPolling()
             scheduleResync()
             scheduleGatewayProbe(700, force = true)
         }
@@ -1477,33 +2092,108 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun parentOf(sessionId: String): String? =
+        sessionParents[sessionId]?.takeIf { it.isNotBlank() }
+            ?: sessions.firstOrNull { it.id == sessionId }?.parentID?.takeIf { it.isNotBlank() }
+            ?: currentSession?.takeIf { it.id == sessionId }?.parentID?.takeIf { it.isNotBlank() }
+
+    private fun rootOf(sessionId: String): String {
+        parentOf(sessionId)?.let { rememberSessionParent(sessionId, it) }
+        return sessionTreeRoot(sessionId, sessionParents)
+    }
+
+    /** Cancel a pending finish notification and forget the finished outcome for a new work cycle. */
+    private fun onExecutionStarted(sessionId: String) {
+        if (sessionId.isBlank()) return
+        val root = rootOf(sessionId)
+        finishNotifyJobs.remove(root)?.cancel()
+        if (root == sessionId) rootFinishOutcome.remove(root)
+    }
+
     /**
-     * Post a session-finish notification unless the user is looking at that exact chat
-     * in the foreground. Subagent child sessions never notify (the parent does).
+     * Called on execution.succeeded/failed. Only the root session posts the "Готово" notification,
+     * and only after the whole subagent tree is idle for a short quiet period: a mid-turn reply
+     * (e.g. while subagents are still working and will wake the parent later) is not final.
      */
-    private fun notifySessionFinished(sessionId: String, failed: Boolean, errorText: String? = null) {
-        if (!notificationsEnabled || sessionId.isBlank()) return
-        if (sessionId in subagentSessionIds) return
-        if (appInForeground && currentSessionId == sessionId) return
-        val known = sessions.firstOrNull { it.id == sessionId } ?: currentSession?.takeIf { it.id == sessionId }
+    private fun onExecutionFinished(sessionId: String, failed: Boolean, errorText: String? = null) {
+        if (sessionId.isBlank()) return
+        val knownRoot = run {
+            val hasKnown = sessions.any { it.id == sessionId } || currentSession?.id == sessionId ||
+                parentOf(sessionId) != null
+            if (hasKnown) rootOf(sessionId) else null
+        }
+        if (knownRoot != null) {
+            recordRootOutcome(knownRoot, sessionId, failed, errorText)
+            scheduleFinishNotification(knownRoot)
+            return
+        }
+        viewModelScope.launch {
+            val fetched = withContext(Dispatchers.IO) { runCatching { api.getSession(sessionId) }.getOrNull() }
+            val parent = fetched?.parentID?.takeIf { it.isNotBlank() }
+            if (parent != null) rememberSessionParent(sessionId, parent)
+            val root = if (parent != null) sessionTreeRoot(sessionId, sessionParents) else sessionId
+            recordRootOutcome(root, sessionId, failed, errorText)
+            scheduleFinishNotification(root)
+        }
+    }
+
+    private fun recordRootOutcome(rootId: String, sourceId: String, failed: Boolean, errorText: String?) {
+        if (sourceId == rootId) {
+            rootFinishOutcome[rootId] = failed to errorText
+        } else if (!rootFinishOutcome.containsKey(rootId)) {
+            // A child finished while the root had not reported its own outcome for this cycle.
+            rootFinishOutcome[rootId] = false to null
+        }
+    }
+
+    private fun scheduleFinishNotification(rootId: String, delayMs: Long = 2500L) {
+        if (!notificationsEnabled || rootId.isBlank()) return
+        finishNotifyJobs.remove(rootId)?.cancel()
+        val job = viewModelScope.launch {
+            delay(delayMs)
+            finishNotifyJobs.remove(rootId)
+            if (!notificationsEnabled) return@launch
+            // While any session of the tree is active, work is not finished yet: the parent
+            // will be woken by its subagents, and the next finish event reschedules this check.
+            if (sessionTreeHasActive(rootId, activeSessions, sessionParents)) return@launch
+            if (sessionTreeHasActive(rootId, shellActiveSessions, sessionParents)) return@launch
+            val outcome = rootFinishOutcome.remove(rootId) ?: (false to null)
+            notifyRootFinished(rootId, outcome.first, outcome.second)
+        }
+        finishNotifyJobs[rootId] = job
+    }
+
+    /** Post the final notification for [rootId] unless the user is looking at its chat. */
+    private fun notifyRootFinished(rootId: String, failed: Boolean, errorText: String?) {
+        if (!notificationsEnabled || rootId.isBlank()) return
+        if (rootId in subagentSessionIds) return
+        if (appInForeground) {
+            val viewing = currentSessionId?.let { sessionTreeRoot(it, sessionParents) == rootId } == true
+            if (viewing) return
+        }
+        val known = sessions.firstOrNull { it.id == rootId } ?: currentSession?.takeIf { it.id == rootId }
         if (known != null) {
             if (known.parentID != null) {
-                subagentSessionIds += sessionId
+                subagentSessionIds += rootId
                 return
             }
             showFinishedNotification(known, failed, errorText)
             return
         }
         viewModelScope.launch {
-            val fetched = withContext(Dispatchers.IO) { runCatching { api.getSession(sessionId) }.getOrNull() }
+            val fetched = withContext(Dispatchers.IO) { runCatching { api.getSession(rootId) }.getOrNull() }
             if (fetched == null) return@launch
             if (fetched.parentID != null) {
-                subagentSessionIds += sessionId
+                subagentSessionIds += rootId
                 return@launch
             }
             if (!notificationsEnabled) return@launch
-            if (appInForeground && currentSessionId == sessionId) return@launch
-            showFinishedNotification(fetched, failed, errorText, sessionId)
+            if (appInForeground) {
+                val viewing = currentSessionId?.let { sessionTreeRoot(it, sessionParents) == rootId } == true
+                if (viewing) return@launch
+            }
+            if (sessionTreeHasActive(rootId, activeSessions, sessionParents)) return@launch
+            showFinishedNotification(fetched, failed, errorText, rootId)
         }
     }
 
@@ -1658,9 +2348,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         sessions = root
         projects = projs
         activeSessions = active
-        cache.put("sessions", root.sessionsToJson())
-        cache.put("projects", projs.projectsToJson())
-        cache.put("active", JSONArray(active.toList()).toString())
+        purgeArchivedSessionsCache()
+        persistSessionsCache()
+        withContext(Dispatchers.IO) {
+            cache.put("projects", projs.projectsToJson())
+            cache.put("active", JSONArray(active.toList()).toString())
+        }
         currentSession?.let { cur -> sessions.firstOrNull { it.id == cur.id }?.let { currentSession = it } }
         if (connection != ConnState.ONLINE) connection = ConnState.ONLINE
         // The open chat in the foreground counts as read: mark its latest idle turn viewed.
@@ -1700,11 +2393,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (ok) {
                     val now = System.currentTimeMillis()
                     sessions = sessions.map { if (it.id == s.id) it.copy(archived = now) else it }
+                    purgeSessionCacheTree(s.id)
                     archived++
                 }
             }
             if (archived > 0) {
-                cache.put("sessions", sessions.sessionsToJson())
+                persistSessionsCache()
                 notice = "В архив отправлено: $archived"
             }
         }
@@ -1861,14 +2555,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         contextLoadJob?.cancel()
         lastContextDir = dir
         val keyDir = dir.ifBlank { "default" }
-        if (!force) {
-            cache.get("models:$keyDir")?.let { if (it.isNotBlank()) models = parseCachedModels(it) }
-            cache.get("agents:$keyDir")?.let { if (it.isNotBlank()) agents = parseCachedAgents(it) }
-            cache.get("skills:$keyDir")?.let { if (it.isNotBlank()) skills = parseCachedSkills(it) }
-            cache.get("commands:$keyDir")?.let { if (it.isNotBlank()) commands = parseCachedCommands(it) }
-        }
         contextLoadJob = viewModelScope.launch {
             try {
+                if (!force) {
+                    val cached = withContext(Dispatchers.IO) {
+                        CachedContext(
+                            models = cache.get("models:$keyDir")?.takeIf { it.isNotBlank() }?.let { parseCachedModels(it) },
+                            agents = cache.get("agents:$keyDir")?.takeIf { it.isNotBlank() }?.let { parseCachedAgents(it) },
+                            skills = cache.get("skills:$keyDir")?.takeIf { it.isNotBlank() }?.let { parseCachedSkills(it) },
+                            commands = cache.get("commands:$keyDir")?.takeIf { it.isNotBlank() }?.let { parseCachedCommands(it) },
+                        )
+                    }
+                    if (lastContextDir != dir) return@launch
+                    cached.models?.let { models = it }
+                    cached.agents?.let { agents = it }
+                    cached.skills?.let { skills = it }
+                    cached.commands?.let { commands = it }
+                }
                 val m = withContext(Dispatchers.IO) { api.listModels(dir.ifBlank { null }) }
                 val a = withContext(Dispatchers.IO) { api.listAgents(dir.ifBlank { null }) }
                 val d = runCatching { withContext(Dispatchers.IO) { api.getDefaultModel(dir.ifBlank { null }) } }.getOrNull()
@@ -1881,11 +2584,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (cm != null) commands = cm
                 if (d != null) defaultModel = d
                 modelsDir = dir
-                cache.put("models:$keyDir", m.modelsToJson())
-                cache.put("agents:$keyDir", a.agentsToJson())
-                sk?.let { cache.put("skills:$keyDir", it.skillsToJson()) }
-                cm?.let { cache.put("commands:$keyDir", it.commandsToJson()) }
-                d?.let { cache.put("default_model:$keyDir", it.toJson().toString()) }
+                withContext(Dispatchers.IO) {
+                    cache.put("models:$keyDir", m.modelsToJson())
+                    cache.put("agents:$keyDir", a.agentsToJson())
+                    sk?.let { cache.put("skills:$keyDir", it.skillsToJson()) }
+                    cm?.let { cache.put("commands:$keyDir", it.commandsToJson()) }
+                    d?.let { cache.put("default_model:$keyDir", it.toJson().toString()) }
+                }
             } catch (_: Exception) {
             }
         }
@@ -2072,7 +2777,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val viewed = maxOf(s.viewed ?: 0L, targetIdle)
         sessions = sessions.map { if (it.id == id) it.copy(viewed = viewed) else it }
         if (currentSession?.id == id) currentSession = currentSession?.copy(viewed = viewed)
-        cache.put("sessions", sessions.sessionsToJson())
+        persistSessionsCache()
         if (!configured) return
         viewModelScope.launch {
             runCatching { withContext(Dispatchers.IO) { api.viewSession(id, targetIdle) } }
@@ -2114,17 +2819,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun loadOverviewPreviews(force: Boolean) {
         val targets = unreadOverviewSessions(sessions, activeRootSessions)
         val targetIds = targets.map { it.id }.toSet()
-        val result = HashMap<String, String>()
-        val stale = ArrayList<SessionInfo>()
-        for (s in targets) {
-            val cached = cachedOverviewPreview(s.id)
-            if (!force && cached != null && cached.first == s.updated) {
-                result[s.id] = cached.second
-            } else {
-                overviewPreviews[s.id]?.let { result[s.id] = it }
-                stale.add(s)
+        val (result, stale) = withContext(Dispatchers.IO) {
+            val cachedResult = HashMap<String, String>()
+            val staleList = ArrayList<SessionInfo>()
+            for (s in targets) {
+                val cached = cachedOverviewPreview(s.id)
+                if (!force && cached != null && cached.first == s.updated) {
+                    cachedResult[s.id] = cached.second
+                } else {
+                    staleList.add(s)
+                }
             }
+            cachedResult to staleList
         }
+        for (s in stale) overviewPreviews[s.id]?.let { result[s.id] = it }
         overviewPreviews = result
         if (stale.isEmpty() || connection != ConnState.ONLINE) return
         val sem = Semaphore(4)
@@ -2139,14 +2847,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }.awaitAll()
         }
+        val fetchedItems = fetched.filterNotNull()
+        val archivedIds = fetchedItems.map { it.first }.filter { isSessionArchivedForCache(it) }.toSet()
         val merged = HashMap(result)
-        for (item in fetched.filterNotNull()) {
-            val (id, updated, text) = item
-            cache.put("overview_preview:$id", JSONObject().put("updated", updated).put("text", text).toString())
-            merged[id] = text
+        val bytes = withContext(Dispatchers.IO) {
+            for ((id, updated, text) in fetchedItems) {
+                if (id !in archivedIds) {
+                    cache.put("overview_preview:$id", JSONObject().put("updated", updated).put("text", text).toString())
+                }
+                merged[id] = text
+            }
+            cache.approximateBytes()
         }
         overviewPreviews = merged.filterKeys { it in targetIds }
-        cacheBytes = cache.approximateBytes()
+        cacheBytes = bytes
     }
 
     /**
@@ -2237,6 +2951,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun openSessionInternal(id: String, hint: SessionInfo?) {
         overviewOpen = false
+        stopAllShellOutputPolling()
         currentSessionId = id
         chatError = null
         runError = null
@@ -2249,14 +2964,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val s = hint ?: sessions.firstOrNull { it.id == id }
         currentSession = s
         if (s != null && s.hasUnreadReply) markSessionViewed(id, s.idle)
-        val cachedRaw = cache.get("messages:$id")
-        messages = if (cachedRaw != null) {
-            runCatching { parseMessages(JSONArray(cachedRaw)) }.getOrDefault(emptyList()).also { reconcileShellMessages(id, it) }
-        } else emptyList()
+        if (s != null && settings.sessionMcpNames(id) != null) {
+            val mcpTargetDir = s.locationDir
+            viewModelScope.launch {
+                reconcileSessionMcpInternal(id, mcpTargetDir)
+                if (currentSessionId == id && mcpSessionId == id) refreshMcp()
+            }
+        }
+        // Load the cached transcript off the main thread; the network refresh below overwrites it.
+        messages = emptyList()
         hasMoreOlder = false
         olderCursor = null
-        messagesLoading = messages.isEmpty()
+        messagesLoading = true
         sending = false
+        val archived = s?.isArchived == true
+        viewModelScope.launch {
+            val cached = withContext(Dispatchers.IO) {
+                if (archived) {
+                    cache.remove("messages:$id")
+                    emptyList()
+                } else {
+                    val raw = cache.get("messages:$id") ?: return@withContext emptyList()
+                    runCatching { parseMessages(JSONArray(raw)) }.getOrDefault(emptyList())
+                }
+            }
+            if (currentSessionId == id && messages.isEmpty() && cached.isNotEmpty()) {
+                messages = cached
+                reconcileShellMessages(id, cached, s?.locationDir.orEmpty())
+                resumeShellOutputPolling()
+                messagesLoading = false
+            }
+        }
         val dir = s?.locationDir ?: ""
         if (dir.isNotBlank()) ensureContext(dir)
         viewModelScope.launch {
@@ -2292,6 +3030,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             openSessionInternal(prev, null)
             return
         }
+        stopAllShellOutputPolling()
         currentSessionId = null
         currentSession = null
         messages = emptyList()
@@ -2340,10 +3079,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun refreshMessagesInternal(id: String) {
         val (raw, next) = fetchRecentMessages(id, startCursor = null, targetUserMessages = 10)
         if (currentSessionId != id) return
-        val asc = raw.reversed()
-        val parsed = asc.map { parseMessage(it) }
+        val archived = isSessionArchivedForCache(id) || currentSession?.isArchived == true
+        val (parsed, cacheBytesNow) = withContext(Dispatchers.IO) {
+            val asc = raw.reversed()
+            val msgs = asc.map { parseMessage(it) }
+            val rawArr = JSONArray()
+            asc.forEach { rawArr.put(it) }
+            if (archived) {
+                // Archived chats are loaded from the server only and never grow the cache again.
+                cache.remove("messages:$id")
+            } else {
+                cache.put("messages:$id", rawArr.toString())
+            }
+            msgs to cache.approximateBytes()
+        }
+        if (currentSessionId != id) return
         messages = parsed
-        reconcileShellMessages(id, parsed)
+        reconcileShellMessages(id, parsed, currentSession?.locationDir.orEmpty())
+        resumeShellOutputPolling()
         // Latest pages are requested newest-first, so older messages are behind cursor.next.
         hasMoreOlder = next != null
         olderCursor = next
@@ -2351,10 +3104,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         chatError = null
         streamIndex.clear()
         clearPendingDeltas()
-        val rawArr = JSONArray()
-        asc.forEach { rawArr.put(it) }
-        cache.put("messages:$id", rawArr.toString())
-        cacheBytes = cache.approximateBytes()
+        cacheBytes = cacheBytesNow
     }
 
     fun loadOlder() {
@@ -2366,9 +3116,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val (raw, next) = fetchRecentMessages(id, startCursor = cursor, targetUserMessages = 10)
                 if (currentSessionId != id) return@launch
-                val older = raw.reversed().map { parseMessage(it) }
+                val older = withContext(Dispatchers.IO) { raw.reversed().map { parseMessage(it) } }
+                if (currentSessionId != id) return@launch
                 messages = older + messages
-                reconcileShellMessages(id, messages)
+                reconcileShellMessages(id, messages, currentSession?.locationDir.orEmpty())
                 olderCursor = next
                 hasMoreOlder = next != null
             } catch (e: Exception) {
@@ -2397,10 +3148,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Default agent for a new chat: build when present, otherwise the first visible primary agent. */
+    /** Default agent for a new chat: the one chosen in Settings, otherwise build / first primary. */
     fun defaultAgentId(): String? {
         val primary = agents.filter { it.isPrimary && !it.hidden }
+        val preferred = settings.defaultAgentId
+        if (preferred.isNotBlank()) primary.firstOrNull { it.id == preferred }?.let { return it.id }
         return primary.firstOrNull { it.id == "build" }?.id ?: primary.firstOrNull()?.id
+    }
+
+    fun changeDefaultAgent(agentId: String) {
+        settings.defaultAgentId = agentId
+        notice = "Агент по умолчанию: " + agentName(agentId)
     }
 
     /** Creates a session right away (project "+") without asking for a project or agent. */
@@ -2427,7 +3185,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val s = withContext(Dispatchers.IO) { api.createSession(dir, agent, effectiveModel) }
                 sessions = listOf(s) + sessions.filter { it.id != s.id }
-                cache.put("sessions", sessions.sessionsToJson())
+                persistSessionsCache()
                 settings.lastDirectory = dir
                 rememberModel(effectiveModel ?: s.model)
                 sessionBackStack = emptyList()
@@ -2461,7 +3219,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 withContext(Dispatchers.IO) { api.updateSession(id, title = title) }
                 sessions = sessions.map { if (it.id == id) it.copy(title = title) else it }
                 if (currentSession?.id == id) currentSession = currentSession?.copy(title = title)
-                cache.put("sessions", sessions.sessionsToJson())
+                persistSessionsCache()
             } catch (e: Exception) {
                 notice = e.message ?: "Не удалось переименовать"
             }
@@ -2498,7 +3256,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val prev = sessions.firstOrNull { it.id == id }?.autoApprove
         sessions = sessions.map { if (it.id == id) it.copy(autoApprove = enabled) else it }
         if (currentSession?.id == id) currentSession = currentSession?.copy(autoApprove = enabled)
-        cache.put("sessions", sessions.sessionsToJson())
+        persistSessionsCache()
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { api.updateSession(id, autoApprove = enabled) }
@@ -2513,7 +3271,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 sessions = sessions.map { if (it.id == id) it.copy(autoApprove = prev ?: false) else it }
                 if (currentSession?.id == id) currentSession = currentSession?.copy(autoApprove = prev ?: false)
-                cache.put("sessions", sessions.sessionsToJson())
+                persistSessionsCache()
                 notice = e.message ?: "Не удалось изменить авто-решения"
             }
         }
@@ -2522,7 +3280,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setArchived(id: String, archived: Boolean) {
         val now = System.currentTimeMillis()
         sessions = sessions.map { if (it.id == id) it.copy(archived = if (archived) now else null) else it }
-        cache.put("sessions", sessions.sessionsToJson())
+        if (archived) purgeSessionCacheTree(id)
+        persistSessionsCache()
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { api.updateSession(id, archived = archived) }
@@ -2537,15 +3296,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteSession(id: String) {
         val backup = sessions
         sessions = sessions.filter { it.id != id }
-        cache.put("sessions", sessions.sessionsToJson())
+        persistSessionsCache()
         cache.remove("messages:$id")
+        settings.removeSessionMcpNames(id)
+        settings.removeChatScroll(id)
         if (currentSessionId == id) closeChat()
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { api.deleteSession(id) }
             } catch (e: Exception) {
                 sessions = backup
-                cache.put("sessions", sessions.sessionsToJson())
+                persistSessionsCache()
                 notice = e.message ?: "Не удалось удалить сессию"
             }
         }
@@ -2556,7 +3317,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val s = withContext(Dispatchers.IO) { api.forkSession(id) }
                 sessions = listOf(s) + sessions
-                cache.put("sessions", sessions.sessionsToJson())
+                persistSessionsCache()
                 openSession(s.id)
                 notice = "Создано ответвление сессии"
             } catch (e: Exception) {
@@ -2620,7 +3381,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 withContext(Dispatchers.IO) { api.setModel(id, model) }
                 rememberModel(model)
-                cache.put("sessions", sessions.sessionsToJson())
+                persistSessionsCache()
             } catch (e: Exception) {
                 currentSession = currentSession?.copy(model = prev)
                 sessions = sessions.map { if (it.id == id) it.copy(model = prev) else it }
@@ -2637,7 +3398,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { api.setAgent(id, agentId) }
-                cache.put("sessions", sessions.sessionsToJson())
+                persistSessionsCache()
             } catch (e: Exception) {
                 currentSession = currentSession?.copy(agent = prev)
                 notice = e.message ?: "Не удалось сменить агента"
@@ -2778,8 +3539,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val id = currentSessionId ?: return
         viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) { api.interrupt(id) }
+                val interrupted = withContext(Dispatchers.IO) { api.interrupt(id) }
+                if (!interrupted) {
+                    notice = "Сервер не подтвердил остановку"
+                    scheduleSessionsRefresh(300)
+                    scheduleChatReconcile(id, 150)
+                    return@launch
+                }
                 activeSessions = activeSessions - id
+                scheduleSessionsRefresh(300)
+                // A prompt queued while the agent was busy must not stay stuck after stopping:
+                // switching pending user items to "steer" wakes the session execution again.
+                delay(250)
+                val waiting = withContext(Dispatchers.IO) {
+                    runCatching { api.listInbox(id) }.getOrNull().orEmpty()
+                }.filter { it.type == "user" }
+                if (waiting.isNotEmpty()) {
+                    for (item in waiting) {
+                        runCatching { withContext(Dispatchers.IO) { api.setInboxDelivery(id, item.id, "steer") } }
+                    }
+                    if (currentSessionId == id) {
+                        val ids = waiting.map { it.id }.toSet()
+                        inbox = inbox.map { if (it.id in ids) it.copy(delivery = "steer") else it }
+                    }
+                    delay(350)
+                    if (currentSessionId == id) {
+                        refreshFormsAndInbox(id)
+                        scheduleChatReconcile(id, 250)
+                        scheduleSessionsRefresh(300)
+                    }
+                }
             } catch (e: Exception) {
                 notice = e.message ?: "Не удалось остановить"
             }
@@ -2801,22 +3590,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // MCP
     // =======================================================================
 
-    fun openMcp(dir: String? = null) {
-        val target = dir ?: mcpDir.ifBlank { pickDefaultDir() }
-        if (target != mcpDir) {
-            mcpDir = target
-            mcpServers = cache.get("mcp:${target.ifBlank { "default" }}")?.let { parseCachedMcp(it) } ?: emptyList()
-            mcpError = null
+    /** Opens the MCP sheet for a concrete chat/session, scoped to its project directory. */
+    fun openSessionMcp(session: SessionInfo) {
+        val dir = session.locationDir
+        val sid = session.id
+        mcpSessionId = sid
+        if (dir != mcpDir) {
+            mcpDir = dir
+            mcpServers = cache.get("mcp:${dir.ifBlank { "default" }}")?.let { parseCachedMcp(it) } ?: emptyList()
         }
-        refreshMcp()
+        mcpError = null
+        viewModelScope.launch {
+            reconcileSessionMcpInternal(sid, dir)
+            if (currentSessionId == sid && mcpSessionId == sid) refreshMcp()
+        }
     }
 
-    fun changeMcpDir(dir: String) {
-        if (dir == mcpDir) return
-        mcpDir = dir
-        mcpServers = cache.get("mcp:${dir.ifBlank { "default" }}")?.let { parseCachedMcp(it) } ?: emptyList()
-        mcpError = null
-        refreshMcp()
+    fun closeMcp() {
+        mcpSessionId = ""
     }
 
     fun refreshMcp() {
@@ -2838,9 +3629,43 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun connectedMcpNames(list: List<McpServer>): Set<String> =
+        list.filter { it.status == "connected" || it.status == "pending" }.map { it.name }.toSet()
+
+    /**
+     * Applies a session's saved MCP set to the server runtime for its project directory.
+     * Sessions without a saved set leave the server's current state untouched.
+     */
+    private suspend fun reconcileSessionMcpInternal(sessionId: String, dir: String) {
+        val saved = settings.sessionMcpNames(sessionId) ?: return
+        val list = runCatching {
+            withContext(Dispatchers.IO) { api.listMcp(dir.ifBlank { null }) }
+        }.getOrNull() ?: return
+        for (s in list) {
+            if (currentSessionId != sessionId) return
+            val want = s.name in saved
+            val isOn = s.status == "connected" || s.status == "pending"
+            runCatching {
+                if (want && !isOn) {
+                    withContext(Dispatchers.IO) { api.mcpConnect(s.name, dir.ifBlank { null }) }
+                } else if (!want && isOn) {
+                    withContext(Dispatchers.IO) { api.mcpDisconnect(s.name, dir.ifBlank { null }) }
+                }
+            }
+        }
+    }
+
+    private fun updateSessionMcpSet(sessionId: String, transform: (Set<String>) -> Set<String>) {
+        if (sessionId.isBlank()) return
+        val current = settings.sessionMcpNames(sessionId) ?: connectedMcpNames(mcpServers)
+        settings.setSessionMcpNames(sessionId, transform(current))
+    }
+
     fun toggleMcp(server: McpServer, enable: Boolean) {
         val dir = mcpDir
+        val sid = mcpSessionId
         val name = server.name
+        updateSessionMcpSet(sid) { if (enable) it + name else it - name }
         mcpBusy = mcpBusy + name
         mcpError = null
         mcpServers = mcpServers.map {
@@ -2876,9 +3701,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun addMcpServer(name: String, config: JSONObject) {
         val dir = mcpDir
+        val sid = mcpSessionId
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { api.mcpAdd(name, config, dir.ifBlank { null }) }
+                updateSessionMcpSet(sid) { it + name }
                 notice = "MCP-сервер «$name» добавлен"
                 refreshMcp()
             } catch (e: Exception) {
@@ -2889,9 +3716,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun removeMcpServer(server: McpServer) {
         val dir = mcpDir
+        val sid = mcpSessionId
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { api.mcpRemove(server.name, dir.ifBlank { null }) }
+                if (sid.isNotBlank()) {
+                    settings.sessionMcpNames(sid)?.let { saved ->
+                        settings.setSessionMcpNames(sid, saved - server.name)
+                    }
+                }
                 mcpServers = mcpServers.filter { it.name != server.name }
                 cache.put("mcp:${dir.ifBlank { "default" }}", mcpServers.mcpToJson())
                 notice = "MCP-сервер «${server.name}» удалён из конфигурации"
@@ -3051,11 +3884,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         settings.googleSpeechLanguage = googleSpeechLanguage
     }
 
+    /** Saves the text-to-speech provider, DeepSeek voice and the shared DeepSeek API key. */
+    fun saveTtsSettings(provider: String, voice: String, deepseekKey: String) {
+        val p = pro.opencode.mobile.data.TtsProviders.normalize(provider)
+        ttsProvider = p
+        settings.ttsProvider = p
+        val v = pro.opencode.mobile.data.DeepSeekTtsVoices.normalize(voice)
+        ttsVoice = v
+        settings.ttsVoice = v
+        deepseekApiKey = deepseekKey.trim()
+        settings.deepseekApiKey = deepseekApiKey
+    }
+
     fun clearCache() {
-        cache.clear()
-        overviewPreviews = emptyMap()
-        cacheBytes = cache.approximateBytes()
-        notice = "Кэш очищен"
+        viewModelScope.launch {
+            val bytes = withContext(Dispatchers.IO) {
+                cache.clear()
+                cache.approximateBytes()
+            }
+            overviewPreviews = emptyMap()
+            cacheBytes = bytes
+            notice = "Кэш очищен"
+        }
     }
 
     // =======================================================================
@@ -3127,15 +3977,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val title = data.optString("title")
                 sessions = sessions.map { if (it.id == id) it.copy(title = title) else it }
                 if (currentSession?.id == id) currentSession = currentSession?.copy(title = title)
-                cache.put("sessions", sessions.sessionsToJson())
+                persistSessionsCache()
             }
             "session.deleted" -> {
                 val id = data.optString("sessionID")
                 sessions = sessions.filter { it.id != id }
                 if (currentSessionId == id) closeChat()
-                cache.put("sessions", sessions.sessionsToJson())
+                persistSessionsCache()
             }
-            "session.archived", "session.unarchived", "session.moved" -> scheduleSessionsRefresh(300)
+            "session.archived" -> {
+                val id = data.optString("sessionID").ifBlank { data.optString("id") }
+                if (id.isNotBlank()) {
+                    val now = System.currentTimeMillis()
+                    sessions = sessions.map { if (it.id == id) it.copy(archived = now) else it }
+                    purgeSessionCacheTree(id)
+                }
+                scheduleSessionsRefresh(300)
+            }
+            "session.unarchived", "session.moved" -> scheduleSessionsRefresh(300)
             "session.model.selected" -> {
                 val id = data.optString("sessionID")
                 val model = ModelRef.parse(data.optJSONObject("model"))
@@ -3160,7 +4019,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             "session.status" -> {
                 val id = data.optString("sessionID")
                 val st = data.optJSONObject("status")?.optString("type") ?: "idle"
-                if (st == "idle") activeSessions = activeSessions - id else activeSessions = activeSessions + id
+                if (st == "idle") {
+                    activeSessions = activeSessions - id
+                } else {
+                    activeSessions = activeSessions + id
+                    onExecutionStarted(id)
+                }
                 pauseSseIfIdleInBackground()
             }
             "session.shell.started" -> {
@@ -3176,32 +4040,42 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (sid == currentSessionId) scheduleChatReconcile(sid, 150)
                 if (appInForeground) scheduleSessionsRefresh(300)
             }
+            "shell.exited", "shell.deleted" -> {
+                val shellId = data.optString("id").ifBlank { data.optJSONObject("info")?.optString("id").orEmpty() }
+                val sid = removeRunningShellById(shellId)
+                if (sid != null && sid == currentSessionId) scheduleChatReconcile(sid, 200)
+                if (appInForeground) scheduleSessionsRefresh(300)
+            }
             "session.execution.started" -> {
                 val id = data.optString("sessionID")
                 activeSessions = activeSessions + id
+                onExecutionStarted(id)
                 if (currentSessionId == id) runError = null
                 if (appInForeground) scheduleSessionsRefresh(500)
             }
             "session.execution.succeeded" -> {
                 val sid = data.optString("sessionID")
-                if (data.optString("parentID").isNotBlank()) subagentSessionIds += sid
+                val parent = data.optString("parentID")
+                if (parent.isNotBlank()) rememberSessionParent(sid, parent)
                 finishExecution(sid)
-                notifySessionFinished(sid, failed = false)
+                onExecutionFinished(sid, failed = false)
             }
             "session.execution.failed" -> {
                 val id = data.optString("sessionID")
-                if (data.optString("parentID").isNotBlank()) subagentSessionIds += id
+                val parent = data.optString("parentID")
+                if (parent.isNotBlank()) rememberSessionParent(id, parent)
                 val msg = data.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
                     ?: data.optJSONObject("error")?.optString("type") ?: "Выполнение завершилось с ошибкой"
                 if (currentSessionId == id) runError = msg
                 finishExecution(id)
-                notifySessionFinished(id, failed = true, errorText = msg)
+                onExecutionFinished(id, failed = true, errorText = msg)
             }
             "session.execution.interrupted" -> finishExecution(data.optString("sessionID"))
             "session.idle" -> finishExecution(data.optString("sessionID"))
             "session.step.started" -> {
                 val sid = data.optString("sessionID")
                 activeSessions = activeSessions + sid
+                onExecutionStarted(sid)
                 if (sid == currentSessionId) {
                     ensureAssistant(
                         msgId = data.optString("assistantMessageID"),
@@ -3268,8 +4142,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             "session.tool.progress" -> if (data.optString("sessionID") == currentSessionId) {
-                updateTool(data.optString("assistantMessageID"), data.optString("id")) { t ->
-                    t.copy(metadata = data.optJSONObject("metadata") ?: t.metadata)
+                val msgId = data.optString("assistantMessageID")
+                val callId = data.optString("id")
+                val metadata = data.optJSONObject("metadata")
+                updateTool(msgId, callId) { t ->
+                    t.copy(metadata = metadata ?: t.metadata)
+                }
+                val shellId = metadata?.optString("shellID")?.takeIf { it.isNotBlank() && it != "null" }
+                if (shellId != null) {
+                    val sid = currentSessionId ?: ""
+                    val dir = resolveSessionDir(sid)
+                    ensureShellOutputPolling(msgId, callId, shellId, dir)
+                    val toolNow = messages.firstOrNull { it.id == msgId }
+                        ?.content?.firstOrNull { it is ContentPart.Tool && it.callId == callId } as? ContentPart.Tool
+                    val entry = RunningShell(
+                        sessionId = sid,
+                        shellId = shellId,
+                        command = toolNow?.input?.optString("command").orEmpty().ifBlank { toolNow?.inputText.orEmpty() },
+                        started = toolNow?.ran ?: toolNow?.created?.takeIf { it > 0 } ?: System.currentTimeMillis(),
+                        cwd = dir,
+                    )
+                    upsertRunningShell(entry)
+                    ensureBackgroundShellTracking(entry)
                 }
             }
             "session.tool.success" -> if (data.optString("sessionID") == currentSessionId) {
@@ -3342,13 +4236,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val fid = data.optString("id")
                 forms = forms.filter { it.id != fid }
             }
-            "mcp.status.changed" -> if (mcpDir.isNotBlank() || mcpServers.isNotEmpty()) {
+            "mcp.status.changed" -> if (mcpSessionId.isNotBlank() && mcpSessionId == currentSessionId) {
                 mcpPollJob?.cancel()
                 mcpPollJob = viewModelScope.launch {
                     delay(250)
                     val dir = mcpDir
                     runCatching { withContext(Dispatchers.IO) { api.listMcp(dir.ifBlank { null }) } }.getOrNull()?.let { list ->
-                        if (mcpDir == dir) {
+                        if (mcpDir == dir && mcpSessionId.isNotBlank()) {
                             mcpServers = list
                             cache.put("mcp:${dir.ifBlank { "default" }}", list.mcpToJson())
                         }
@@ -3363,7 +4257,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         "server.connected",
         "session.execution.started", "session.execution.succeeded", "session.execution.failed",
         "session.execution.interrupted", "session.idle", "session.status",
-        "session.shell.started", "session.shell.ended",
+        "session.shell.started", "session.shell.ended", "shell.exited", "shell.deleted",
         "permission.asked", "permission.requested", "permission.replied",
         "form.created", "form.replied", "form.cancelled",
         -> true
@@ -3374,6 +4268,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (id.isBlank()) return
         flushPendingDeltasNow()
         activeSessions = activeSessions - id
+        if (currentSessionId == id) stopAllShellOutputPolling()
         if (!appInForeground) {
             // Keep battery cost to a single coalesced catch-up (or none) when hidden.
             scheduleBackgroundCatchup()
@@ -3656,10 +4551,96 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         messages = copy
     }
 
+    private fun isShellToolName(name: String): Boolean = name.lowercase() in setOf("shell", "bash")
+
+    private fun shellIdOf(tool: ContentPart.Tool): String? {
+        if (!isShellToolName(tool.name)) return null
+        tool.metadata?.optString("shellID")?.takeIf { it.isNotBlank() && it != "null" }?.let { return it }
+        return shellIdInText.find(tool.output)?.groupValues?.getOrNull(1)
+    }
+
+    /** Stop polling live shell output for every tracked tool (session switch/close/finish). */
+    private fun stopAllShellOutputPolling() {
+        shellOutputJobs.values.forEach { it.cancel() }
+        shellOutputJobs.clear()
+        shellOutputIds.clear()
+    }
+
+    private fun stopShellOutputPolling(callId: String) {
+        shellOutputJobs.remove(callId)?.cancel()
+        shellOutputIds.remove(callId)
+    }
+
+    /** Poll `/api/shell/{id}/output` for a running shell tool and stream its output into the card. */
+    private fun ensureShellOutputPolling(msgId: String, callId: String, shellId: String, dir: String = "") {
+        if (callId.isBlank() || shellId.isBlank() || !appInForeground) return
+        if (shellOutputIds[callId] == shellId && shellOutputJobs[callId]?.isActive == true) return
+        shellOutputJobs.remove(callId)?.cancel()
+        shellOutputIds[callId] = shellId
+        val queryDir = dir.ifBlank { resolveSessionDir(currentSessionId ?: "") }.ifBlank { null }
+        shellOutputJobs[callId] = viewModelScope.launch {
+            var failures = 0
+            while (isActive) {
+                if (!appInForeground) {
+                    delay(800)
+                    continue
+                }
+                val tool = messages.firstOrNull { it.id == msgId }
+                    ?.content?.firstOrNull { it is ContentPart.Tool && it.callId == callId } as? ContentPart.Tool
+                if (tool == null || (tool.status != "running" && tool.status != "streaming")) break
+                val page = runCatching {
+                    withContext(Dispatchers.IO) { api.getShellOutput(shellId, limit = 1_500_000, dir = queryDir) }
+                }.getOrNull()
+                if (page == null) {
+                    failures++
+                    if (failures >= 5) break
+                    delay(700)
+                    continue
+                }
+                failures = 0
+                val out = page.output
+                if (out.isNotEmpty()) {
+                    val tail = if (out.length > 120_000) out.takeLast(120_000) else out
+                    if (shellOutputsMap[shellId] != tail) shellOutputsMap = shellOutputsMap + (shellId to tail)
+                    // Avoid recomposing the whole chat when the output has not changed.
+                    if (tail != tool.output) {
+                        updateTool(msgId, callId) { t ->
+                            if (t.status == "running" || t.status == "streaming") t.copy(output = tail) else t
+                        }
+                    }
+                }
+                delay(650)
+            }
+            if (shellOutputIds[callId] == shellId) {
+                shellOutputJobs.remove(callId)
+                shellOutputIds.remove(callId)
+            }
+        }
+    }
+
+    /** On opening/refreshing a chat, resume pollers for shell tools that are still running. */
+    private fun resumeShellOutputPolling() {
+        val dir = currentSession?.locationDir.orEmpty()
+        val running = HashMap<String, Pair<String, String>>() // callId -> msgId to shellId
+        messages.forEach { m ->
+            if (m.type != "assistant") return@forEach
+            m.content.forEach { p ->
+                if (p is ContentPart.Tool && (p.status == "running" || p.status == "streaming")) {
+                    shellIdOf(p)?.let { running[p.callId] = m.id to it }
+                }
+            }
+        }
+        val activeIds = running.keys
+        shellOutputJobs.keys.filter { it !in activeIds }.forEach { stopShellOutputPolling(it) }
+        if (!appInForeground) return
+        running.forEach { (callId, pair) -> ensureShellOutputPolling(pair.first, callId, pair.second, dir) }
+    }
+
     private fun toolFinished(
         msgId: String, callId: String, status: String,
         output: String, error: String?, metadata: JSONObject?, files: List<FileDiff>,
     ) {
+        stopShellOutputPolling(callId)
         val idx = messages.indexOfFirst { it.id == msgId }
         if (idx < 0) return
         val m = messages[idx]
@@ -3686,6 +4667,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val copy = messages.toMutableList()
         copy[idx] = m.copy(content = newContent)
         messages = copy
+        val toolAfter = newContent.getOrNull(if (tIdx < 0) newContent.lastIndex else tIdx) as? ContentPart.Tool
+        if (toolAfter != null && isShellToolName(toolAfter.name)) {
+            val sid = currentSessionId
+            val shellId = metadata?.optString("shellID")?.takeIf { it.isNotBlank() && it != "null" }
+                ?: shellIdInText.find(output)?.groupValues?.getOrNull(1)
+                ?: shellIdOf(toolAfter)
+            val background = shellId != null && (
+                output.contains("moved to the background", ignoreCase = true) ||
+                    output.contains("You will be notified automatically", ignoreCase = true)
+                )
+            if (sid != null && shellId != null && background) {
+                val dir = currentSession?.locationDir.orEmpty().ifBlank { resolveSessionDir(sid) }
+                val entry = RunningShell(
+                    sessionId = sid,
+                    shellId = shellId,
+                    command = toolAfter.input?.optString("command").orEmpty().ifBlank { toolAfter.inputText },
+                    started = toolAfter.ran ?: toolAfter.created.takeIf { it > 0 } ?: System.currentTimeMillis(),
+                    cwd = dir,
+                )
+                upsertRunningShell(entry)
+                ensureBackgroundShellTracking(entry)
+            } else if (sid != null && shellId != null) {
+                removeRunningShell(sid, shellId)
+            }
+        }
     }
 }
 

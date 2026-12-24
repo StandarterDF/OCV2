@@ -70,7 +70,6 @@ import pro.opencode.mobile.ui.TerminalScreen
 import pro.opencode.mobile.ui.ChatScreen
 import pro.opencode.mobile.ui.edgeSwipeBack
 import pro.opencode.mobile.ui.LocalIsDark
-import pro.opencode.mobile.ui.McpScreen
 import pro.opencode.mobile.ui.NewChatSheet
 import pro.opencode.mobile.ui.OnboardingScreen
 import pro.opencode.mobile.ui.OpenCodeTheme
@@ -189,7 +188,6 @@ private data class TabItem(val key: String, val label: String, val icon: ImageVe
 private val Tabs = listOf(
     TabItem("chats", "Чаты", Icons.Rounded.ChatBubbleOutline, Icons.Rounded.ChatBubble),
     TabItem("projects", "Проекты", Icons.Rounded.FolderOpen, Icons.Rounded.FolderOpen),
-    TabItem("mcp", "MCP", Icons.Rounded.Extension, Icons.Rounded.Extension),
     TabItem("settings", "Настройки", Icons.Rounded.Settings, Icons.Rounded.Settings),
 )
 
@@ -203,7 +201,6 @@ private fun TabContent(tab: String, vm: AppViewModel, onOpenChats: () -> Unit, o
             // "+" next to a project starts a session immediately with the default agent (Build).
             onNewChat = { dir -> vm.createSessionQuick(dir) },
         )
-        "mcp" -> McpScreen(vm)
         "settings" -> SettingsScreen(vm)
     }
 }
@@ -310,7 +307,7 @@ private fun WideRoot(vm: AppViewModel, twoPane: Boolean) {
         )
         VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         if (twoPane && tab != "chats") {
-            // Settings / MCP / Projects use the full width on tablets instead of a cramped column.
+            // Settings / Projects use the full width on tablets instead of a cramped column.
             Box(modifier = Modifier.weight(1f).fillMaxHeight().statusBarsPadding()) {
                 TabContent(
                     tab = tab,

@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.QrCodeScanner
@@ -52,6 +53,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -100,7 +102,9 @@ fun SettingsScreen(vm: AppViewModel) {
     var clearOpen by remember { mutableStateOf(false) }
     var showHiddenModels by remember { mutableStateOf(false) }
     var showVoiceProvider by remember { mutableStateOf(false) }
+    var showTtsProvider by remember { mutableStateOf(false) }
     var showPluginHub by remember { mutableStateOf(false) }
+    var showDefaultAgent by remember { mutableStateOf(false) }
     var profileDialog by remember { mutableStateOf<ProfileDialogRequest?>(null) }
     var deleteProfileTarget by remember { mutableStateOf<ServerProfile?>(null) }
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -436,6 +440,26 @@ fun SettingsScreen(vm: AppViewModel) {
                             onCheckedChange = { vm.changeShowReasoning(it) },
                         )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable { showDefaultAgent = true }.padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val currentAgent = vm.defaultAgentId()
+                            val accent = agentColor(currentAgent)
+                            Icon(Icons.Rounded.SmartToy, contentDescription = null, tint = accent, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Агент по умолчанию", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+                                Text(
+                                    "Для новых чатов: ${vm.agentName(currentAgent)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = accent,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                            Icon(Icons.Rounded.ChevronRight, contentDescription = "Выбрать агента", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
                         Row(modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Rounded.FormatSize, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
                             Spacer(Modifier.width(12.dp))
@@ -486,6 +510,23 @@ fun SettingsScreen(vm: AppViewModel) {
                                 Text("Провайдер: ${vm.voiceProviderLabel}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             Icon(Icons.Rounded.ChevronRight, contentDescription = "Выбрать провайдера", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable { showTtsProvider = true }.padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Rounded.VolumeUp, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Озвучка ответов", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+                                Text(
+                                    "Провайдер: ${vm.ttsProviderLabel}" + if (vm.ttsProvider == pro.opencode.mobile.data.TtsProviders.DEEPSEEK) " · ${vm.ttsVoiceLabel}" else "",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Icon(Icons.Rounded.ChevronRight, contentDescription = "Выбрать провайдера озвучки", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
                         }
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
                         SettingSwitchRow(
@@ -708,8 +749,14 @@ fun SettingsScreen(vm: AppViewModel) {
     if (showVoiceProvider) {
         VoiceProviderSheet(vm, onDismiss = { showVoiceProvider = false })
     }
+    if (showTtsProvider) {
+        TtsProviderSheet(vm, onDismiss = { showTtsProvider = false })
+    }
     if (showPluginHub) {
         PluginHubSheet(vm, onDismiss = { showPluginHub = false })
+    }
+    if (showDefaultAgent) {
+        DefaultAgentSheet(vm, onDismiss = { showDefaultAgent = false })
     }
 }
 

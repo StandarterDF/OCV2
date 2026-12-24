@@ -88,6 +88,9 @@ object ExplorerFiles {
         "ico" -> "image/x-icon"
         "md", "markdown", "mdx" -> "text/markdown"
         "txt", "log", "csv", "tsv" -> "text/plain"
+        "apk" -> "application/vnd.android.package-archive"
+        "zip" -> "application/zip"
+        "pdf" -> "application/pdf"
         else -> "application/octet-stream"
     }
 

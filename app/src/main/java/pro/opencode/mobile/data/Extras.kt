@@ -16,6 +16,7 @@ data class FormField(
     val hidden: Boolean = false,
     val placeholder: String? = null,
     val options: List<FormOption> = emptyList(),
+    val custom: Boolean = false,
     val defaultText: String = "",
     val defaultBool: Boolean = false,
     val defaultList: List<String> = emptyList(),
@@ -56,6 +57,7 @@ fun parseFormInfo(o: JSONObject): FormInfo {
                     hidden = f.optBoolean("hidden", false),
                     placeholder = f.optString("placeholder").takeIf { it.isNotBlank() },
                     options = opts,
+                    custom = f.optBoolean("custom", false),
                     defaultText = when (def) {
                         is String, is Number, is Boolean -> def.toString()
                         else -> ""

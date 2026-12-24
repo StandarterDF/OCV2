@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -56,6 +58,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,6 +67,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import pro.opencode.mobile.AppViewModel
 import pro.opencode.mobile.data.McpServer
+import pro.opencode.mobile.data.SessionInfo
 
 private fun mcpStatusColor(status: String): Color = when (status) {
     "connected" -> AccentGreen
@@ -81,158 +85,155 @@ private fun mcpStatusText(status: String): String = when (status) {
     else -> "отключён"
 }
 
+/**
+ * MCP section of a chat: servers of this session's project directory, with per-session
+ * enable/disable remembered in app settings and applied to the server runtime.
+ */
 @Composable
-fun McpScreen(vm: AppViewModel) {
-    var showDirPicker by remember { mutableStateOf(false) }
+fun McpSheet(vm: AppViewModel, session: SessionInfo, onDismiss: () -> Unit) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showAdd by remember { mutableStateOf(false) }
     var removeTarget by remember { mutableStateOf<McpServer?>(null) }
 
-    LaunchedEffect(Unit) {
-        if (vm.mcpDir.isBlank()) vm.openMcp() else vm.refreshMcp()
+    LaunchedEffect(session.id) {
+        vm.openSessionMcp(session)
     }
 
     val connected = vm.mcpServers.count { it.status == "connected" }
     val failed = vm.mcpServers.count { it.status == "failed" || it.status == "needs_auth" }
     val disabled = vm.mcpServers.count { it.status == "disabled" }
+    val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.82f).dp
 
-    LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
-        item(key = "hdr") {
-            Column {
-                ScreenTitle(
-                    title = "MCP-серверы",
-                    subtitle = "подключение и отключение без перезапуска",
-                    actions = {
-                        if (vm.mcpLoading) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.primary)
-                        IconButton(onClick = { vm.refreshMcp() }) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "Обновить", tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    },
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = maxHeight)
+                .navigationBarsPadding()
+                .padding(bottom = 24.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Rounded.Extension, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("MCP", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
+                    Text(
+                        text = "ДЛЯ ЭТОЙ СЕССИИ · ${vm.projectNameFor(session).uppercase()}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (vm.mcpLoading) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.primary)
+                IconButton(onClick = { vm.refreshMcp() }) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "Обновить", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Закрыть", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "ВКЛЮЧЕНО $connected  /  ВЫКЛЮЧЕНО $disabled" + if (failed > 0) "  /  ПРОБЛЕМЫ $failed" else "",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
                 )
-                // Location selector: MCP config is per-folder
                 Surface(
-                    onClick = { showDirPicker = true },
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    onClick = { showAdd = true },
+                    shape = RoundedCornerShape(4.dp),
+                    color = MaterialTheme.colorScheme.primary,
                 ) {
-                    Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(11.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("ПАПКА ПРОЕКТА", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Spacer(Modifier.height(2.dp))
+                    Row(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("ДОБАВИТЬ", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+
+            LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f, fill = false), contentPadding = PaddingValues(bottom = 12.dp)) {
+                if (vm.mcpError != null) {
+                    item(key = "error") {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = AccentRed.copy(alpha = 0.08f),
+                            border = BorderStroke(1.dp, AccentRed.copy(alpha = 0.3f)),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                        ) {
+                            Row(modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = AccentRed, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(vm.mcpError ?: "", style = MaterialTheme.typography.bodySmall, color = AccentRed, modifier = Modifier.weight(1f), maxLines = 3, overflow = TextOverflow.Ellipsis)
+                                TextButton(onClick = { vm.refreshMcp() }) { Text("Повторить") }
+                            }
+                        }
+                    }
+                }
+
+                if (vm.mcpServers.isEmpty() && vm.mcpLoading) {
+                    item(key = "loading") {
+                        Column(modifier = Modifier.fillMaxWidth().padding(vertical = 36.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp, color = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.height(10.dp))
+                            Text("Загружаем MCP-серверы…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                } else if (vm.mcpServers.isEmpty()) {
+                    item(key = "empty") {
+                        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(Icons.Rounded.Extension, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(30.dp))
+                            Spacer(Modifier.height(8.dp))
+                            Text("MCP-серверы не настроены", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+                            Spacer(Modifier.height(4.dp))
                             Text(
-                                text = vm.mcpDir.ifBlank { "по умолчанию (папка сервера)" },
-                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                "Для папки этого проекта нет MCP-серверов. Добавьте удалённый по URL или локальный по команде — включить их можно будет прямо здесь, для этой сессии.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        Icon(Icons.Rounded.ChevronRight, contentDescription = "Сменить папку", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
                     }
                 }
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("ВКЛЮЧЕНО $connected  /  ВЫКЛЮЧЕНО $disabled" + if (failed > 0) "  /  ПРОБЛЕМЫ $failed" else "", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    Surface(
-                        onClick = { showAdd = true },
-                        shape = RoundedCornerShape(4.dp),
-                        color = MaterialTheme.colorScheme.primary,
-                    ) {
-                        Row(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Rounded.Add, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("ДОБАВИТЬ", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold)
-                        }
+
+                val sorted = vm.mcpServers.sortedBy {
+                    when (it.status) {
+                        "connected" -> 0
+                        "pending" -> 1
+                        "failed" -> 2
+                        "needs_auth" -> 3
+                        else -> 4
                     }
                 }
-                Spacer(Modifier.height(10.dp))
-            }
-        }
+                items(sorted, key = { it.name }) { server ->
+                    McpCard(
+                        server = server,
+                        busy = vm.mcpBusy.contains(server.name),
+                        onToggle = { enable -> vm.toggleMcp(server, enable) },
+                        onRemove = { removeTarget = server },
+                    )
+                }
 
-        if (vm.mcpError != null) {
-            item(key = "error") {
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = AccentRed.copy(alpha = 0.08f),
-                    border = BorderStroke(1.dp, AccentRed.copy(alpha = 0.3f)),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                ) {
-                    Row(modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = AccentRed, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(vm.mcpError ?: "", style = MaterialTheme.typography.bodySmall, color = AccentRed, modifier = Modifier.weight(1f), maxLines = 3, overflow = TextOverflow.Ellipsis)
-                        TextButton(onClick = { vm.refreshMcp() }) { Text("Повторить") }
-                    }
+                item(key = "footer") {
+                    Text(
+                        text = "Набор включённых серверов запоминается для этой сессии и применяется при её открытии. Настройки папки на компьютере при этом не меняются.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                    )
                 }
             }
-        }
-
-        if (vm.mcpServers.isEmpty() && vm.mcpLoading) {
-            item(key = "loading") {
-                Column(modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(modifier = Modifier.size(26.dp), strokeWidth = 2.5.dp, color = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.height(10.dp))
-                    Text("Загружаем MCP-серверы…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-        } else if (vm.mcpServers.isEmpty()) {
-            item(key = "empty") {
-                EmptyState(
-                    icon = Icons.Rounded.Extension,
-                    title = "MCP-серверы не настроены",
-                    text = "Для этой папки нет MCP-серверов. Добавьте удалённый сервер по URL или локальный по команде — он появится в списке, и его можно будет включать одним касанием.",
-                    actionLabel = "Добавить сервер",
-                    onAction = { showAdd = true },
-                )
-            }
-        }
-
-        val sorted = vm.mcpServers.sortedBy {
-            when (it.status) {
-                "connected" -> 0
-                "pending" -> 1
-                "failed" -> 2
-                "needs_auth" -> 3
-                else -> 4
-            }
-        }
-        items(sorted, key = { it.name }) { server ->
-            McpCard(
-                server = server,
-                busy = vm.mcpBusy.contains(server.name),
-                onToggle = { enable -> vm.toggleMcp(server, enable) },
-                onRemove = { removeTarget = server },
-            )
-        }
-
-        item(key = "footer") {
-            Text(
-                text = "Переключатель подключает или отключает сервер в текущем запуске OpenCode — перезапуск не нужен. Изменения не записываются в opencode.json: чтобы закрепить настройку, отредактируйте конфигурацию на компьютере. Удаление из списка убирает сервер из конфигурации.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
-            )
         }
     }
 
-    if (showDirPicker) {
-        DirectoryPickerSheet(
-            title = "Папка для MCP",
-            subtitle = "Список серверов и их состояние зависят от папки проекта",
-            vm = vm,
-            currentDir = vm.mcpDir,
-            onPick = { vm.changeMcpDir(it) },
-            onDismiss = { showDirPicker = false },
-        )
-    }
     if (showAdd) {
         AddMcpSheet(vm, onDismiss = { showAdd = false })
     }

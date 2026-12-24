@@ -43,6 +43,24 @@ fun activeRootSessions(
     return out
 }
 
+/** Walks `parents` up to the root session id (or returns `id` when it has no known parent). */
+fun sessionTreeRoot(id: String, parents: Map<String, String>): String {
+    var cur = id
+    val seen = HashSet<String>()
+    while (seen.add(cur)) {
+        val parent = parents[cur]?.takeIf { it.isNotBlank() } ?: return cur
+        cur = parent
+    }
+    return cur
+}
+
+/** True when any session of [rootId]'s tree (root itself or a descendant) is running right now. */
+fun sessionTreeHasActive(
+    rootId: String,
+    activeIds: Set<String>,
+    parents: Map<String, String>,
+): Boolean = activeIds.any { sessionTreeRoot(it, parents) == rootId }
+
 /**
  * Root sessions that should be auto-archived: untouched longer than [days] days,
  * not archived already, not pinned, not running and not the open chat.

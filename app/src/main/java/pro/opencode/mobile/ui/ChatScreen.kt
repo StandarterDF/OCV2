@@ -80,6 +80,7 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -110,6 +111,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -117,6 +119,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -194,7 +197,12 @@ import pro.opencode.mobile.util.loadImageAttachment
 import pro.opencode.mobile.util.renderAnnotatedBitmap
 import pro.opencode.mobile.util.saveBitmapToGallery
 import pro.opencode.mobile.util.shareBitmap
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 
 /**
  * Suggestion menu above the composer text: "/" lists commands, "@" lists skills and subagents.
@@ -257,6 +265,45 @@ private fun ComposerSuggestionPanel(items: List<ComposerSuggestion>, onPick: (Co
 }
 
 /** Compact monospace selector for the composer toolbar (agent / model). */
+/** Finds the original subagent tool call behind a `<background-result>` card (or builds a task-only stand-in). */
+private fun findSubagentToolForResult(
+    messages: List<UiMessage>,
+    result: BackgroundResult,
+    report: UiMessage,
+): ContentPart.Tool {
+    val sid = result.sessionID ?: report.childSessionID
+    var fallback: ContentPart.Tool? = null
+    for (m in messages.asReversed()) {
+        if (m.type != "assistant") continue
+        for (p in m.content.asReversed()) {
+            if (!isSubagentTool(p)) continue
+            val tool = p as ContentPart.Tool
+            val info = subagentInfo(tool)
+            if (sid != null && info.childSessionId == sid) return tool
+            if (fallback == null && result.description?.isNotBlank() == true && info.description == result.description) {
+                fallback = tool
+            }
+        }
+    }
+    if (fallback != null) return fallback
+    val input = JSONObject().apply {
+        result.agent?.takeIf { it.isNotBlank() }?.let { put("agent", it) }
+        result.description?.takeIf { it.isNotBlank() }?.let { put("description", it) }
+    }
+    val metadata = JSONObject().apply {
+        sid?.takeIf { it.isNotBlank() }?.let { put("sessionID", it) }
+        put("status", result.state ?: "completed")
+    }
+    return ContentPart.Tool(
+        callId = "bg_" + report.id,
+        name = "subagent",
+        status = if (result.state == "failed" || result.state == "error") "error" else "completed",
+        input = input,
+        output = result.body,
+        metadata = metadata,
+    )
+}
+
 @Composable
 private fun ComposerSelector(
     text: String,
@@ -288,12 +335,17 @@ fun ChatScreen(vm: AppViewModel) {
     val todos = remember(vm.messages) { extractTodos(vm.messages) }
     val todosActive = todos.isNotEmpty() && todos.any { !it.isDone }
     val rows = remember(vm.messages) { buildChatRows(vm.messages) }
+    val activeShells = remember(vm.runningShells, vm.sessionParents, sessionId) {
+        vm.runningShellsForSession(sessionId ?: "")
+    }
 
     var showMenu by remember { mutableStateOf(false) }
+    var showMcp by remember { mutableStateOf(false) }
     var showInfo by remember { mutableStateOf(false) }
     var showModelPicker by remember { mutableStateOf(false) }
     var showAgentPicker by remember { mutableStateOf(false) }
     var showTodos by remember { mutableStateOf(false) }
+    var showBackgroundShells by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
     var showDiff by remember { mutableStateOf(false) }
     var revertTarget by remember { mutableStateOf<String?>(null) }
@@ -304,6 +356,7 @@ fun ChatScreen(vm: AppViewModel) {
     val lastAssistantId = remember(vm.messages) { vm.messages.lastOrNull { it.type == "assistant" }?.id }
     val currentId = sessionId ?: ""
     var detailTool by remember { mutableStateOf<ContentPart.Tool?>(null) }
+    var subagentTaskTool by remember { mutableStateOf<ContentPart.Tool?>(null) }
     var renameOpen by remember { mutableStateOf(false) }
     var deleteOpen by remember { mutableStateOf(false) }
     // Draft is restored per session and saved on every edit.
@@ -481,6 +534,9 @@ fun ChatScreen(vm: AppViewModel) {
         }
     }
     var pendingScrollToBottom by remember { mutableStateOf(false) }
+    var initialScrollDone by remember(sessionId) { mutableStateOf(false) }
+    /** True while the viewport should follow the true bottom as content (images, streaming) changes height. */
+    var stickToBottom by remember(sessionId) { mutableStateOf(true) }
     val lastRowKey = rows.lastOrNull()?.key
     val lastMsg = vm.messages.lastOrNull()
     val lastMsgVersion = (lastMsg?.text?.length ?: 0) + (lastMsg?.content?.sumOf { p ->
@@ -490,15 +546,89 @@ fun ChatScreen(vm: AppViewModel) {
             is ContentPart.Tool -> (p.output.length + (p.inputText.length))
         }
     } ?: 0)
+    val latestRows by rememberUpdatedState(rows)
+    val latestSessionId by rememberUpdatedState(sessionId)
+    val latestInitialScrollDone by rememberUpdatedState(initialScrollDone)
+    fun saveScrollPosition() {
+        val sid = latestSessionId ?: return
+        if (!latestInitialScrollDone) return
+        val currentRows = latestRows
+        if (currentRows.isEmpty()) return
+        val value = if (atBottom || !listState.canScrollForward) {
+            "bottom"
+        } else {
+            val idx = listState.firstVisibleItemIndex
+            val key = currentRows.getOrNull(idx)?.key ?: return
+            "${listState.firstVisibleItemScrollOffset}\n$key"
+        }
+        vm.settings.setChatScroll(sid, value)
+    }
+    // Restore the last viewed position (or the bottom on first open) once messages arrive.
+    LaunchedEffect(sessionId, rows.isNotEmpty()) {
+        if (initialScrollDone || rows.isEmpty()) return@LaunchedEffect
+        val saved = sessionId?.let { vm.settings.chatScroll(it) }
+        var restored = false
+        if (saved != null && saved != "bottom") {
+            val nl = saved.indexOf('\n')
+            val offset = if (nl > 0) saved.substring(0, nl).toIntOrNull() ?: 0 else 0
+            val key = if (nl > 0) saved.substring(nl + 1) else ""
+            val idx = if (key.isNotEmpty()) rows.indexOfFirst { it.key == key } else -1
+            if (idx >= 0) {
+                stickToBottom = false
+                listState.scrollToItem(idx, offset)
+                restored = true
+                // If the saved row ends up at the very bottom, keep following the end on growth.
+                if (!listState.canScrollForward) stickToBottom = true
+            }
+        }
+        if (!restored) {
+            stickToBottom = true
+            listState.scrollToItem(rows.size - 1, Int.MAX_VALUE)
+        }
+        initialScrollDone = true
+    }
     LaunchedEffect(lastRowKey, lastMsgVersion) {
-        if (rows.isNotEmpty() && (atBottom || pendingScrollToBottom) && !listState.isScrollInProgress) {
+        if (!initialScrollDone) return@LaunchedEffect
+        if (rows.isNotEmpty() && (stickToBottom || pendingScrollToBottom) && !listState.isScrollInProgress) {
             pendingScrollToBottom = false
             listState.scrollToItem(rows.size - 1, Int.MAX_VALUE)
         }
     }
-    LaunchedEffect(sessionId) {
-        if (rows.isNotEmpty()) {
-            listState.scrollToItem(rows.size - 1, Int.MAX_VALUE)
+    // Keep the true bottom pinned while the last messages load/measure (async images, markdown).
+    LaunchedEffect(sessionId, listState) {
+        snapshotFlow { atBottom }.collect { bottom ->
+            if (!bottom && initialScrollDone && stickToBottom && !listState.isScrollInProgress) {
+                val currentRows = latestRows
+                if (currentRows.isNotEmpty()) listState.scrollToItem(currentRows.size - 1, Int.MAX_VALUE)
+            }
+        }
+    }
+    // Persist the viewport after user scrolling finishes, when leaving the chat and on app stop.
+    LaunchedEffect(listState) {
+        var wasScrolling = false
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+            if (wasScrolling && !scrolling) {
+                if (pendingScrollToBottom) {
+                    pendingScrollToBottom = false
+                    stickToBottom = true
+                    val currentRows = latestRows
+                    if (currentRows.isNotEmpty()) listState.scrollToItem(currentRows.size - 1, Int.MAX_VALUE)
+                }
+                stickToBottom = atBottom || !listState.canScrollForward
+                saveScrollPosition()
+            }
+            wasScrolling = scrolling
+        }
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) saveScrollPosition()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            saveScrollPosition()
         }
     }
     // Paging older history: remember the first visible message row and restore its exact
@@ -531,7 +661,10 @@ fun ChatScreen(vm: AppViewModel) {
     fun send() {
         if (input.isBlank() && attachments.isEmpty()) return
         val steering = running
-        if (!steering) pendingScrollToBottom = true
+        if (!steering) {
+            pendingScrollToBottom = true
+            stickToBottom = true
+        }
         vm.sendMessage(input.trim(), attachments, whileRunning = steering)
         updateInput("")
         attachments = emptyList()
@@ -609,9 +742,9 @@ fun ChatScreen(vm: AppViewModel) {
                         }
                         DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }, containerColor = MaterialTheme.colorScheme.surfaceContainerHigh) {
                             DropdownMenuItem(
-                                text = { Text("Переименовать") },
-                                leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
-                                onClick = { showMenu = false; renameOpen = true },
+                                text = { Text("MCP") },
+                                leadingIcon = { Icon(Icons.Rounded.Extension, contentDescription = null) },
+                                onClick = { showMenu = false; showMcp = true },
                             )
                             DropdownMenuItem(
                                 text = { Text("Файлы проекта") },
@@ -710,6 +843,7 @@ fun ChatScreen(vm: AppViewModel) {
                     vm.runError?.let { err -> ErrorBanner(text = err, onDismiss = { vm.dismissRunError() }) }
                     vm.chatError?.let { err -> ErrorBanner(text = err, onDismiss = { vm.dismissChatError() }) }
                     if (todosActive) TodoBar(items = todos, onClick = { showTodos = true })
+                    if (activeShells.isNotEmpty()) BackgroundShellBar(shells = activeShells, onClick = { showBackgroundShells = true })
                     if (attachments.isNotEmpty()) {
                         Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -960,18 +1094,32 @@ fun ChatScreen(vm: AppViewModel) {
                 onSaveToProject = { saveAttachMessage = row.msg },
                 onReset = { resetRevertFiles = true; resetTarget = row.msg.id },
                 onAttachImage = { attachBitmap(it) },
+                onSpeak = { vm.toggleSpeak(row.msg.text) },
+                speaking = vm.speakingText == row.msg.text,
             )
                             is ChatRow.SubagentResultRow -> {
                                 val res = remember(row.msg.text) { parseBackgroundResult(row.msg.text) }
                                 if (res != null) {
                                     val sid = res.sessionID ?: row.msg.childSessionID
                                     val st = res.state?.lowercase()
+                                    val statsStateRunning = st == "running" || st == "pending" || st == "in_progress"
                                     LaunchedEffect(sid, st) {
-                                        if (sid != null) vm.ensureSubagentStats(sid, refresh = st == "running" || st == "pending")
+                                        if (sid != null) {
+                                            vm.ensureSubagentStats(sid, refresh = statsStateRunning)
+                                            while (statsStateRunning) {
+                                                delay(2000)
+                                                vm.ensureSubagentStats(sid, refresh = true)
+                                            }
+                                        }
                                     }
                                     SubagentResultCard(
                                         result = res,
                                         stats = sid?.let { vm.subagentStats[it] },
+                                        childActive = sid?.let { it in vm.activeSessions },
+                                        hasSessionId = sid != null,
+                                        onLongClick = {
+                                            subagentTaskTool = findSubagentToolForResult(vm.messages, res, row.msg)
+                                        },
                                         onClick = {
                                             val parent = vm.currentSession
                                             if (sid != null) {
@@ -991,7 +1139,12 @@ fun ChatScreen(vm: AppViewModel) {
                                         },
                                     )
                                 } else {
-                                    UserMessage(row.msg, onAttachImage = { attachBitmap(it) })
+                                    UserMessage(
+                                        row.msg,
+                                        onAttachImage = { attachBitmap(it) },
+                                        onSpeak = { vm.toggleSpeak(row.msg.text) },
+                                        speaking = vm.speakingText == row.msg.text,
+                                    )
                                 }
                             }
                             is ChatRow.ShellResultRow -> {
@@ -1032,6 +1185,7 @@ fun ChatScreen(vm: AppViewModel) {
                 if (!atBottom) {
                     Surface(
                         onClick = {
+                            stickToBottom = true
                             scope.launch {
                                 if (rows.isNotEmpty()) listState.animateScrollToItem(rows.size - 1, Int.MAX_VALUE)
                             }
@@ -1081,10 +1235,14 @@ fun ChatScreen(vm: AppViewModel) {
     }
     if (showModelPicker) ModelPickerSheet(vm, onDismiss = { showModelPicker = false })
     if (showAgentPicker) AgentPickerSheet(vm, onDismiss = { showAgentPicker = false })
+    if (showMcp && session != null) {
+        McpSheet(vm, session, onDismiss = { showMcp = false; vm.closeMcp() })
+    }
     if (showInfo && session != null) {
         SessionInfoSheet(vm, session, onDismiss = { showInfo = false }, onRename = { renameOpen = true }, onDelete = { deleteOpen = true }, onModel = { showModelPicker = true })
     }
     if (showTodos) TodosSheet(todos, onDismiss = { showTodos = false })
+    if (showBackgroundShells) BackgroundShellsSheet(vm, sessionId, onDismiss = { showBackgroundShells = false })
     if (showDiff && sessionId != null) SessionDiffSheet(vm, sessionId, onDismiss = { showDiff = false })
     resetTarget?.let { mid ->
         AlertDialog(
@@ -1245,8 +1403,15 @@ fun ChatScreen(vm: AppViewModel) {
     }
     detailTool?.let { tool ->
         CompositionLocalProvider(LocalMarkdownImage provides { alt, url -> ChatImage(vm, alt, url) }) {
-            ToolDetailSheet(tool = tool, onDismiss = { detailTool = null })
+            ToolDetailSheet(
+                tool = tool,
+                onDismiss = { detailTool = null },
+                onInterrupt = if (running) { { vm.stopCurrent() } } else null,
+            )
         }
+    }
+    subagentTaskTool?.let { tool ->
+        SubagentSheet(vm = vm, tool = tool, initialTab = "task", onDismiss = { subagentTaskTool = null })
     }
     if (renameOpen && session != null) {
         RenameSessionDialog(vm, session.id, session.title, onDismiss = { renameOpen = false })
@@ -1343,10 +1508,31 @@ private fun ErrorBanner(text: String, onDismiss: () -> Unit) {
     }
 }
 
+private data class DecodedBitmap(val loading: Boolean, val bitmap: Bitmap?)
+
+/** Decodes a base64 image off the main thread so chat images do not freeze scrolling. */
+@Composable
+private fun rememberDecodedBitmap(data: String?, maxSide: Int? = null): DecodedBitmap {
+    val key = data ?: ""
+    var state by remember(key, maxSide) { mutableStateOf(DecodedBitmap(true, null)) }
+    LaunchedEffect(key, maxSide) {
+        state = DecodedBitmap(
+            loading = false,
+            bitmap = if (data.isNullOrBlank()) null else withContext(Dispatchers.Default) { decodeBase64Image(data, maxSide) },
+        )
+    }
+    return state
+}
+
 @Composable
 private fun AttachmentChip(a: UiAttachment, onRemove: () -> Unit, onEdited: (UiAttachment) -> Unit = {}) {
     val isImage = a.mime.startsWith("image/")
-    val thumb = if (isImage) remember(a.base64) { decodeBase64Image(a.base64, maxSide = 220) } else null
+    val decodedThumb = if (isImage) rememberDecodedBitmap(a.base64, maxSide = 220) else DecodedBitmap(false, null)
+    val thumb = decodedThumb.bitmap
+    if (isImage && decodedThumb.loading) {
+        Box(modifier = Modifier.size(66.dp).clip(RoundedCornerShape(5.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh))
+        return
+    }
     if (isImage && thumb != null) {
         var preview by remember { mutableStateOf(false) }
         var editViewer by remember { mutableStateOf(false) }
@@ -1388,11 +1574,11 @@ private fun AttachmentChip(a: UiAttachment, onRemove: () -> Unit, onEdited: (UiA
             }
         }
         if (preview) {
-            val full = remember(a.base64) { decodeBase64Image(a.base64) } ?: thumb
+            val full = rememberDecodedBitmap(a.base64).bitmap ?: thumb
             ImageViewerDialog(full, a.name, onDismiss = { preview = false })
         }
         if (editViewer) {
-            val full = remember(a.base64) { decodeBase64Image(a.base64) } ?: thumb
+            val full = rememberDecodedBitmap(a.base64).bitmap ?: thumb
             ImageViewerDialog(
                 bmp = full,
                 title = a.name,
@@ -1432,6 +1618,8 @@ private fun UserMessage(
     onSaveToProject: () -> Unit = {},
     onReset: () -> Unit = {},
     onAttachImage: ((Bitmap) -> Unit)? = null,
+    onSpeak: () -> Unit = {},
+    speaking: Boolean = false,
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -1443,11 +1631,13 @@ private fun UserMessage(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .pointerInput(msg.id) {
-                detectTapGestures(onLongPress = { pos ->
-                    menuOffset = with(density) { DpOffset(pos.x.toDp(), pos.y.toDp()) }
-                    msgMenu = true
-                })
+            .pointerInput(msg.id, selectable) {
+                if (!selectable) {
+                    detectTapGestures(onLongPress = { pos ->
+                        menuOffset = with(density) { DpOffset(pos.x.toDp(), pos.y.toDp()) }
+                        msgMenu = true
+                    })
+                }
             },
     ) {
         // The amber rule is drawn behind the column, so it ends exactly where the message ends.
@@ -1496,31 +1686,47 @@ private fun UserMessage(
                 var viewerFile by remember(msg.id) { mutableStateOf<AttachmentInfo?>(null) }
                 if (imageFiles.size == 1) {
                     val f = imageFiles[0]
-                    val bmp = remember(f.data) { decodeBase64Image(f.data, maxSide = 960) }
-                    if (bmp != null) {
-                        val ratio = (bmp.width.toFloat() / bmp.height.coerceAtLeast(1)).coerceIn(0.3f, 3.5f)
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = f.name ?: "Изображение",
-                            contentScale = ContentScale.Fit,
+                    val decoded = rememberDecodedBitmap(f.data, maxSide = 960)
+                    val bmp = decoded.bitmap
+                    when {
+                        decoded.loading -> Box(
                             modifier = Modifier
                                 .widthIn(max = 240.dp)
-                                .heightIn(max = 280.dp)
-                                .aspectRatio(ratio)
+                                .height(160.dp)
                                 .clip(RoundedCornerShape(4.dp))
-                                .clickable { viewerFile = f },
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                         )
-                    } else {
-                        AttachmentView(f)
+                        bmp != null -> {
+                            val ratio = (bmp.width.toFloat() / bmp.height.coerceAtLeast(1)).coerceIn(0.3f, 3.5f)
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = f.name ?: "Изображение",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .widthIn(max = 240.dp)
+                                    .heightIn(max = 280.dp)
+                                    .aspectRatio(ratio)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clickable { viewerFile = f },
+                            )
+                        }
+                        else -> AttachmentView(f)
                     }
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         imageFiles.chunked(3).forEach { rowItems ->
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 rowItems.forEach { f ->
-                                    val bmp = remember(f.data) { decodeBase64Image(f.data, maxSide = 512) }
-                                    if (bmp != null) {
-                                        Image(
+                                    val decoded = rememberDecodedBitmap(f.data, maxSide = 512)
+                                    val bmp = decoded.bitmap
+                                    when {
+                                        decoded.loading -> Box(
+                                            modifier = Modifier
+                                                .size(96.dp)
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                                        )
+                                        bmp != null -> Image(
                                             bitmap = bmp.asImageBitmap(),
                                             contentDescription = f.name ?: "Изображение",
                                             contentScale = ContentScale.Crop,
@@ -1529,8 +1735,7 @@ private fun UserMessage(
                                                 .clip(RoundedCornerShape(4.dp))
                                                 .clickable { viewerFile = f },
                                         )
-                                    } else {
-                                        AttachmentView(f)
+                                        else -> AttachmentView(f)
                                     }
                                 }
                             }
@@ -1539,7 +1744,7 @@ private fun UserMessage(
                 }
                 viewerFile?.let { f ->
                     // Fullscreen shows the full-resolution image, not the thumbnail.
-                    val full = remember(f.data) { decodeBase64Image(f.data) }
+                    val full = rememberDecodedBitmap(f.data).bitmap
                     if (full != null) ImageViewerDialog(full, f.name ?: "", onDismiss = { viewerFile = null }, onAttach = onAttachImage)
                 }
             }
@@ -1594,6 +1799,17 @@ private fun UserMessage(
                     text = { Text("Поделиться") },
                     leadingIcon = { Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(17.dp)) },
                     onClick = { msgMenu = false; shareText(context, msg.text) },
+                )
+                DropdownMenuItem(
+                    text = { Text(if (speaking) "Остановить озвучку" else "Озвучить") },
+                    leadingIcon = {
+                        Icon(
+                            if (speaking) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    },
+                    onClick = { msgMenu = false; onSpeak() },
                 )
                 DropdownMenuItem(
                     text = { Text(if (selectable) "Завершить выделение" else "Выделить текст") },
@@ -1723,14 +1939,18 @@ private fun FormCard(form: FormInfo, onReply: (JSONObject) -> Unit, onCancel: ()
                                 }
                             }
                             "multiselect" -> {
-                                @Suppress("UNCHECKED_CAST")
-                                val sel = (valueOf(f) as? List<String> ?: emptyList()).toSet()
+                                val selected: List<String> = when (val raw = state[f.key] ?: f.defaultList) {
+                                    is List<*> -> raw.filterIsInstance<String>()
+                                    is Set<*> -> raw.filterIsInstance<String>()
+                                    else -> emptyList()
+                                }
+                                val sel = selected.toSet()
                                 f.options.chunked(2).forEach { rowOpts ->
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                                         rowOpts.forEach { op ->
                                             val on = op.value in sel
                                             Surface(
-                                                onClick = { state[f.key] = if (on) sel - op.value else sel + op.value },
+                                                onClick = { state[f.key] = if (on) selected - op.value else selected + op.value },
                                                 shape = RoundedCornerShape(4.dp),
                                                 color = if (on) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                                                 border = BorderStroke(1.dp, if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
@@ -1747,12 +1967,59 @@ private fun FormCard(form: FormInfo, onReply: (JSONObject) -> Unit, onCancel: ()
                                         if (rowOpts.size == 1) Spacer(Modifier.weight(1f))
                                     }
                                 }
+                                if (f.custom) {
+                                    var draft by remember(form.id, f.key) { mutableStateOf("") }
+                                    val extras = selected.filter { v -> f.options.none { it.value == v } }
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        OutlinedTextField(
+                                            value = draft,
+                                            onValueChange = { draft = it },
+                                            singleLine = true,
+                                            placeholder = { Text("Свой вариант", style = MaterialTheme.typography.bodySmall) },
+                                            textStyle = MaterialTheme.typography.bodySmall,
+                                            shape = RoundedCornerShape(6.dp),
+                                            colors = fieldColors(),
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Surface(
+                                            onClick = {
+                                                val v = draft.trim()
+                                                if (v.isNotEmpty() && v !in selected) {
+                                                    state[f.key] = selected + v
+                                                    draft = ""
+                                                }
+                                            },
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = if (draft.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                        ) {
+                                            Text(
+                                                "Добавить",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = if (draft.isNotBlank()) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                            )
+                                        }
+                                    }
+                                    extras.forEach { v ->
+                                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                            Text(v, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f))
+                                            Text(
+                                                "Убрать",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.clip(RoundedCornerShape(4.dp)).clickable { state[f.key] = selected - v }.padding(horizontal = 6.dp, vertical = 3.dp),
+                                            )
+                                        }
+                                    }
+                                }
                             }
                             else -> {
                                 if (f.options.isNotEmpty() && f.type == "string") {
-                                    // string with options behaves like a single choice
+                                    // string with options behaves like a single choice; `custom` also allows typing an own answer
+                                    val current = state[f.key] as? String ?: f.defaultText
                                     f.options.forEach { op ->
-                                        val on = (state[f.key] as? String ?: f.defaultText) == op.value
+                                        val on = current == op.value
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
                                             modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)).clickable { state[f.key] = op.value }
@@ -1771,6 +2038,36 @@ private fun FormCard(form: FormInfo, onReply: (JSONObject) -> Unit, onCancel: ()
                                                 Text(op.label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
                                                 if (op.description.isNotBlank()) Text(op.description, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                             }
+                                        }
+                                    }
+                                    if (f.custom) {
+                                        val customText = if (f.options.none { it.value == current }) current else ""
+                                        val customOn = customText.isNotBlank()
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.fillMaxWidth()
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(if (customOn) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f) else Color.Transparent)
+                                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier.size(15.dp).clip(RoundedCornerShape(50))
+                                                    .border(1.5.dp, if (customOn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, RoundedCornerShape(50)),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                if (customOn) Box(modifier = Modifier.size(8.dp).clip(RoundedCornerShape(50)).background(MaterialTheme.colorScheme.primary))
+                                            }
+                                            Spacer(Modifier.width(8.dp))
+                                            OutlinedTextField(
+                                                value = customText,
+                                                onValueChange = { state[f.key] = it },
+                                                singleLine = true,
+                                                placeholder = { Text("Свой вариант", style = MaterialTheme.typography.bodySmall) },
+                                                textStyle = MaterialTheme.typography.bodySmall,
+                                                shape = RoundedCornerShape(6.dp),
+                                                colors = fieldColors(),
+                                                modifier = Modifier.weight(1f),
+                                            )
                                         }
                                     }
                                 } else {
@@ -1902,23 +2199,36 @@ private fun InboxBlock(items: List<InboxItem>, onSteer: (InboxItem) -> Unit, onD
 
 @Composable
 private fun AttachmentView(f: AttachmentInfo) {
-    val bmp = remember(f.data) { decodeBase64Image(f.data) }
-    if (bmp != null) {
-        Image(
-            bitmap = bmp.asImageBitmap(),
-            contentDescription = f.name ?: "Изображение",
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.widthIn(max = 240.dp).heightIn(max = 220.dp).clip(RoundedCornerShape(4.dp)),
-        )
-    } else {
-        Row(
-            modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh).padding(horizontal = 9.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(Icons.Rounded.InsertDriveFile, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(15.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(f.name ?: "Файл", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 200.dp))
+    if (isImageAttachment(f)) {
+        val decoded = rememberDecodedBitmap(f.data)
+        val bmp = decoded.bitmap
+        if (decoded.loading) {
+            Box(
+                modifier = Modifier
+                    .widthIn(max = 240.dp)
+                    .height(120.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+            )
+            return
         }
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = f.name ?: "Изображение",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.widthIn(max = 240.dp).heightIn(max = 220.dp).clip(RoundedCornerShape(4.dp)),
+            )
+            return
+        }
+    }
+    Row(
+        modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh).padding(horizontal = 9.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Rounded.InsertDriveFile, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(15.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(f.name ?: "Файл", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 200.dp))
     }
 }
 
@@ -2456,26 +2766,23 @@ private fun AssistantTurn(
     val plugins = LocalPlugins.current
     // MCP tools rendered by display plugins live inline in the turn, outside the collapsed group.
     val pluginTools = remember(turn, plugins) { turnPluginTools(turn, plugins) }
-    // Image reads stay inline too: the picture is visible immediately, without expanding anything.
-    val imageTools = remember(turn) { turnImageTools(turn) }
-    val inlineIds = remember(pluginTools, imageTools) {
-        (pluginTools.map { it.second.callId } + imageTools.map { it.second.callId }).toSet()
+    val pluginIds = remember(pluginTools) { pluginTools.map { it.second.callId }.toSet() }
+    val segments = remember(turn, showReasoning, pluginIds) { buildTurnSegments(turn, showReasoning, pluginIds) }
+    val visibleTexts = remember(segments) {
+        segments.filterIsInstance<TurnSegment.Message>().map { it.part.text }
     }
-    val groupParts = remember(turn, showReasoning, inlineIds) { turnGroupParts(turn, showReasoning, inlineIds) }
-    val visibleTexts = remember(turn, showReasoning, inlineIds) { turnVisibleTexts(turn, showReasoning, inlineIds) }
-    val visibleStreaming = turn.lastOrNull { m -> m.content.any { it is ContentPart.Text && it.text.isNotBlank() } }
-        ?.content?.any { it is ContentPart.Text && it.streaming } == true
-    val skills = remember(turn) { turnSkills(turn) }
-    val subagents = remember(turn) { turnSubagents(turn) }
+    val visibleStreaming = segments.filterIsInstance<TurnSegment.Message>().lastOrNull()?.part?.streaming == true
     var subagentTool by remember { mutableStateOf<ContentPart.Tool?>(null) }
+    var subagentTab by remember { mutableStateOf("log") }
     val stats = remember(turn) { aggregateSpeeds(turn) }
-    val tools = groupParts.count { it.second is ContentPart.Tool }
-    val thoughts = groupParts.count { it.second is ContentPart.Reasoning }
-    val groupBusy = groupParts.any { (_, p) ->
+    val allGroupParts = remember(segments, showReasoning, pluginIds) {
+        segments.flatMap { seg -> if (seg is TurnSegment.Chain) chainGroupParts(seg.parts, showReasoning, pluginIds) else emptyList() }
+    }
+    val hasGroup = allGroupParts.isNotEmpty()
+    val groupBusy = allGroupParts.any { (_, p) ->
         (p is ContentPart.Tool && (p.status == "running" || p.status == "streaming")) ||
             (p is ContentPart.Reasoning && p.streaming)
     }
-    val hasError = groupParts.any { (_, p) -> p is ContentPart.Tool && p.status == "error" }
     val running = turn.any { it.streaming } || groupBusy || (isLastTurn && sessionRunning && last.completedAt == null)
     var liveNow by remember(first.id) { mutableStateOf(System.currentTimeMillis()) }
     val appForeground = vm.appInForeground
@@ -2501,11 +2808,13 @@ private fun AssistantTurn(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .pointerInput(first.id) {
-                detectTapGestures(onLongPress = { pos ->
-                    turnMenuOffset = with(density) { DpOffset(pos.x.toDp(), pos.y.toDp()) }
-                    turnMenu = true
-                })
+            .pointerInput(first.id, selectable) {
+                if (!selectable) {
+                    detectTapGestures(onLongPress = { pos ->
+                        turnMenuOffset = with(density) { DpOffset(pos.x.toDp(), pos.y.toDp()) }
+                        turnMenu = true
+                    })
+                }
             },
     ) {
     Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -2537,84 +2846,6 @@ private fun AssistantTurn(
                 )
             }
         }
-        // Skills are rare and important: always shown outside the collapsed tools group.
-        skills.forEach { (_, tool) ->
-            SkillRow(
-                name = skillToolName(tool),
-                status = tool.status,
-                onClick = { onOpenTool(tool) },
-            )
-        }
-        // Subagents get their own blue row; tap opens the live transcript of the child session.
-        subagents.forEach { (_, tool) ->
-            val info = remember(tool, vm.activeSessions) {
-                val base = subagentInfo(tool)
-                if (base.childSessionId != null) base.copy(running = base.childSessionId in vm.activeSessions) else base
-            }
-            SubagentRow(info = info, tool = tool, onClick = {
-                val childId = info.childSessionId
-                if (childId != null) {
-                    // Full chat window for the subagent: same transcript, composer, model/agent pickers.
-                    val parent = vm.currentSession
-                    val hintModel = runCatching { pro.opencode.mobile.data.ModelRef.parse(tool.input?.optJSONObject("model")) }.getOrNull()
-                    val hint = parent?.copy(
-                        id = childId,
-                        title = info.description.ifBlank { "${info.agent}: субагент" },
-                        agent = info.agent,
-                        parentID = parent.id,
-                        model = hintModel ?: parent.model,
-                    )
-                    vm.openSubagentSession(childId, hint)
-                } else {
-                    // No child session id in the transcript: fall back to the task/result sheet.
-                    subagentTool = tool
-                }
-            })
-        }
-        // MCP tool calls matched by an enabled display plugin: beautiful cards right in the flow.
-        pluginTools.forEach { (_, tool) ->
-            val plugin = remember(tool, plugins) { pro.opencode.mobile.data.PluginEngine.pick(plugins, tool) }
-            if (plugin != null) {
-                val stateKey = statePrefix + "plugin:" + tool.callId
-                PluginToolCard(
-                    tool = tool,
-                    plugin = plugin,
-                    defaultExpanded = false,
-                    onOpenDetail = onOpenTool,
-                    onLink = onLink,
-                    expanded = vm.isChatNodeExpanded(stateKey, false),
-                    onToggleExpanded = { vm.toggleChatNodeExpanded(stateKey, false) },
-                )
-            }
-        }
-        // Image-read tools: the picture is expanded by default right in the turn flow.
-        imageTools.forEach { (_, tool) ->
-            val stateKey = statePrefix + "image:" + tool.callId
-            ToolCard(
-                tool = tool,
-                defaultExpanded = true,
-                onOpenDetail = onOpenTool,
-                onLink = onLink,
-                expanded = vm.isChatNodeExpanded(stateKey, true),
-                onToggleExpanded = { vm.toggleChatNodeExpanded(stateKey, true) },
-            )
-        }
-        if (groupParts.isNotEmpty()) {
-            TurnGroup(
-                vm = vm,
-                statePrefix = statePrefix,
-                turn = turn,
-                parts = groupParts,
-                tools = tools,
-                thoughts = thoughts,
-                busy = groupBusy || running,
-                hasError = hasError,
-                groupKey = "turn_group_" + first.id,
-                defaultExpanded = autoExpandTools,
-                onOpenTool = onOpenTool,
-                onLink = onLink,
-            )
-        }
         if (selectable && liveText) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("ВЫДЕЛЕНИЕ ТЕКСТА", style = MaterialTheme.typography.labelSmall, color = AccentAmber, fontWeight = FontWeight.Bold)
@@ -2628,15 +2859,143 @@ private fun AssistantTurn(
                 )
             }
         }
-        visibleTexts.forEach { text ->
-            MarkdownText(
-                text = text,
-                onLink = onLink,
-                selectable = selectable && !visibleStreaming,
-                streaming = visibleStreaming,
-            )
+        // Chronological flow: tool/reasoning chains alternate with visible messages, image reads,
+        // skill usages and compaction notices. Only those breakers close the current chain.
+        segments.forEachIndexed { segIdx, seg ->
+            when (seg) {
+                is TurnSegment.Message -> MarkdownText(
+                    text = seg.part.text,
+                    onLink = onLink,
+                    selectable = selectable && !seg.part.streaming,
+                    streaming = seg.part.streaming,
+                )
+                is TurnSegment.Skill -> SkillRow(
+                    name = skillToolName(seg.tool),
+                    status = seg.tool.status,
+                    onClick = { onOpenTool(seg.tool) },
+                )
+                is TurnSegment.Image -> {
+                    val stateKey = statePrefix + "image:" + seg.tool.callId
+                    ToolCard(
+                        tool = seg.tool,
+                        defaultExpanded = true,
+                        onOpenDetail = onOpenTool,
+                        onLink = onLink,
+                        expanded = vm.isChatNodeExpanded(stateKey, true),
+                        onToggleExpanded = { vm.toggleChatNodeExpanded(stateKey, true) },
+                        onInterrupt = if (running) { { vm.stopCurrent() } } else null,
+                    )
+                }
+                is TurnSegment.Compaction -> {
+                    val stateKey = statePrefix + "compact_tool:" + seg.tool.callId
+                    ToolCard(
+                        tool = seg.tool,
+                        defaultExpanded = false,
+                        onOpenDetail = onOpenTool,
+                        onLink = onLink,
+                        expanded = vm.isChatNodeExpanded(stateKey, false),
+                        onToggleExpanded = { vm.toggleChatNodeExpanded(stateKey, false) },
+                        onInterrupt = if (running) { { vm.stopCurrent() } } else null,
+                    )
+                }
+                is TurnSegment.Chain -> {
+                    val chainSubs = remember(seg.parts, vm.activeSessions) { chainSubagents(seg.parts) }
+                    val chainPlugins = remember(seg.parts, pluginIds, plugins) { chainPluginTools(seg.parts, pluginIds) }
+                    val groupParts = remember(seg.parts, showReasoning, pluginIds) {
+                        chainGroupParts(seg.parts, showReasoning, pluginIds)
+                    }
+                    // Subagents get their own blue row; tap opens the child chat, long-press its task.
+                    chainSubs.forEach { (_, tool) ->
+                        val info = remember(tool, vm.activeSessions) {
+                            val base = subagentInfo(tool)
+                            if (base.childSessionId != null) base.copy(running = base.childSessionId in vm.activeSessions) else base
+                        }
+                        val childId = info.childSessionId
+                        LaunchedEffect(childId, info.running) {
+                            if (childId != null) {
+                                vm.ensureSubagentStats(childId, refresh = info.running)
+                                while (info.running) {
+                                    delay(2000)
+                                    vm.ensureSubagentStats(childId, refresh = true)
+                                }
+                            }
+                        }
+                        fun openSheet() {
+                            subagentTab = "task"
+                            subagentTool = tool
+                        }
+                        SubagentRow(
+                            info = info,
+                            tool = tool,
+                            stats = childId?.let { vm.subagentStats[it] },
+                            onClick = {
+                                val childId = info.childSessionId
+                                if (childId != null) {
+                                    // Full chat window for the subagent: same transcript, composer, pickers.
+                                    val parent = vm.currentSession
+                                    val hintModel = runCatching {
+                                        pro.opencode.mobile.data.ModelRef.parse(tool.input?.optJSONObject("model"))
+                                    }.getOrNull()
+                                    val hint = parent?.copy(
+                                        id = childId,
+                                        title = info.description.ifBlank { "${info.agent}: субагент" },
+                                        agent = info.agent,
+                                        parentID = parent.id,
+                                        model = hintModel ?: parent.model,
+                                    )
+                                    vm.openSubagentSession(childId, hint)
+                                } else {
+                                    // No child session id yet: fall back to the task/result sheet.
+                                    subagentTab = "log"
+                                    subagentTool = tool
+                                }
+                            },
+                            onLongClick = { openSheet() },
+                        )
+                    }
+                    // MCP tool calls matched by an enabled display plugin: cards right in the flow.
+                    chainPlugins.forEach { (_, tool) ->
+                        val plugin = remember(tool, plugins) { pro.opencode.mobile.data.PluginEngine.pick(plugins, tool) }
+                        if (plugin != null) {
+                            val stateKey = statePrefix + "plugin:" + tool.callId
+                            PluginToolCard(
+                                tool = tool,
+                                plugin = plugin,
+                                defaultExpanded = false,
+                                onOpenDetail = onOpenTool,
+                                onLink = onLink,
+                                expanded = vm.isChatNodeExpanded(stateKey, false),
+                                onToggleExpanded = { vm.toggleChatNodeExpanded(stateKey, false) },
+                            )
+                        }
+                    }
+                    if (groupParts.isNotEmpty()) {
+                        val tools = groupParts.count { it.second is ContentPart.Tool }
+                        val thoughts = groupParts.count { it.second is ContentPart.Reasoning }
+                        val chainBusy = groupParts.any { (_, p) ->
+                            (p is ContentPart.Tool && (p.status == "running" || p.status == "streaming")) ||
+                                (p is ContentPart.Reasoning && p.streaming)
+                        }
+                        val hasError = groupParts.any { (_, p) -> p is ContentPart.Tool && p.status == "error" }
+                        TurnGroup(
+                            vm = vm,
+                            statePrefix = statePrefix,
+                            turn = turn,
+                            parts = groupParts,
+                            tools = tools,
+                            thoughts = thoughts,
+                            busy = chainBusy && running,
+                            hasError = hasError,
+                            groupKey = "turn_group_${first.id}_$segIdx",
+                            defaultExpanded = autoExpandTools,
+                            onOpenTool = onOpenTool,
+                            onLink = onLink,
+                        )
+                    }
+                }
+            }
         }
-        if (running && !liveText && groupParts.isEmpty()) {
+        if (running && !liveText && !hasGroup) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CircularProgressIndicator(modifier = Modifier.size(11.dp), strokeWidth = 1.6.dp, color = AccentAmber)
                 Spacer(Modifier.width(8.dp))
@@ -2774,7 +3133,7 @@ private fun AssistantTurn(
     }
     }
     subagentTool?.let { t ->
-        SubagentSheet(vm = vm, tool = t, onDismiss = { subagentTool = null })
+        SubagentSheet(vm = vm, tool = t, initialTab = subagentTab, onDismiss = { subagentTool = null })
     }
 }
 
@@ -2901,6 +3260,9 @@ private fun TurnGroup(
                                     onLink = onLink,
                                     expanded = vm.isChatNodeExpanded(stateKey, false),
                                     onToggleExpanded = { vm.toggleChatNodeExpanded(stateKey, false) },
+                                    onInterrupt = if (busy || vm.currentSessionId?.let { vm.isSessionActive(it) } == true) {
+                                        { vm.stopCurrent() }
+                                    } else null,
                                 )
                             }
                             is ContentPart.Text -> MarkdownText(

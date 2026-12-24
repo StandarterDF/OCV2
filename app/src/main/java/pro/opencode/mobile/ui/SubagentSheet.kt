@@ -4,8 +4,10 @@ package pro.opencode.mobile.ui
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -50,6 +52,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -62,10 +65,18 @@ import pro.opencode.mobile.data.parseMessage
 
 /**
  * Distinct blue row for a launched subagent: "SUBAGENT coder · Release-сборка и проверка exe".
- * Tapping opens [SubagentSheet] with the task prompt, live child-session transcript and result.
+ * Tapping opens the child chat (or [SubagentSheet] while it has no session yet); long-pressing
+ * always opens [SubagentSheet] on the task tab, even after the subagent has been created.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun SubagentRow(info: SubagentInfo, tool: ContentPart.Tool, onClick: () -> Unit) {
+fun SubagentRow(
+    info: SubagentInfo,
+    tool: ContentPart.Tool,
+    stats: SubagentStats? = null,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit = onClick,
+) {
     val agentAccent = agentColor(info.agent)
     val accent = when {
         info.failed -> AccentRed
@@ -73,15 +84,23 @@ fun SubagentRow(info: SubagentInfo, tool: ContentPart.Tool, onClick: () -> Unit)
         else -> agentAccent
     }
     val duration = if (tool.completed != null && tool.created > 0) tool.completed - tool.created else null
+    val shape = RoundedCornerShape(6.dp)
+    val statsLine = when {
+        stats != null -> "Tools ${stats.tools} · Thoughts ${stats.thoughts}"
+        info.childSessionId != null -> "Tools … · Thoughts …"
+        else -> ""
+    }
     Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(6.dp),
+        shape = shape,
         color = agentAccent.copy(alpha = 0.08f),
         border = BorderStroke(1.dp, agentAccent.copy(alpha = 0.45f)),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
     ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(Icons.Rounded.SmartToy, contentDescription = null, tint = accent, modifier = Modifier.size(15.dp))
@@ -116,6 +135,18 @@ fun SubagentRow(info: SubagentInfo, tool: ContentPart.Tool, onClick: () -> Unit)
             Spacer(Modifier.width(4.dp))
             Icon(Icons.Rounded.ChevronRight, contentDescription = "Открыть субагента", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
         }
+            if (statsLine.isNotEmpty()) {
+                Spacer(Modifier.height(5.dp))
+                Text(
+                    text = statsLine,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 23.dp),
+                )
+            }
+        }
     }
 }
 
@@ -123,20 +154,37 @@ fun SubagentRow(info: SubagentInfo, tool: ContentPart.Tool, onClick: () -> Unit)
  * Blue card for a finished subagent's report that OpenCode delivers to the parent session as
  * `<background-result kind="subagent" …>`. Tap opens the subagent's full chat (child session).
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun SubagentResultCard(result: BackgroundResult, stats: SubagentStats?, onClick: () -> Unit) {
+fun SubagentResultCard(
+    result: BackgroundResult,
+    stats: SubagentStats?,
+    childActive: Boolean? = null,
+    hasSessionId: Boolean = result.sessionID != null,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit = onClick,
+) {
     val st = result.state?.lowercase()
-    val running = st == "running" || st == "pending"
+    val rawRunning = st == "running" || st == "pending"
+    // A running report is stale once the child session is no longer active on the server.
+    val running = when {
+        childActive == false -> false
+        childActive == true -> rawRunning || st == null || st.isBlank()
+        else -> rawRunning
+    }
     val failed = st == "failed" || st == "error"
-    val completed = st == "completed" || st == "done" || st == "succeeded"
+    val completed = st == "completed" || st == "done" || st == "succeeded" || (rawRunning && childActive == false)
     val title = result.description?.takeIf { it.isNotBlank() } ?: "Результат субагента"
     val accent = result.agent?.takeIf { it.isNotBlank() }?.let { agentColor(it) } ?: AccentBlue
+    val shape = RoundedCornerShape(6.dp)
     Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(6.dp),
+        shape = shape,
         color = accent.copy(alpha = 0.08f),
         border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
     ) {
         Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -175,7 +223,7 @@ fun SubagentResultCard(result: BackgroundResult, stats: SubagentStats?, onClick:
             // Second line: how much the subagent did in its own session instead of an answer preview.
             val statsLine = when {
                 stats != null -> "Tools ${stats.tools} · Thoughts ${stats.thoughts}"
-                result.sessionID != null -> "Tools … · Thoughts …"
+                hasSessionId -> "Tools … · Thoughts …"
                 else -> ""
             }
             if (statsLine.isNotEmpty()) {
@@ -297,14 +345,14 @@ fun BackgroundShellCard(result: BackgroundResult) {
  * child-session transcript (polled while open) and the final result.
  */
 @Composable
-fun SubagentSheet(vm: AppViewModel, tool: ContentPart.Tool, onDismiss: () -> Unit) {
+fun SubagentSheet(vm: AppViewModel, tool: ContentPart.Tool, initialTab: String = "log", onDismiss: () -> Unit) {
     val info = remember(tool, vm.activeSessions) {
         val base = subagentInfo(tool)
         if (base.childSessionId != null) base.copy(running = base.childSessionId in vm.activeSessions) else base
     }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val context = LocalContext.current
-    var tab by remember { mutableStateOf("log") }
+    var tab by remember(tool, initialTab) { mutableStateOf(initialTab) }
     var childMessages by remember(info.childSessionId) { mutableStateOf<List<UiMessage>>(emptyList()) }
     var childLoading by remember(info.childSessionId) { mutableStateOf(info.childSessionId != null) }
     var childError by remember(info.childSessionId) { mutableStateOf<String?>(null) }
@@ -397,13 +445,18 @@ fun SubagentSheet(vm: AppViewModel, tool: ContentPart.Tool, onDismiss: () -> Uni
                     modifier = Modifier.fillMaxWidth().heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    val taskPrompt = info.prompt.ifBlank {
+                        childMessages.firstOrNull { it.type == "user" && !isBackgroundResult(it.text) }?.text.orEmpty()
+                    }
                     MonoEyebrow("Задание")
-                    if (info.prompt.isNotBlank()) {
+                    if (taskPrompt.isNotBlank()) {
                         Surface(shape = RoundedCornerShape(6.dp), color = MaterialTheme.colorScheme.surfaceContainerLowest, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), modifier = Modifier.fillMaxWidth()) {
                             SelectionContainer {
-                                Text(info.prompt, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.padding(12.dp))
+                                Text(taskPrompt, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.padding(12.dp))
                             }
                         }
+                    } else if (childLoading) {
+                        Text("Загружаем задание…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     } else {
                         Text("Промпт не передан", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }

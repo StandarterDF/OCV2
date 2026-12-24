@@ -9,6 +9,17 @@ class SettingsStore(context: Context) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences("ocv2_settings", Context.MODE_PRIVATE)
 
+    init {
+        // DeepSeek TTS reads Russian with a strong accent (no Russian in its API): move the
+        // old saved choice once to Android's system TTS; DeepSeek stays selectable in Settings.
+        if (!prefs.getBoolean("tts_deepseek_migrated_v1", false)) {
+            val old = prefs.getString("tts_provider", null)
+            val edit = prefs.edit().putBoolean("tts_deepseek_migrated_v1", true)
+            if (old == TtsProviders.DEEPSEEK) edit.putString("tts_provider", TtsProviders.SYSTEM)
+            edit.apply()
+        }
+    }
+
     var serverUrl: String
         get() = prefs.getString("server_url", "") ?: ""
         set(v) = prefs.edit().putString("server_url", v).apply()
@@ -71,6 +82,16 @@ class SettingsStore(context: Context) {
         get() = VoiceProviders.normalize(prefs.getString("voice_provider", VoiceProviders.OPENCODE))
         set(v) = prefs.edit().putString("voice_provider", VoiceProviders.normalize(v)).apply()
 
+    /** Text-to-speech provider: Android system engine, "opencode" (server) or "deepseek". */
+    var ttsProvider: String
+        get() = TtsProviders.normalize(prefs.getString("tts_provider", TtsProviders.SYSTEM))
+        set(v) = prefs.edit().putString("tts_provider", TtsProviders.normalize(v)).apply()
+
+    /** DeepSeek TTS voice: "stella" (female) or "tide" (male). */
+    var ttsVoice: String
+        get() = DeepSeekTtsVoices.normalize(prefs.getString("tts_voice", DeepSeekTtsVoices.STELLA))
+        set(v) = prefs.edit().putString("tts_voice", DeepSeekTtsVoices.normalize(v)).apply()
+
     /** DeepSeek API key used only for DeepSeek ASR requests (never logged). */
     var deepseekApiKey: String
         get() = prefs.getString("deepseek_api_key", "") ?: ""
@@ -89,6 +110,11 @@ class SettingsStore(context: Context) {
     var lastDirectory: String
         get() = prefs.getString("last_directory", "") ?: ""
         set(v) = prefs.edit().putString("last_directory", v).apply()
+
+    /** Preferred primary agent for new chats; empty means the server default (build when present). */
+    var defaultAgentId: String
+        get() = prefs.getString("default_agent_id", "") ?: ""
+        set(v) = prefs.edit().putString("default_agent_id", v.trim()).apply()
 
     var notificationsEnabled: Boolean
         get() = prefs.getBoolean("notifications_enabled", true)
@@ -127,6 +153,16 @@ class SettingsStore(context: Context) {
         get() = readSet("favorite_projects")
         set(v) = writeSet("favorite_projects", v)
 
+    /** Project ids hidden from the Projects tab (reversible). */
+    var hiddenProjects: Set<String>
+        get() = readSet("hidden_projects")
+        set(v) = writeSet("hidden_projects", v)
+
+    /** Project ids deleted from the app (tombstones so a server refresh does not bring them back). */
+    var removedProjects: Set<String>
+        get() = readSet("removed_projects")
+        set(v) = writeSet("removed_projects", v)
+
     /** Sessions where agent questions (forms) are answered automatically with defaults. */
     var autoAnswerForms: Set<String>
         get() = readSet("auto_answer_forms")
@@ -157,6 +193,22 @@ class SettingsStore(context: Context) {
         else prefs.edit().putString("draft:$sessionId", text).apply()
     }
 
+    /** Last visible chat position: "bottom" or "scrollOffset\nrowKey". */
+    fun chatScroll(sessionId: String): String? {
+        if (sessionId.isBlank()) return null
+        return prefs.getString("chat_scroll:$sessionId", null)
+    }
+
+    fun setChatScroll(sessionId: String, value: String) {
+        if (sessionId.isBlank()) return
+        prefs.edit().putString("chat_scroll:$sessionId", value).apply()
+    }
+
+    fun removeChatScroll(sessionId: String) {
+        if (sessionId.isBlank()) return
+        prefs.edit().remove("chat_scroll:$sessionId").apply()
+    }
+
     var favorites: Set<String>
         get() = readSet("favorites")
         set(v) = writeSet("favorites", v)
@@ -173,6 +225,24 @@ class SettingsStore(context: Context) {
     var collapsedProjects: Set<String>
         get() = readSet("collapsed_projects")
         set(v) = writeSet("collapsed_projects", v)
+
+    /** MCP servers enabled for a concrete session; null when the session was never configured. */
+    fun sessionMcpNames(sessionId: String): Set<String>? {
+        if (sessionId.isBlank()) return null
+        val key = "mcp_session:$sessionId"
+        if (!prefs.contains(key)) return null
+        return readSet(key)
+    }
+
+    fun setSessionMcpNames(sessionId: String, names: Set<String>) {
+        if (sessionId.isBlank()) return
+        writeSet("mcp_session:$sessionId", names)
+    }
+
+    fun removeSessionMcpNames(sessionId: String) {
+        if (sessionId.isBlank()) return
+        prefs.edit().remove("mcp_session:$sessionId").apply()
+    }
 
     /** Enabled display plugins for one project (key: project id or "dir:<directory>"). */
     fun pluginsEnabled(projectKey: String): Set<String> = readSet("plugins_on:$projectKey")

@@ -92,6 +92,7 @@ import pro.opencode.mobile.data.SessionInfo
 import pro.opencode.mobile.data.aggregateSpeeds
 import pro.opencode.mobile.data.formatCost
 import pro.opencode.mobile.data.formatRate
+import pro.opencode.mobile.data.sessionTokensWithSubagents
 
 // ---------------------------------------------------------------------------
 // Model picker
@@ -489,6 +490,54 @@ fun AgentPickerSheet(vm: AppViewModel, onDismiss: () -> Unit) {
     }
 }
 
+/** Picks the primary agent used by the "+" quick-create action and preselected in New chat. */
+@Composable
+fun DefaultAgentSheet(vm: AppViewModel, onDismiss: () -> Unit) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val current = vm.defaultAgentId()
+    val primary = vm.agents.filter { it.isPrimary && !it.hidden }
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 20.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.SmartToy, contentDescription = null, tint = agentColor(current), modifier = Modifier.size(22.dp))
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Агент по умолчанию", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
+                    Text("ПРИМЕНЯЕТСЯ К НОВЫМ ЧАТАМ", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, contentDescription = "Закрыть", tint = MaterialTheme.colorScheme.onSurfaceVariant) }
+            }
+            Spacer(Modifier.height(8.dp))
+            LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
+                if (primary.isEmpty()) item { Text("Агенты ещё не загружены", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(16.dp)) }
+                items(primary, key = { it.id }) { a ->
+                    val selected = a.id == current
+                    val accent = agentColor(a.id)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (selected) accent.copy(alpha = 0.10f) else Color.Transparent)
+                            .clickable { vm.changeDefaultAgent(a.id); onDismiss() }
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        InitialBadge(a.name, seed = a.id, size = 34.dp, color = accent)
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(a.name, style = MaterialTheme.typography.titleSmall, color = accent, fontWeight = FontWeight.Bold)
+                            if (a.description.isNotBlank()) {
+                                Text(a.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        if (selected) Icon(Icons.Rounded.Check, contentDescription = "Выбран", tint = accent, modifier = Modifier.size(19.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Session info sheet
 // ---------------------------------------------------------------------------
@@ -515,6 +564,35 @@ fun SessionInfoSheet(
         val page = runCatching { vm.api.listSessions(limit = 50, parentID = session.id, order = "desc") }.getOrNull()
         if (page != null) children = page.data
     }
+    // All descendant sessions (recursively) to count subagent tokens of a root chat.
+    var descendants by remember(session.id) { mutableStateOf<List<SessionInfo>>(emptyList()) }
+    LaunchedEffect(session.id) {
+        if (session.parentID != null) return@LaunchedEffect
+        val all = ArrayList<SessionInfo>()
+        val seen = HashSet<String>()
+        val queue = ArrayDeque<String>()
+        queue.add(session.id)
+        var guard = 0
+        while (queue.isNotEmpty() && guard < 200) {
+            val parentId = queue.removeFirst()
+            var cursor: String? = null
+            var pages = 0
+            do {
+                val page = runCatching { vm.api.listSessions(limit = 100, parentID = parentId, order = "asc") }.getOrNull() ?: break
+                page.data.forEach { child ->
+                    if (seen.add(child.id)) {
+                        all.add(child)
+                        queue.add(child.id)
+                        guard++
+                    }
+                }
+                cursor = page.nextCursor
+                pages++
+            } while (cursor != null && pages < 10)
+        }
+        descendants = all
+    }
+    val tokenUsage = sessionTokensWithSubagents(session, descendants)
     val activeSubagents: List<ActiveSubagentInfo> = collectActiveSubagents(children, vm.activeSessions, vm.messages)
     // Terminals (session shell jobs) running longer than 3 seconds, including subagent ones.
     var nowTick by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -536,8 +614,9 @@ fun SessionInfoSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = maxSheetHeight)
+                .navigationBarsPadding()
                 .padding(horizontal = 18.dp)
-                .padding(bottom = 24.dp)
+                .padding(bottom = 40.dp)
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -838,12 +917,39 @@ fun SessionInfoSheet(
                         Spacer(Modifier.height(8.dp))
                         Text("Сжатий сессии: ${usage.compactionCount}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+                }
+            }
+
+            // Tokens spent: the whole subagent tree for a root chat, only this child for a subagent.
+            SectionCard {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    val isSubagent = session.parentID != null
+                    MonoEyebrow(if (isSubagent) "Токены субагента" else "Потрачено токенов")
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Text(
+                            text = formatTokens(tokenUsage.total),
+                            style = MaterialTheme.typography.headlineMedium.copy(fontFamily = Mono),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (isSubagent) "только этот субагент" else if (descendants.isNotEmpty()) "с учётом субагентов (${descendants.size})" else "",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(bottom = 4.dp),
+                        )
+                    }
                     Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = "Токены: вход ${formatTokens(session.tokens.input)} · выход ${formatTokens(session.tokens.output)} · мысль ${formatTokens(session.tokens.reasoning)} · кэш ${formatTokens(session.tokens.cacheRead)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        SpeedStat("ВХОД", formatTokens(tokenUsage.input), "новые токены", Modifier.weight(1f))
+                        SpeedStat("ВЫХОД", formatTokens(tokenUsage.output), "ответ модели", Modifier.weight(1f))
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        SpeedStat("МЫСЛЬ", formatTokens(tokenUsage.reasoning), "размышления", Modifier.weight(1f))
+                        SpeedStat("КЭШ", formatTokens(tokenUsage.cacheRead + tokenUsage.cacheWrite), "чтение и запись", Modifier.weight(1f))
+                    }
                 }
             }
 
@@ -925,7 +1031,11 @@ private fun InfoAction(icon: androidx.compose.ui.graphics.vector.ImageVector, la
 fun NewChatSheet(vm: AppViewModel, preselectProjectId: String?, onDismiss: () -> Unit) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
-    val projects = remember(vm.projects) { vm.projects.sortedByDescending { maxOf(it.active, it.updated) } }
+    val projects = remember(vm.projects, vm.hiddenProjects, vm.removedProjects) {
+        vm.projects
+            .filter { it.id !in vm.removedProjects && it.id !in vm.hiddenProjects }
+            .sortedByDescending { maxOf(it.active, it.updated) }
+    }
     val initialProject = projects.firstOrNull { it.id == preselectProjectId }
         ?: projects.firstOrNull { it.canonical == vm.settings.lastDirectory }
         ?: projects.firstOrNull()
@@ -935,12 +1045,10 @@ fun NewChatSheet(vm: AppViewModel, preselectProjectId: String?, onDismiss: () ->
     val selectedDir = manualSelection ?: initialProject?.canonical ?: vm.settings.lastDirectory
     var manualDir by remember { mutableStateOf("") }
     val primary = vm.agents.filter { it.isPrimary && !it.hidden }
-    var agent by remember {
-        mutableStateOf(primary.firstOrNull { it.id == "build" }?.id ?: primary.firstOrNull()?.id)
-    }
+    var agent by remember { mutableStateOf(vm.defaultAgentId()) }
     androidx.compose.runtime.LaunchedEffect(primary) {
         if (agent == null || primary.none { it.id == agent }) {
-            agent = primary.firstOrNull { it.id == "build" }?.id ?: primary.firstOrNull()?.id
+            agent = vm.defaultAgentId()
         }
     }
     var creating by remember { mutableStateOf(false) }
@@ -1099,7 +1207,11 @@ fun DirectoryPickerSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var query by remember { mutableStateOf("") }
-    val projects = remember(vm.projects) { vm.projects.sortedByDescending { maxOf(it.active, it.updated) } }
+    val projects = remember(vm.projects, vm.hiddenProjects, vm.removedProjects) {
+        vm.projects
+            .filter { it.id !in vm.removedProjects && it.id !in vm.hiddenProjects }
+            .sortedByDescending { maxOf(it.active, it.updated) }
+    }
     val filtered = projects.filter { query.isBlank() || it.name.contains(query, true) || it.canonical.contains(query, true) }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 20.dp)) {

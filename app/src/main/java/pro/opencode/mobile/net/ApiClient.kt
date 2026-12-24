@@ -69,6 +69,9 @@ import pro.opencode.mobile.data.parseWorktrees
 import pro.opencode.mobile.data.parseWorktreeCreated
 import pro.opencode.mobile.data.DEEPSEEK_ASR_MAX_BYTES
 import pro.opencode.mobile.data.parseDeepSeekAsr
+import pro.opencode.mobile.data.deepSeekTtsRequest
+import pro.opencode.mobile.data.deepSeekTtsTextLimit
+import pro.opencode.mobile.data.isCompleteWav
 import pro.opencode.mobile.data.parseGoogleSpeech
 import pro.opencode.mobile.data.googleSpeechRequest
 import java.io.IOException
@@ -351,8 +354,11 @@ class ApiClient(
         send("POST", "/api/session/${enc(id)}/command", emptyList(), JSONObject().put("name", name).put("text", text))
     }
 
-    suspend fun interrupt(id: String) {
-        send("POST", "/api/session/${enc(id)}/interrupt", emptyList(), JSONObject())
+    /** Returns whether the server actually interrupted an active execution. */
+    suspend fun interrupt(id: String): Boolean {
+        val o = JSONObject(send("POST", "/api/session/${enc(id)}/interrupt", emptyList(), JSONObject()))
+        return o.optBoolean("interrupted", false) ||
+            o.optJSONObject("data")?.optBoolean("interrupted", false) == true
     }
 
     suspend fun getMessages(sessionId: String, limit: Int = 30, cursor: String? = null, order: String = "desc"): MessagesPage {
@@ -472,6 +478,15 @@ class ApiClient(
     private fun voiceErrorMessage(provider: String, code: Int, raw: String): String {
         val msg = errorMessageOf(raw).take(240)
         return when (provider) {
+            "deepseek_tts" -> when (code) {
+                400 -> "DeepSeek TTS не принял текст (пустой текст или проверка контента)"
+                401, 403 -> "Неверный API-ключ DeepSeek"
+                402 -> "Недостаточно средств на счёте DeepSeek"
+                413 -> "Текст слишком длинный для DeepSeek TTS"
+                429 -> "Слишком много запросов к DeepSeek, повторите позже"
+                503, 504 -> "DeepSeek TTS временно недоступен, повторите позже"
+                else -> msg.ifBlank { "Ошибка DeepSeek TTS (HTTP $code)" }
+            }
             "deepseek" -> when (code) {
                 400 -> "DeepSeek ASR не принял аудио (нужен WAV/Ogg Opus до 8 МБ и 120 с)"
                 401, 403 -> "Неверный API-ключ DeepSeek"
@@ -517,6 +532,36 @@ class ApiClient(
             "deepseek",
         )
         return parseDeepSeekAsr(raw)
+    }
+
+    /**
+     * DeepSeek Text-to-Speech: POST https://api.deepseek.com/v1/tools/tts
+     * JSON {text, voice_id, format: wav, filter_markdown}; returns WAV bytes.
+     */
+    suspend fun synthesizeDeepSeek(apiKey: String, text: String, voiceId: String? = null): ByteArray {
+        if (apiKey.isBlank()) throw ApiException(401, "Не указан API-ключ DeepSeek")
+        val bodyText = deepSeekTtsTextLimit(text).trim()
+        if (bodyText.isEmpty()) throw ApiException(400, "Пустой текст для озвучки")
+        val requestBody = deepSeekTtsRequest(bodyText, voiceId).toRequestBody(jsonType)
+        return withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url("https://api.deepseek.com/v1/tools/tts")
+                .header("Authorization", "Bearer ${apiKey.trim()}")
+                .post(requestBody)
+                .build()
+            voiceClient.newCall(req).execute().use { resp ->
+                val bytes = resp.body?.bytes() ?: ByteArray(0)
+                if (!resp.isSuccessful) {
+                    val raw = bytes.toString(Charsets.UTF_8)
+                    throw ApiException(resp.code, voiceErrorMessage("deepseek_tts", resp.code, raw))
+                }
+                if (bytes.isEmpty()) throw ApiException(500, "DeepSeek TTS вернул пустое аудио")
+                if (!isCompleteWav(bytes)) {
+                    throw ApiException(502, "DeepSeek TTS вернул неполное или повреждённое аудио — повторите")
+                }
+                bytes
+            }
+        }
     }
 
     /**
@@ -718,14 +763,14 @@ class ApiClient(
 
     // ---- shell jobs (used by the local-site relay in the built-in browser) ---
 
-    suspend fun createShell(command: String, timeoutMs: Long = 30000): String {
+    suspend fun createShell(command: String, timeoutMs: Long = 30000, dir: String? = null): String {
         val body = JSONObject().put("command", command).put("timeout", timeoutMs)
-        val o = JSONObject(send("POST", "/api/shell", emptyList(), body))
+        val o = JSONObject(send("POST", "/api/shell", loc(dir), body))
         return o.getJSONObject("data").getString("id")
     }
 
-    suspend fun getShell(id: String): ShellJobInfo {
-        val o = JSONObject(get("/api/shell/${enc(id)}")).getJSONObject("data")
+    suspend fun getShell(id: String, dir: String? = null): ShellJobInfo {
+        val o = JSONObject(get("/api/shell/${enc(id)}", loc(dir))).getJSONObject("data")
         return ShellJobInfo(
             id = o.optString("id"),
             status = o.optString("status"),
@@ -733,10 +778,16 @@ class ApiClient(
         )
     }
 
-    suspend fun getShellOutput(id: String, cursor: Long = 0, limit: Int = 1_500_000): ShellOutputPage {
+    suspend fun getShellOutput(
+        id: String,
+        cursor: Long = 0,
+        limit: Int = 1_500_000,
+        dir: String? = null,
+    ): ShellOutputPage {
         val q = ArrayList<Pair<String, String>>()
         if (cursor > 0) q += "cursor" to cursor.toString()
         q += "limit" to limit.toString()
+        q += loc(dir)
         val o = JSONObject(get("/api/shell/${enc(id)}/output", q)).getJSONObject("data")
         return ShellOutputPage(
             output = o.optString("output"),
@@ -746,8 +797,8 @@ class ApiClient(
         )
     }
 
-    suspend fun deleteShell(id: String) {
-        runCatching { send("DELETE", "/api/shell/${enc(id)}") }
+    suspend fun deleteShell(id: String, dir: String? = null) {
+        runCatching { send("DELETE", "/api/shell/${enc(id)}", loc(dir)) }
     }
 
     /** Run one non-interactive shell command on the server and return its merged output. */

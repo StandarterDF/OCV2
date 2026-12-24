@@ -38,6 +38,99 @@ fun voiceMaxRecordingMs(id: String?): Long = when (VoiceProviders.normalize(id))
     else -> 120_000L
 }
 
+/** Text-to-speech providers selectable in Settings → Чат → Озвучка ответов. */
+object TtsProviders {
+    const val OPENCODE = "opencode"
+    const val DEEPSEEK = "deepseek"
+    /** Android's built-in TextToSpeech engine (Google TTS on most phones): natural Russian. */
+    const val SYSTEM = "system"
+
+    val all = listOf(OPENCODE, DEEPSEEK, SYSTEM)
+
+    fun normalize(id: String?): String =
+        if (id != null && id in all) id else OPENCODE
+}
+
+/** Voices supported by DeepSeek TTS (POST /v1/tools/tts). */
+object DeepSeekTtsVoices {
+    const val STELLA = "stella"
+    const val TIDE = "tide"
+
+    val all = listOf(STELLA, TIDE)
+
+    fun normalize(id: String?): String =
+        if (id != null && id in all) id else STELLA
+}
+
+fun ttsProviderLabel(id: String?): String = when (TtsProviders.normalize(id)) {
+    TtsProviders.DEEPSEEK -> "DEEPSEEK TTS"
+    TtsProviders.SYSTEM -> "СИСТЕМНЫЙ TTS"
+    else -> "OPENCODE"
+}
+
+fun ttsProviderTitle(id: String?): String = when (TtsProviders.normalize(id)) {
+    TtsProviders.DEEPSEEK -> "DeepSeek TTS"
+    TtsProviders.SYSTEM -> "Системный (Android)"
+    else -> "OpenCode (встроенный)"
+}
+
+fun ttsProviderSubtitle(id: String?): String = when (TtsProviders.normalize(id)) {
+    TtsProviders.DEEPSEEK -> "api.deepseek.com · голоса Stella / Tide"
+    TtsProviders.SYSTEM -> "Голос устройства · русский без акцента · без ключа"
+    else -> "Модель текущей сессии · без отдельного ключа"
+}
+
+fun deepSeekTtsVoiceTitle(id: String?): String = when (DeepSeekTtsVoices.normalize(id)) {
+    DeepSeekTtsVoices.TIDE -> "Tide"
+    else -> "Stella"
+}
+
+fun deepSeekTtsVoiceSubtitle(id: String?): String = when (DeepSeekTtsVoices.normalize(id)) {
+    DeepSeekTtsVoices.TIDE -> "Мужской голос"
+    else -> "Женский голос · по умолчанию"
+}
+
+/** JSON body for DeepSeek TTS: text, voice_id and WAV output (Markdown is stripped by the API). */
+fun deepSeekTtsRequest(text: String, voiceId: String?, filterMarkdown: Boolean = true): String =
+    JSONObject()
+        .put("text", text)
+        .put("voice_id", DeepSeekTtsVoices.normalize(voiceId))
+        .put("format", "wav")
+        .put("filter_markdown", filterMarkdown)
+        .toString()
+
+/** DeepSeek TTS accepts at most 10 000 billed characters and a 64 KiB request body. */
+fun deepSeekTtsTextLimit(text: String): String = text.take(8000)
+
+/**
+ * Checks that [bytes] are a complete RIFF/WAVE file: the response is streamed and can be cut off
+ * mid-way on synthesis errors, which MediaPlayer reports as an unhelpful "Prepare failed".
+ */
+fun isCompleteWav(bytes: ByteArray): Boolean {
+    if (bytes.size < 44) return false
+    if (String(bytes, 0, 4, Charsets.US_ASCII) != "RIFF") return false
+    if (String(bytes, 8, 4, Charsets.US_ASCII) != "WAVE") return false
+    fun u32(off: Int): Long =
+        (bytes[off].toLong() and 0xFF) or
+            ((bytes[off + 1].toLong() and 0xFF) shl 8) or
+            ((bytes[off + 2].toLong() and 0xFF) shl 16) or
+            ((bytes[off + 3].toLong() and 0xFF) shl 24)
+    var pos = 12
+    while (pos + 8 <= bytes.size) {
+        val id = String(bytes, pos, 4, Charsets.US_ASCII)
+        val size = u32(pos + 4)
+        val body = pos + 8
+        if (id == "data") {
+            if (size == 0L || size == 0xFFFFFFFFL) return body < bytes.size
+            return body.toLong() + size <= bytes.size.toLong()
+        }
+        val step = size and 0xFFFFFFFFL
+        if (step > bytes.size.toLong()) return false
+        pos = body + step.toInt() + (if ((step and 1L) == 1L) 1 else 0)
+    }
+    return false
+}
+
 /** DeepSeek ASR accepts a single audio file up to 8 MiB. */
 const val DEEPSEEK_ASR_MAX_BYTES = 8 * 1024 * 1024
 const val VOICE_WAV_SAMPLE_RATE = 16_000
@@ -151,10 +244,10 @@ fun decodeWavTo16k(bytes: ByteArray): WavAudio? {
     var dataSize = 0
     while (pos + 8 <= bytes.size) {
         val id = String(bytes, pos, 4, Charsets.US_ASCII)
-        val size = (bytes[pos + 4].toInt() and 0xFF) or
-            ((bytes[pos + 5].toInt() and 0xFF) shl 8) or
-            ((bytes[pos + 6].toInt() and 0xFF) shl 16) or
-            ((bytes[pos + 7].toInt() and 0xFF) shl 24)
+        val size = (bytes[pos + 4].toInt() and 0xFF).toLong() or
+            ((bytes[pos + 5].toInt() and 0xFF).toLong() shl 8) or
+            ((bytes[pos + 6].toInt() and 0xFF).toLong() shl 16) or
+            ((bytes[pos + 7].toInt() and 0xFF).toLong() shl 24)
         val body = pos + 8
         if (id == "fmt " && body + 16 <= bytes.size) {
             val format = (bytes[body].toInt() and 0xFF) or ((bytes[body + 1].toInt() and 0xFF) shl 8)
@@ -167,10 +260,14 @@ fun decodeWavTo16k(bytes: ByteArray): WavAudio? {
             bits = ((bytes[body + 14].toInt() and 0xFF) or ((bytes[body + 15].toInt() and 0xFF) shl 8))
         } else if (id == "data") {
             dataOffset = body
-            dataSize = size.coerceAtMost(bytes.size - body)
+            val remaining = bytes.size - body
+            // Streamed WAV (e.g. DeepSeek TTS) uses 0xFFFFFFFF as an unknown data size;
+            // treat it as "the rest of the response body".
+            dataSize = if (size == 0xFFFFFFFFL || size > remaining.toLong()) remaining else size.toInt()
             break
         }
-        pos = body + size + (size and 1)
+        if (size > (bytes.size - body).toLong()) break
+        pos = body + size.toInt() + (size and 1L).toInt()
     }
     if (dataOffset < 0 || dataSize <= 0 || bits != 16) return null
     var pcm = bytes.copyOfRange(dataOffset, dataOffset + dataSize)

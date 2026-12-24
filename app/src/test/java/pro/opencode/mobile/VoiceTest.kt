@@ -5,9 +5,15 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import pro.opencode.mobile.data.DeepSeekTtsVoices
 import pro.opencode.mobile.data.DEEPSEEK_ASR_MAX_BYTES
+import pro.opencode.mobile.data.TtsProviders
 import pro.opencode.mobile.data.VoiceProviders
+import pro.opencode.mobile.data.deepSeekTtsRequest
+import pro.opencode.mobile.data.deepSeekTtsTextLimit
+import pro.opencode.mobile.data.deepSeekTtsVoiceTitle
 import pro.opencode.mobile.data.googleSpeechRequest
+import pro.opencode.mobile.data.ttsProviderLabel
 import pro.opencode.mobile.data.parseDeepSeekAsr
 import pro.opencode.mobile.data.parseGoogleSpeech
 import pro.opencode.mobile.data.pcm16ToWav
@@ -68,6 +74,14 @@ class VoiceTest {
         assertNotNull(decoded)
         assertEquals(16_000, decoded!!.sampleRate)
         assertEquals(wav.size, decoded.bytes.size)
+        // Streamed WAV with unknown RIFF/data sizes (0xFFFFFFFF), like DeepSeek TTS.
+        val streamed = wav.copyOf()
+        for (i in 4..7) streamed[i] = 0xFF.toByte()
+        for (i in 40..43) streamed[i] = 0xFF.toByte()
+        val decodedStreamed = pro.opencode.mobile.data.decodeWavTo16k(streamed)
+        assertNotNull(decodedStreamed)
+        assertEquals(16_000, decodedStreamed!!.sampleRate)
+        assertEquals(pcm.size, decodedStreamed.bytes.size - 44)
         // Non-RIFF data is rejected.
         assertEquals(null, pro.opencode.mobile.data.decodeWavTo16k(ByteArray(64)))
     }
@@ -104,5 +118,42 @@ class VoiceTest {
         assertNotNull(VoiceProviders.all.firstOrNull { it == VoiceProviders.GOOGLE })
         assertEquals(120_000L, voiceMaxRecordingMs("deepseek"))
         assertEquals(58_000L, voiceMaxRecordingMs("google"))
+    }
+
+    @Test
+    fun ttsProviderCatalogAndRequest() {
+        assertEquals(TtsProviders.OPENCODE, TtsProviders.normalize(null))
+        assertEquals(TtsProviders.OPENCODE, TtsProviders.normalize("unknown"))
+        assertEquals(TtsProviders.DEEPSEEK, TtsProviders.normalize("deepseek"))
+        assertEquals("DEEPSEEK TTS", ttsProviderLabel("deepseek"))
+        assertEquals("OPENCODE", ttsProviderLabel("opencode"))
+        assertEquals(listOf("opencode", "deepseek", "system"), TtsProviders.all)
+        assertEquals("СИСТЕМНЫЙ TTS", ttsProviderLabel("system"))
+
+        assertEquals(DeepSeekTtsVoices.STELLA, DeepSeekTtsVoices.normalize(null))
+        assertEquals(DeepSeekTtsVoices.TIDE, DeepSeekTtsVoices.normalize("tide"))
+        assertEquals(DeepSeekTtsVoices.STELLA, DeepSeekTtsVoices.normalize("other"))
+        assertEquals("Stella", deepSeekTtsVoiceTitle("stella"))
+        assertEquals("Tide", deepSeekTtsVoiceTitle("tide"))
+
+        val req = JSONObject(deepSeekTtsRequest("Привет, мир", "tide"))
+        assertEquals("Привет, мир", req.getString("text"))
+        assertEquals("tide", req.getString("voice_id"))
+        assertEquals("wav", req.getString("format"))
+        assertEquals(true, req.getBoolean("filter_markdown"))
+        val defaults = JSONObject(deepSeekTtsRequest("Текст", null))
+        assertEquals("stella", defaults.getString("voice_id"))
+
+        val long = "я".repeat(10_000)
+        assertEquals(8000, deepSeekTtsTextLimit(long).length)
+    }
+
+    @Test
+    fun detectsTruncatedWav() {
+        val wav = pcm16ToWav(ByteArray(640) { 1 }, 24_000)
+        assertTrue(pro.opencode.mobile.data.isCompleteWav(wav))
+        assertEquals(false, pro.opencode.mobile.data.isCompleteWav(wav.copyOf(wav.size - 100)))
+        assertEquals(false, pro.opencode.mobile.data.isCompleteWav(ByteArray(0)))
+        assertEquals(false, pro.opencode.mobile.data.isCompleteWav("{\"error\":\"busy\"}".toByteArray()))
     }
 }

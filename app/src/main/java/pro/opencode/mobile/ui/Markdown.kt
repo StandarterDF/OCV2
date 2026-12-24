@@ -117,6 +117,75 @@ private fun isTableStart(lines: List<String>, i: Int): Boolean {
     return head.contains('|') && sep.contains('-') && tableSepRegex.matches(sep)
 }
 
+/**
+ * Incremental block parser for streaming text. Lines up to the last blank line outside
+ * code/math blocks are parsed once and cached; only the unfinished tail is re-parsed on
+ * each delta. Results match parseMarkdown() for the same text.
+ */
+class StreamingMarkdownParser {
+    private var text = ""
+    private var scannedPos = 0
+    private var fence: String? = null
+    private var mathCloser: String? = null
+    private var stableBoundary = 0
+    private val stableBlocks = ArrayList<MdBlock>()
+    private var lastResult: List<MdBlock> = emptyList()
+
+    fun parse(source: String): List<MdBlock> {
+        if (source == text) return lastResult
+        if (!source.startsWith(text)) reset()
+        text = source
+        var pos = scannedPos
+        while (true) {
+            val nl = source.indexOf('\n', pos)
+            if (nl < 0) break
+            onLine(source.substring(pos, nl), nl + 1)
+            pos = nl + 1
+        }
+        scannedPos = pos
+        val tail = source.substring(stableBoundary)
+        lastResult = if (tail.isEmpty()) {
+            ArrayList(stableBlocks)
+        } else {
+            ArrayList<MdBlock>(stableBlocks.size + 4).apply {
+                addAll(stableBlocks)
+                addAll(parseMarkdown(tail))
+            }
+        }
+        return lastResult
+    }
+
+    private fun reset() {
+        scannedPos = 0
+        fence = null
+        mathCloser = null
+        stableBoundary = 0
+        stableBlocks.clear()
+        lastResult = emptyList()
+    }
+
+    private fun onLine(line: String, afterNewline: Int) {
+        val trimmed = line.trimStart()
+        when {
+            fence != null -> if (trimmed.startsWith(fence!!)) fence = null
+            mathCloser != null -> if (line.contains(mathCloser!!)) mathCloser = null
+            trimmed.startsWith("```") || trimmed.startsWith("~~~") -> {
+                fence = trimmed.take(3)
+            }
+            trimmed.startsWith("$$") -> {
+                if (!trimmed.removePrefix("$$").contains("$$")) mathCloser = "$$"
+            }
+            trimmed.startsWith("\\[") -> {
+                if (!trimmed.removePrefix("\\[").contains("\\]")) mathCloser = "\\]"
+            }
+            line.isBlank() && afterNewline > stableBoundary -> {
+                stableBlocks.addAll(parseMarkdown(text.substring(stableBoundary, afterNewline)))
+                stableBoundary = afterNewline
+            }
+        }
+    }
+}
+
 fun parseMarkdown(source: String): List<MdBlock> {
     val text = source.replace("\r\n", "\n").replace('\r', '\n')
     val lines = text.split('\n')
@@ -471,14 +540,16 @@ fun MarkdownText(
     selectable: Boolean = true,
     streaming: Boolean = false,
 ) {
-    // While streaming, skip the full markdown parser and annotations: plain text is much
-    // cheaper to lay out at 30 fps; the final formatted render happens when streaming stops.
+    // Streamed text is parsed incrementally (only the unfinished tail is re-parsed), so
+    // formatting appears while the answer is still arriving instead of after it finishes.
+    val streamingParser = remember { StreamingMarkdownParser() }
     val blocks = remember(text, streaming) {
-        if (streaming) listOf(MdBlock.Paragraph(text)) else parseMarkdown(text)
+        if (streaming) streamingParser.parse(text) else parseMarkdown(text)
     }
     val linkColor = MaterialTheme.colorScheme.primary
     val codeColor = MaterialTheme.colorScheme.onSurface
-    val codeBg = MaterialTheme.colorScheme.surfaceContainerHighest
+    // Semi-transparent so the system selection highlight stays visible over inline code.
+    val codeBg = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.35f)
     val bodyStyle = MaterialTheme.typography.bodyLarge.copy(color = color, lineHeight = 24.sp)
 
     val content: @Composable () -> Unit = {
@@ -486,14 +557,10 @@ fun MarkdownText(
         blocks.forEach { block ->
             when (block) {
                 is MdBlock.Paragraph -> {
-                    if (streaming) {
-                        Text(text = block.text, style = bodyStyle)
-                    } else {
-                        val annotated = remember(block.text, linkColor, codeColor, codeBg) {
-                            buildInlineMarkdown(block.text, linkColor, codeColor, codeBg, onLink)
-                        }
-                        Text(text = annotated, style = bodyStyle)
+                    val annotated = remember(block.text, linkColor, codeColor, codeBg) {
+                        buildInlineMarkdown(block.text, linkColor, codeColor, codeBg, onLink)
                     }
+                    Text(text = annotated, style = bodyStyle)
                 }
                 is MdBlock.Heading -> {
                     val style = when (block.level) {

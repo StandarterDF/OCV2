@@ -215,6 +215,74 @@ fun skillToolName(tool: ContentPart.Tool): String {
     return toolSummary(tool).ifBlank { "skill" }
 }
 
+/** A compaction tool call (if the server ever reports compaction as an assistant tool). */
+fun isCompactionTool(part: ContentPart): Boolean =
+    part is ContentPart.Tool && part.name.lowercase() in setOf("compact", "compaction")
+
+/**
+ * One visual segment of an assistant turn, in chronological order.
+ *
+ * Tools and reasoning collapse into a [Chain]. Anything that the user must see in the flow
+ * (an assistant message, an image read, a skill use, a compaction) closes the current chain
+ * and starts a new one after itself.
+ */
+sealed interface TurnSegment {
+    data class Chain(val parts: List<Pair<Int, ContentPart>>) : TurnSegment
+    data class Message(val msgIdx: Int, val part: ContentPart.Text) : TurnSegment
+    data class Skill(val msgIdx: Int, val tool: ContentPart.Tool) : TurnSegment
+    data class Image(val msgIdx: Int, val tool: ContentPart.Tool) : TurnSegment
+    data class Compaction(val msgIdx: Int, val tool: ContentPart.Tool) : TurnSegment
+}
+
+/**
+ * Splits a turn into chains and visible breakers in original part order.
+ * [pluginToolIds] are inline plugin cards: they stay visible like subagents and do not break
+ * a chain (only messages, image reads, skills and compaction do).
+ */
+fun buildTurnSegments(
+    turn: List<UiMessage>,
+    showReasoning: Boolean,
+    pluginToolIds: Set<String> = emptySet(),
+): List<TurnSegment> {
+    val out = ArrayList<TurnSegment>()
+    val chain = ArrayList<Pair<Int, ContentPart>>()
+    fun flush() {
+        if (chain.isNotEmpty()) {
+            out.add(TurnSegment.Chain(chain.toList()))
+            chain.clear()
+        }
+    }
+    turn.forEachIndexed { msgIdx, m ->
+        if (m.type != "assistant") return@forEachIndexed
+        m.content.forEach { p ->
+            when (p) {
+                is ContentPart.Text -> if (p.text.isNotBlank()) {
+                    flush()
+                    out.add(TurnSegment.Message(msgIdx, p))
+                }
+                is ContentPart.Reasoning -> if (showReasoning && p.text.isNotBlank()) chain.add(msgIdx to p)
+                is ContentPart.Tool -> when {
+                    isSkillTool(p) -> {
+                        flush()
+                        out.add(TurnSegment.Skill(msgIdx, p))
+                    }
+                    isImageReadTool(p) && !isSubagentTool(p) -> {
+                        flush()
+                        out.add(TurnSegment.Image(msgIdx, p))
+                    }
+                    isCompactionTool(p) -> {
+                        flush()
+                        out.add(TurnSegment.Compaction(msgIdx, p))
+                    }
+                    else -> chain.add(msgIdx to p)
+                }
+            }
+        }
+    }
+    flush()
+    return out
+}
+
 /** All skill usages of a turn in order (message index + tool part). */
 fun turnSkills(turn: List<UiMessage>): List<Pair<Int, ContentPart.Tool>> {
     val out = ArrayList<Pair<Int, ContentPart.Tool>>()
@@ -240,6 +308,34 @@ fun turnSubagents(turn: List<UiMessage>): List<Pair<Int, ContentPart.Tool>> {
 }
 
 private fun specialTool(p: ContentPart): Boolean = isSkillTool(p) || isSubagentTool(p)
+
+/** Subagent launches inside one chain (shown as blue rows, kept in the chain count). */
+fun chainSubagents(parts: List<Pair<Int, ContentPart>>): List<Pair<Int, ContentPart.Tool>> =
+    parts.mapNotNull { (i, p) -> if (isSubagentTool(p)) i to (p as ContentPart.Tool) else null }
+
+/** Inline plugin tools inside one chain (shown as plugin cards, kept in the chain). */
+fun chainPluginTools(parts: List<Pair<Int, ContentPart>>, pluginToolIds: Set<String>): List<Pair<Int, ContentPart.Tool>> =
+    parts.mapNotNull { (i, p) ->
+        if (p is ContentPart.Tool && !specialTool(p) && p.callId in pluginToolIds) i to p else null
+    }
+
+/** Regular tools + reasoning of one chain that go into its collapsible group. */
+fun chainGroupParts(
+    parts: List<Pair<Int, ContentPart>>,
+    showReasoning: Boolean,
+    pluginToolIds: Set<String> = emptySet(),
+): List<Pair<Int, ContentPart>> {
+    val out = ArrayList<Pair<Int, ContentPart>>()
+    for ((i, p) in parts) {
+        val include = when (p) {
+            is ContentPart.Tool -> !specialTool(p) && p.callId !in pluginToolIds && !isImageReadTool(p) && !isCompactionTool(p)
+            is ContentPart.Reasoning -> showReasoning && p.text.isNotBlank()
+            else -> false
+        }
+        if (include) out.add(i to p)
+    }
+    return out
+}
 
 /** Image-read tool calls: shown inline in the turn (outside the collapsed group) with the picture open. */
 fun turnImageTools(turn: List<UiMessage>): List<Pair<Int, ContentPart.Tool>> {
@@ -303,9 +399,15 @@ fun subagentInfo(tool: ContentPart.Tool, childActive: Boolean? = null): Subagent
     val childId = meta?.optString("sessionID")?.takeIf { it.isNotBlank() && it != "null" }
         ?: sessionIdRegex.find(tool.output)?.groupValues?.getOrNull(1)
     val metaRunning = metaStatus == "running" || metaStatus == "pending"
+    val metaDone = metaStatus in setOf("completed", "done", "succeeded", "error", "failed", "cancelled")
     // A historical subagent call can keep metadata.status=running forever; if its child session
-    // is not active on the server, it is finished.
-    val running = tool.status == "running" || tool.status == "streaming" || (metaRunning && childActive != false)
+    // is not active on the server, or the call already has a completion time, it is finished.
+    val running = when {
+        childActive == false -> false
+        childActive == true -> tool.status != "error"
+        tool.completed != null || metaDone -> false
+        else -> tool.status == "running" || tool.status == "streaming" || metaRunning
+    }
     val model = runCatching {
         val m = input?.optJSONObject("model") ?: return@runCatching null
         val id = m.optString("id").takeIf { it.isNotBlank() } ?: return@runCatching null
@@ -326,45 +428,30 @@ fun subagentInfo(tool: ContentPart.Tool, childActive: Boolean? = null): Subagent
 }
 
 /**
- * Parts of a turn that go inside the collapsible activity group (not the final answer text).
- * Tools whose callId is in [inlineToolIds] (plugin-rendered MCP tools) stay outside the group.
+ * Parts of a turn that go inside all collapsible activity groups (not visible message text,
+ * skills, image reads or compaction). Tools whose callId is in [inlineToolIds]
+ * (plugin-rendered MCP tools) stay outside the group.
  */
 fun turnGroupParts(turn: List<UiMessage>, showReasoning: Boolean, inlineToolIds: Set<String> = emptySet()): List<Pair<Int, ContentPart>> {
-    if (turn.isEmpty()) return emptyList()
-    fun grouped(p: ContentPart): Boolean = p is ContentPart.Tool && !specialTool(p) && p.callId !in inlineToolIds
-    val hasTools = turn.any { m -> m.content.any { grouped(it) } }
-    val hasThoughts = showReasoning && turn.any { m -> m.content.any { it is ContentPart.Reasoning && it.text.isNotBlank() } }
-    if (!hasTools && !hasThoughts) return emptyList()
-    val finalMsgIdx = turn.indexOfLast { m -> m.content.any { it is ContentPart.Text && it.text.isNotBlank() } }
     val out = ArrayList<Pair<Int, ContentPart>>()
-    turn.forEachIndexed { msgIdx, m ->
-        val isFinalMsg = msgIdx == finalMsgIdx
-        m.content.forEachIndexed { partIdx, p ->
-            val include = when (p) {
-                is ContentPart.Tool -> grouped(p)
-                is ContentPart.Reasoning -> showReasoning && p.text.isNotBlank()
-                is ContentPart.Text -> !isFinalMsg && p.text.isNotBlank()
+    for (seg in buildTurnSegments(turn, showReasoning, inlineToolIds)) {
+        if (seg !is TurnSegment.Chain) continue
+        for ((msgIdx, p) in seg.parts) {
+            when (p) {
+                is ContentPart.Tool -> if (!specialTool(p) && p.callId !in inlineToolIds && !isImageReadTool(p)) out.add(msgIdx to p)
+                is ContentPart.Reasoning -> if (showReasoning && p.text.isNotBlank()) out.add(msgIdx to p)
+                else -> Unit
             }
-            if (include) out.add(msgIdx to p)
         }
     }
     return out
 }
 
-/** Text of the final answer of a turn (or all text when the turn has no tools/thoughts). */
+/** All assistant message texts of a turn in chronological order (every message breaks the chain). */
 fun turnVisibleTexts(turn: List<UiMessage>, showReasoning: Boolean, inlineToolIds: Set<String> = emptySet()): List<String> {
-    if (turn.isEmpty()) return emptyList()
-    fun grouped(p: ContentPart): Boolean = p is ContentPart.Tool && !specialTool(p) && p.callId !in inlineToolIds
-    val hasTools = turn.any { m -> m.content.any { grouped(it) } }
-    val hasThoughts = showReasoning && turn.any { m -> m.content.any { it is ContentPart.Reasoning && it.text.isNotBlank() } }
-    if (!hasTools && !hasThoughts) {
-        val all = ArrayList<String>()
-        turn.forEach { m -> m.content.forEach { p -> if (p is ContentPart.Text && p.text.isNotBlank()) all.add(p.text) } }
-        return all
+    val out = ArrayList<String>()
+    for (seg in buildTurnSegments(turn, showReasoning, inlineToolIds)) {
+        if (seg is TurnSegment.Message) out.add(seg.part.text)
     }
-    val finalMsgIdx = turn.indexOfLast { m -> m.content.any { it is ContentPart.Text && it.text.isNotBlank() } }
-    if (finalMsgIdx < 0) return emptyList()
-    val texts = ArrayList<String>()
-    turn[finalMsgIdx].content.forEach { p -> if (p is ContentPart.Text && p.text.isNotBlank()) texts.add(p.text) }
-    return texts
+    return out
 }

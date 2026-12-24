@@ -257,7 +257,7 @@ fun ModalBottomSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .navigationBarsPadding()
-                        .padding(bottom = 32.dp),
+                        .padding(bottom = 40.dp),
                 ) {
                     Box(
                         modifier = Modifier

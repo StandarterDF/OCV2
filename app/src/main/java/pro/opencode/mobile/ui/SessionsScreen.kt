@@ -45,6 +45,8 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -78,6 +80,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import pro.opencode.mobile.AppViewModel
 import pro.opencode.mobile.ConnState
+import pro.opencode.mobile.data.ProjectInfo
 import pro.opencode.mobile.data.SessionInfo
 import pro.opencode.mobile.data.unreadOverviewSessions
 
@@ -669,25 +672,38 @@ private fun SessionLedgerRow(
 @Composable
 fun ProjectsScreen(vm: AppViewModel, onOpenChats: () -> Unit, onNewChat: (String) -> Unit) {
     var search by remember { mutableStateOf("") }
-    var pluginsProject by remember { mutableStateOf<pro.opencode.mobile.data.ProjectInfo?>(null) }
+    var pluginsProject by remember { mutableStateOf<ProjectInfo?>(null) }
+    var deleteProject by remember { mutableStateOf<ProjectInfo?>(null) }
+    var showHidden by remember { mutableStateOf(false) }
     var showStats by remember { mutableStateOf(false) }
     var showAutomations by remember { mutableStateOf(false) }
     var showSavedPerms by remember { mutableStateOf(false) }
     var showProviders by remember { mutableStateOf(false) }
     var showBlobs by remember { mutableStateOf(false) }
     var showArtifacts by remember { mutableStateOf(false) }
-    val projects = remember(vm.projects, vm.sessions, vm.activeRootSessions, search, vm.hideEmptyProjects, vm.favoriteProjects) {
+    val hiddenCount = remember(vm.projects, vm.hiddenProjects, vm.removedProjects) {
+        vm.projects.count { it.id !in vm.removedProjects && it.id in vm.hiddenProjects }
+    }
+    val projects = remember(
+        vm.projects, vm.sessions, vm.activeRootSessions, search, vm.hideEmptyProjects,
+        vm.favoriteProjects, vm.hiddenProjects, vm.removedProjects, showHidden,
+    ) {
         vm.projects
+            .filter { it.id !in vm.removedProjects }
+            .filter { showHidden || it.id !in vm.hiddenProjects }
             .filter { search.isBlank() || it.name.contains(search, true) || it.canonical.contains(search, true) }
             .filter { !vm.hideEmptyProjects || vm.sessions.any { s -> s.projectID == it.id } }
-            .sortedWith(compareByDescending<pro.opencode.mobile.data.ProjectInfo> { it.id in vm.favoriteProjects }.thenByDescending { maxOf(it.active, it.updated) })
+            .sortedWith(compareByDescending<ProjectInfo> { it.id in vm.favoriteProjects }.thenByDescending { maxOf(it.active, it.updated) })
+    }
+    val projectCount = remember(vm.projects, vm.hiddenProjects, vm.removedProjects, showHidden) {
+        vm.projects.count { it.id !in vm.removedProjects && (showHidden || it.id !in vm.hiddenProjects) }
     }
     LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
         item(key = "hdr") {
             Column {
                 ScreenTitle(
                     title = "Проекты",
-                    subtitle = "${vm.projects.size} проектов · ${vm.sessions.size} сессий",
+                    subtitle = "$projectCount проектов · ${vm.sessions.size} сессий",
                     actions = {
                         if (vm.dataRefreshing) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.primary)
                         var pMenu by remember { mutableStateOf(false) }
@@ -696,6 +712,11 @@ fun ProjectsScreen(vm: AppViewModel, onOpenChats: () -> Unit, onNewChat: (String
                                 Icon(Icons.Rounded.MoreVert, contentDescription = "Ещё", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             DropdownMenu(expanded = pMenu, onDismissRequest = { pMenu = false }, containerColor = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                                DropdownMenuItem(
+                                    text = { Text(if (showHidden) "Скрыть скрытые проекты" else if (hiddenCount > 0) "Показать скрытые ($hiddenCount)" else "Показать скрытые") },
+                                    enabled = hiddenCount > 0 || showHidden,
+                                    onClick = { pMenu = false; showHidden = !showHidden },
+                                )
                                 DropdownMenuItem(text = { Text(if (vm.hideEmptyProjects) "Показать пустые проекты" else "Скрыть пустые проекты") }, onClick = { pMenu = false; vm.changeHideEmptyProjects(!vm.hideEmptyProjects) })
                                 DropdownMenuItem(text = { Text("Статистика") }, onClick = { pMenu = false; showStats = true })
                                 DropdownMenuItem(text = { Text("Автоматизации") }, onClick = { pMenu = false; showAutomations = true })
@@ -774,33 +795,60 @@ fun ProjectsScreen(vm: AppViewModel, onOpenChats: () -> Unit, onNewChat: (String
                         }
                     }
                     Spacer(Modifier.width(6.dp))
+                    val hidden = p.id in vm.hiddenProjects
                     Surface(
-                        onClick = { vm.openExplorer(p.canonical) },
+                        onClick = { vm.toggleProjectHidden(p.id) },
                         shape = RoundedCornerShape(4.dp),
                         color = Color.Transparent,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         modifier = Modifier.size(32.dp),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Rounded.FolderOpen, contentDescription = "Файлы проекта", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(17.dp))
+                            Icon(
+                                imageVector = if (hidden) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
+                                contentDescription = if (hidden) "Показать проект" else "Скрыть проект",
+                                tint = if (hidden) AccentAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(17.dp),
+                            )
                         }
                     }
                     Spacer(Modifier.width(6.dp))
                     Surface(
-                        onClick = { onNewChat(p.canonical) },
+                        onClick = { deleteProject = p },
                         shape = RoundedCornerShape(4.dp),
                         color = Color.Transparent,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        border = BorderStroke(1.dp, AccentRed.copy(alpha = 0.45f)),
                         modifier = Modifier.size(32.dp),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Rounded.Add, contentDescription = "Новый чат в проекте", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.Delete, contentDescription = "Удалить проект", tint = AccentRed, modifier = Modifier.size(17.dp))
                         }
                     }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(start = 18.dp, end = 14.dp))
             }
         }
+    }
+    deleteProject?.let { p ->
+        val sessionCount = vm.sessions.count { it.projectID == p.id }
+        AlertDialog(
+            onDismissRequest = { deleteProject = null },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("Удалить проект?") },
+            text = {
+                Text(
+                    "«${p.name}»" +
+                        (if (sessionCount > 0) " и его сессии ($sessionCount)" else " и его сессии") +
+                        " будут удалены с сервера. Папка на компьютере не удаляется. Отменить это действие нельзя.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { val target = p; deleteProject = null; vm.deleteProject(target) }) {
+                    Text("Удалить", color = AccentRed)
+                }
+            },
+            dismissButton = { TextButton(onClick = { deleteProject = null }) { Text("Отмена") } },
+        )
     }
     pluginsProject?.let { p ->
         PluginsSheet(

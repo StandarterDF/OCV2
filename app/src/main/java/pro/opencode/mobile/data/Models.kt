@@ -218,6 +218,14 @@ data class TokenUsage(
 ) {
     val total: Long get() = input + output + reasoning + cacheRead + cacheWrite
 
+    operator fun plus(other: TokenUsage): TokenUsage = TokenUsage(
+        input = input + other.input,
+        output = output + other.output,
+        reasoning = reasoning + other.reasoning,
+        cacheRead = cacheRead + other.cacheRead,
+        cacheWrite = cacheWrite + other.cacheWrite,
+    )
+
     companion object {
         val ZERO = TokenUsage()
         fun parse(o: JSONObject?): TokenUsage {
@@ -303,6 +311,15 @@ data class SessionInfo(
             )
         }
     }
+}
+
+/**
+ * Tokens spent by [session]: for a root session the whole subagent tree is included,
+ * while a subagent child shows only what that concrete child spent itself.
+ */
+fun sessionTokensWithSubagents(session: SessionInfo, descendants: List<SessionInfo>): TokenUsage {
+    if (session.parentID != null) return session.tokens
+    return descendants.fold(session.tokens) { acc, child -> acc + child.tokens }
 }
 
 data class SessionsPage(val data: List<SessionInfo>, val nextCursor: String?, val prevCursor: String?)

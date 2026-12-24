@@ -9,6 +9,8 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -26,6 +28,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -44,6 +47,7 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -124,7 +128,8 @@ fun ExplorerScreen(vm: AppViewModel, rootDir: String, onClose: () -> Unit) {
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .statusBarsPadding(),
+            .statusBarsPadding()
+            .navigationBarsPadding(),
     ) {
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (fileRel != null) {
@@ -463,6 +468,34 @@ private fun ExplorerFileView(
     var editing by remember(relPath) { mutableStateOf(false) }
     var editText by remember(relPath) { mutableStateOf("") }
     var saving by remember(relPath) { mutableStateOf(false) }
+    var downloading by remember(relPath) { mutableStateOf(false) }
+
+    val saveDocument = rememberLauncherForActivityResult(
+        remember(relPath) { ActivityResultContracts.CreateDocument(ExplorerFiles.mimeForPath(relPath)) },
+    ) { uri: Uri? ->
+        if (uri != null) {
+            downloading = true
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        val bytes = vm.api.fsRead(rootDir.ifBlank { null }, relPath).bytes
+                        val out = context.contentResolver.openOutputStream(uri)
+                            ?: throw IllegalStateException("Не удалось открыть файл для записи")
+                        out.use { it.write(bytes) }
+                    }
+                    vm.notice = "Сохранено: ${ExplorerFiles.fileName(relPath)}"
+                } catch (e: Exception) {
+                    vm.notice = e.message ?: "Не удалось скачать файл"
+                } finally {
+                    downloading = false
+                }
+            }
+        }
+    }
+
+    fun downloadFile() {
+        if (!downloading) saveDocument.launch(ExplorerFiles.fileName(relPath))
+    }
 
     fun saveFile() {
         if (saving) return
@@ -482,6 +515,9 @@ private fun ExplorerFileView(
     LaunchedEffect(relPath, tick) {
         file = null
         error = null
+        // Binary files (APK, archives, executables) are not loaded for preview:
+        // fetch them on demand when the user taps "Скачать".
+        if (kind == ExplorerKind.BINARY) return@LaunchedEffect
         runCatching { withContext(Dispatchers.IO) { vm.api.fsRead(rootDir.ifBlank { null }, relPath) } }
             .onSuccess { file = it }
             .onFailure { error = it.message ?: "Не удалось прочитать файл" }
@@ -520,6 +556,13 @@ private fun ExplorerFileView(
             }
         }
         if (!editing) {
+            IconButton(onClick = { downloadFile() }, enabled = !downloading && error == null) {
+                if (downloading) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = AccentAmber)
+                } else {
+                    Icon(Icons.Rounded.Download, contentDescription = "Скачать файл", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+                }
+            }
             IconButton(onClick = { tick++ }) {
                 Icon(Icons.Rounded.Refresh, contentDescription = "Обновить", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
             }
@@ -540,6 +583,48 @@ private fun ExplorerFileView(
             Spacer(Modifier.height(12.dp))
             Surface(onClick = { tick++ }, shape = RoundedCornerShape(6.dp), color = MaterialTheme.colorScheme.primaryContainer) {
                 Text("Повторить", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onPrimaryContainer, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+            }
+        }
+        kind == ExplorerKind.BINARY && f == null -> Column(
+            modifier = Modifier.fillMaxSize().padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Icon(Icons.Rounded.InsertDriveFile, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(30.dp))
+            Spacer(Modifier.height(8.dp))
+            Text("Бинарный файл", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+            Spacer(Modifier.height(4.dp))
+            Text(ExplorerFiles.mimeForPath(relPath), style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Предпросмотр недоступен — скачайте файл, чтобы открыть его на устройстве.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(14.dp))
+            Surface(
+                onClick = { downloadFile() },
+                enabled = !downloading,
+                shape = RoundedCornerShape(6.dp),
+                color = MaterialTheme.colorScheme.primary,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (downloading) {
+                        CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                    } else {
+                        Icon(Icons.Rounded.Download, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(17.dp))
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (downloading) "Скачиваем…" else "Скачать",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
             }
         }
         f == null -> Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
