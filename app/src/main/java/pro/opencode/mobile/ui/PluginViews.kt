@@ -128,6 +128,28 @@ private fun pluginDuration(tool: ContentPart.Tool): Long? = when {
     else -> null
 }
 
+private data class PluginCardModel(
+    val title: String,
+    val subtitle: String,
+    val badge: String,
+    val fields: List<Pair<String, String>>,
+    val lists: List<Pair<String, List<PluginListItem>>>,
+    val progress: PluginProgress?,
+)
+
+/** Resolves all plugin templates with a single input/metadata scope parse. */
+private fun pluginCardModel(plugin: AppPlugin, tool: ContentPart.Tool): PluginCardModel {
+    val scope = PluginEngine.scope(plugin, tool)
+    return PluginCardModel(
+        title = PluginEngine.title(plugin, scope),
+        subtitle = PluginEngine.subtitle(plugin, scope),
+        badge = PluginEngine.badge(plugin, scope),
+        fields = PluginEngine.fields(plugin, scope),
+        lists = PluginEngine.allLists(plugin, scope),
+        progress = PluginEngine.progress(plugin, scope),
+    )
+}
+
 /**
  * Plugin-rendered tool card ("как субагент"): accent colour of the plugin, its icon, a readable
  * title/subtitle/badge instead of a raw tool name, and a structured body when expanded.
@@ -151,12 +173,13 @@ fun PluginToolCard(
     val accent = pluginAccent(plugin.accent)
     val running = tool.status == "running" || tool.status == "streaming"
     val duration = pluginDuration(tool)
-    val title = remember(tool, plugin) { PluginEngine.title(plugin, tool) }
-    val subtitle = remember(tool, plugin) { PluginEngine.subtitle(plugin, tool) }
-    val badge = remember(tool, plugin) { PluginEngine.badge(plugin, tool) }
-    val fields = remember(tool, plugin) { PluginEngine.fields(plugin, tool) }
-    val lists = remember(tool, plugin) { PluginEngine.allLists(plugin, tool) }
-    val progress = remember(tool, plugin) { PluginEngine.progress(plugin, tool) }
+    val model = remember(tool, plugin) { pluginCardModel(plugin, tool) }
+    val title = model.title
+    val subtitle = model.subtitle
+    val badge = model.badge
+    val fields = model.fields
+    val lists = model.lists
+    val progress = model.progress
 
     Surface(
         shape = RoundedCornerShape(6.dp),
@@ -433,12 +456,13 @@ private fun PluginListRow(item: PluginListItem, accent: Color) {
 @Composable
 fun PluginDetailBody(tool: ContentPart.Tool, plugin: AppPlugin) {
     val accent = pluginAccent(plugin.accent)
-    val title = remember(tool, plugin) { PluginEngine.title(plugin, tool) }
-    val subtitle = remember(tool, plugin) { PluginEngine.subtitle(plugin, tool) }
-    val badge = remember(tool, plugin) { PluginEngine.badge(plugin, tool) }
-    val fields = remember(tool, plugin) { PluginEngine.fields(plugin, tool) }
-    val lists = remember(tool, plugin) { PluginEngine.allLists(plugin, tool) }
-    val progress = remember(tool, plugin) { PluginEngine.progress(plugin, tool) }
+    val model = remember(tool, plugin) { pluginCardModel(plugin, tool) }
+    val title = model.title
+    val subtitle = model.subtitle
+    val badge = model.badge
+    val fields = model.fields
+    val lists = model.lists
+    val progress = model.progress
     Surface(
         shape = RoundedCornerShape(8.dp),
         color = accent.copy(alpha = 0.06f),

@@ -65,6 +65,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -563,8 +564,31 @@ fun SessionInfoSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val usage = vm.usage
     val pinned = vm.pinned.contains(session.id)
-    val speedStats = remember(vm.messages) { aggregateSpeeds(vm.messages) }
-    val todos = remember(vm.messages) { pro.opencode.mobile.data.extractTodos(vm.messages) }
+    // Streaming deltas only touch the last message; derive stats/todos from the completed
+    // history and keep a stable snapshot identity while nothing completed changed.
+    val completedMessages by remember {
+        var last: List<pro.opencode.mobile.data.UiMessage> = emptyList()
+        derivedStateOf {
+            val all = vm.messages
+            var same = true
+            var j = 0
+            for (i in all.indices) {
+                val m = all[i]
+                if (m.streaming) continue
+                if (j >= last.size || last[j] !== m) { same = false; break }
+                j++
+            }
+            if (same && j == last.size) {
+                last
+            } else {
+                all.filter { !it.streaming }.also { last = it }
+            }
+        }
+    }
+    val speedStats = remember(completedMessages) { aggregateSpeeds(completedMessages) }
+    val todos = remember(completedMessages) {
+        pro.opencode.mobile.data.extractTodos(completedMessages)
+    }
 
     // Child sessions of this session; those present in vm.activeSessions are running right now.
     var children by remember(session.id) { mutableStateOf<List<SessionInfo>>(emptyList()) }
@@ -600,8 +624,10 @@ fun SessionInfoSheet(
         }
         descendants = all
     }
-    val tokenUsage = sessionTokensWithSubagents(session, descendants)
-    val activeSubagents: List<ActiveSubagentInfo> = collectActiveSubagents(children, vm.activeSessions, vm.messages)
+    val tokenUsage = remember(session, descendants) { sessionTokensWithSubagents(session, descendants) }
+    val activeSubagents: List<ActiveSubagentInfo> = remember(children, vm.activeSessions, vm.messages) {
+        collectActiveSubagents(children, vm.activeSessions, vm.messages)
+    }
     // Terminals (session shell jobs) running longer than 3 seconds, including subagent ones.
     var nowTick by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
@@ -888,10 +914,14 @@ fun SessionInfoSheet(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
                     InfoRow(label = "Агент", value = vm.agentName(session.agent), valueColor = agentColor(session.agent))
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
-                    val shownCost = vm.sessionCost(session)
+                    val sessionCost = vm.sessionCost(session)
+                    val descendantCosts = descendants.map { it to vm.sessionCost(it) }
+                    val shownCost = sessionCost + descendantCosts.sumOf { it.second }
+                    val estimatedCost = (session.cost <= 0.0 && sessionCost > 0.0) ||
+                        descendantCosts.any { (d, c) -> d.cost <= 0.0 && c > 0.0 }
                     InfoRow(
                         label = "Стоимость",
-                        value = if (session.cost <= 0.0 && shownCost > 0.0) "≈ " + formatCost(shownCost) else formatCost(shownCost),
+                        value = if (estimatedCost) "≈ " + formatCost(shownCost) else formatCost(shownCost),
                     )
                 }
             }

@@ -12,12 +12,14 @@ class AnsiTerminal(val cols: Int = 120, val rows: Int = 40) {
     private var saveRow = 0
     private var saveCol = 0
 
+    @Synchronized
     fun clear() {
         for (r in 0 until rows) for (c in 0 until cols) grid[r][c] = ' '
         row = 0
         col = 0
     }
 
+    @Synchronized
     fun feed(input: String) {
         var i = 0
         val n = input.length
@@ -163,6 +165,7 @@ class AnsiTerminal(val cols: Int = 120, val rows: Int = 40) {
     }
 
     /** Screen text: trailing spaces trimmed per line, empty trailing lines removed. */
+    @Synchronized
     fun render(): String {
         val sb = StringBuilder()
         var lastNonEmpty = -1

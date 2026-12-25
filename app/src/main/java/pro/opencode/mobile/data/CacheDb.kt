@@ -28,8 +28,12 @@ class CacheDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
 
     private fun fileFor(key: String): File {
-        val safe = key.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80)
+        val safe = SAFE_KEY_REGEX.replace(key, "_").take(80)
         return File(dir, "${safe}_${Integer.toHexString(key.hashCode())}.txt")
+    }
+
+    private companion object {
+        val SAFE_KEY_REGEX = Regex("[^A-Za-z0-9._-]")
     }
 
     @Synchronized

@@ -85,6 +85,12 @@ private fun readBraced(s: String, start: Int): Pair<String, Int> {
 }
 
 /** Converts a LaTeX-ish formula into readable Unicode for inline use in text. */
+private val mathDelimiterRegex = Regex("\\\\(left|right)\\s*")
+private val mathCommandRegex = Regex("\\\\([A-Za-z]+)")
+private val mathBracedScriptRegex = Regex("([\\^_])\\{([^{}]*)\\}")
+private val mathBareScriptRegex = Regex("([\\^_])([A-Za-z0-9+\\-])")
+private val mathSpacesRegex = Regex("\\s+")
+
 fun mathToUnicode(latex: String): String {
     var s = latex.trim()
     // \frac{a}{b}
@@ -127,12 +133,12 @@ fun mathToUnicode(latex: String): String {
         }
     }
     // \left / \right delimiters
-    s = Regex("\\\\(left|right)\\s*").replace(s, "")
+    s = mathDelimiterRegex.replace(s, "")
     // Spacing commands
     s = s.replace("\\quad", "  ").replace("\\qquad", "   ").replace("\\,", " ").replace("\\;", " ")
         .replace("\\:", " ").replace("\\!", "")
     // Command symbols
-    val cmdRegex = Regex("\\\\([A-Za-z]+)")
+    val cmdRegex = mathCommandRegex
     s = cmdRegex.replace(s) { m ->
         val name = m.groupValues[1]
         greekCommands[name] ?: mathSymbols[name] ?: name
@@ -141,13 +147,13 @@ fun mathToUnicode(latex: String): String {
     // Superscripts and subscripts
     guard = 0
     while (guard++ < 100) {
-        val m = Regex("([\\^_])\\{([^{}]*)\\}").find(s) ?: break
+        val m = mathBracedScriptRegex.find(s) ?: break
         val mapped = mapScript(m.groupValues[2], if (m.groupValues[1] == "^") superscriptMap else subscriptMap)
         s = s.replaceRange(m.range, mapped)
     }
     guard = 0
     while (guard++ < 100) {
-        val m = Regex("([\\^_])([A-Za-z0-9+\\-])").find(s) ?: break
+        val m = mathBareScriptRegex.find(s) ?: break
         val ch = m.groupValues[2].first()
         val mapped = if (m.groupValues[1] == "^") superscriptMap[ch] else subscriptMap[ch]
         if (mapped == null) {
@@ -157,7 +163,7 @@ fun mathToUnicode(latex: String): String {
         s = s.replaceRange(m.range, mapped.toString())
     }
     s = s.replace("{", "").replace("}", "")
-    return s.replace(Regex("\\s+"), " ").trim()
+    return s.replace(mathSpacesRegex, " ").trim()
 }
 
 // ---------------------------------------------------------------------------

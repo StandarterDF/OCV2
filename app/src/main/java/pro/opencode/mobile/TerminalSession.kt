@@ -27,8 +27,9 @@ class TerminalSession(
 
     internal var socket: WebSocket? = null
     internal var connecting = false
-    internal var generation = 0
-    internal var deleted = false
+    @Volatile internal var generation = 0
+    @Volatile internal var deleted = false
+    internal val revPostPending = java.util.concurrent.atomic.AtomicBoolean(false)
 
     val failed: Boolean
         get() = status.startsWith("Ошибка") || status.startsWith("Соединение потеряно")

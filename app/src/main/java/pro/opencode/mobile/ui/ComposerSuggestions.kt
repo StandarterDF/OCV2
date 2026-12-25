@@ -42,6 +42,34 @@ fun findComposerTrigger(text: String): ComposerTrigger? {
     return ComposerTrigger(at, text.length, m.groupValues[1][0], m.groupValues[2])
 }
 
+/** Pre-lowercased lookup lists so per-keystroke filtering does not lowercase every item. */
+class ComposerIndex internal constructor(
+    internal val commands: List<CommandEntry>,
+    internal val skills: List<SkillEntry>,
+    internal val subagents: List<SubagentEntry>,
+) {
+    internal class CommandEntry(val info: CommandInfo, val nameL: String, val descL: String)
+    internal class SkillEntry(val info: SkillInfo, val idL: String, val nameL: String, val descL: String)
+    internal class SubagentEntry(val info: AgentInfo, val idL: String, val nameL: String, val descL: String)
+}
+
+fun buildComposerIndex(
+    commands: List<CommandInfo>,
+    skills: List<SkillInfo>,
+    agents: List<AgentInfo>,
+): ComposerIndex = ComposerIndex(
+    commands = commands.map {
+        ComposerIndex.CommandEntry(it, it.name.lowercase(), it.description.lowercase())
+    },
+    skills = skills.map {
+        ComposerIndex.SkillEntry(it, it.id.lowercase(), it.name.lowercase(), it.description.lowercase())
+    },
+    subagents = agents.asSequence()
+        .filter { it.mode == "subagent" && !it.hidden }
+        .map { ComposerIndex.SubagentEntry(it, it.id.lowercase(), it.name.lowercase(), it.description.lowercase()) }
+        .toList(),
+)
+
 /**
  * Suggestions for the composer: "/" at the start of the message lists built-in/plugin commands,
  * "@" anywhere lists skills and subagents. Matching is case-insensitive; prefix matches go first.
@@ -52,35 +80,40 @@ fun buildComposerSuggestions(
     skills: List<SkillInfo>,
     agents: List<AgentInfo>,
     limit: Int = 40,
+): List<ComposerSuggestion> =
+    buildComposerSuggestions(text, buildComposerIndex(commands, skills, agents), limit)
+
+fun buildComposerSuggestions(
+    text: String,
+    index: ComposerIndex,
+    limit: Int = 40,
 ): List<ComposerSuggestion> {
     val t = findComposerTrigger(text) ?: return emptyList()
     val q = t.query.lowercase()
     return when (t.char) {
         '/' -> {
             if (t.start != 0) return emptyList()
-            commands
-                .filter { q.isEmpty() || it.name.lowercase().contains(q) || it.description.lowercase().contains(q) }
-                .sortedWith(compareBy({ if (it.name.lowercase().startsWith(q)) 0 else 1 }, { it.name }))
+            index.commands
+                .filter { q.isEmpty() || it.nameL.contains(q) || it.descL.contains(q) }
+                .sortedWith(compareBy({ if (it.nameL.startsWith(q)) 0 else 1 }, { it.info.name }))
                 .take(limit)
-                .map { ComposerSuggestion.Command(it) }
+                .map { ComposerSuggestion.Command(it.info) }
         }
         '@' -> {
-            val skillItems = skills
+            val skillItems = index.skills
                 .filter {
-                    q.isEmpty() || it.id.lowercase().contains(q) || it.name.lowercase().contains(q) ||
-                        it.description.lowercase().contains(q)
+                    q.isEmpty() || it.idL.contains(q) || it.nameL.contains(q) ||
+                        it.descL.contains(q)
                 }
-                .sortedWith(compareBy({ if (it.id.lowercase().startsWith(q) || it.name.lowercase().startsWith(q)) 0 else 1 }, { it.id }))
-                .map { ComposerSuggestion.Skill(it) }
-            val subItems = agents
+                .sortedWith(compareBy({ if (it.idL.startsWith(q) || it.nameL.startsWith(q)) 0 else 1 }, { it.info.id }))
+                .map { ComposerSuggestion.Skill(it.info) }
+            val subItems = index.subagents
                 .filter {
-                    it.mode == "subagent" && !it.hidden && (
-                        q.isEmpty() || it.id.lowercase().contains(q) || it.name.lowercase().contains(q) ||
-                            it.description.lowercase().contains(q)
-                        )
+                    q.isEmpty() || it.idL.contains(q) || it.nameL.contains(q) ||
+                        it.descL.contains(q)
                 }
-                .sortedBy { it.id }
-                .map { ComposerSuggestion.Subagent(it) }
+                .sortedBy { it.info.id }
+                .map { ComposerSuggestion.Subagent(it.info) }
             (skillItems + subItems).take(limit)
         }
         else -> emptyList()

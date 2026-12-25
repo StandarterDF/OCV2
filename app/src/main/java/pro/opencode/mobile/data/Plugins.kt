@@ -60,20 +60,29 @@ data class AppPlugin(
 ) {
     val hasList: Boolean get() = listPath.isNotBlank() || lists.isNotEmpty()
 
+    private val toolGlobs: List<Regex> by lazy { tools.mapNotNull { compileGlobPattern(it) } }
+    private val excludeGlobs: List<Regex> by lazy { exclude.mapNotNull { compileGlobPattern(it) } }
+    private val serverKey: String by lazy { server.trim().lowercase() }
+    private val serverPrefixes: List<String> by lazy {
+        val s = serverKey
+        if (s.isEmpty()) emptyList()
+        else listOf("mcp__${s}__", "mcp_${s}_", "${s}__", "${s}_", "${s}-", "${s}.")
+    }
+
     /** Whether this plugin should render a tool with the given name. */
     fun matches(toolName: String): Boolean {
         val n = toolName.trim().lowercase()
         if (n.isEmpty()) return false
-        for (p in exclude) {
-            if (globMatches(p.trim().lowercase(), n)) return false
+        for (re in excludeGlobs) {
+            if (re.matches(n)) return false
         }
-        for (p in tools) {
-            if (globMatches(p.trim().lowercase(), n)) return true
+        for (re in toolGlobs) {
+            if (re.matches(n)) return true
         }
-        val s = server.trim().lowercase()
+        val s = serverKey
         if (s.isNotEmpty()) {
             if (n == s) return true
-            for (prefix in listOf("mcp__${s}__", "mcp_${s}_", "${s}__", "${s}_", "${s}-", "${s}.")) {
+            for (prefix in serverPrefixes) {
                 if (n.startsWith(prefix) && n.length > prefix.length) return true
             }
         }
@@ -219,11 +228,12 @@ data class AppPlugin(
     }
 }
 
-/** Simple glob: `*` matches any run of characters, case-insensitive. */
-fun globMatches(pattern: String, value: String): Boolean {
-    if (pattern.isEmpty()) return false
+/** Pre-builds a case-insensitive regex for a `*` / `?` glob, or null for a blank pattern. */
+private fun compileGlobPattern(pattern: String): Regex? {
+    val p = pattern.trim().lowercase()
+    if (p.isEmpty()) return null
     val sb = StringBuilder("^")
-    for (c in pattern) {
+    for (c in p) {
         when (c) {
             '*' -> sb.append(".*")
             '?' -> sb.append('.')
@@ -231,7 +241,27 @@ fun globMatches(pattern: String, value: String): Boolean {
         }
     }
     sb.append("$")
-    return Regex(sb.toString(), RegexOption.IGNORE_CASE).matches(value)
+    return Regex(sb.toString(), RegexOption.IGNORE_CASE)
+}
+
+private val globRegexCache = java.util.concurrent.ConcurrentHashMap<String, Regex>()
+
+/** Simple glob: `*` matches any run of characters, `?` one character, case-insensitive. */
+fun globMatches(pattern: String, value: String): Boolean {
+    if (pattern.isEmpty()) return false
+    val regex = globRegexCache.getOrPut(pattern) {
+        val sb = StringBuilder("^")
+        for (c in pattern) {
+            when (c) {
+                '*' -> sb.append(".*")
+                '?' -> sb.append('.')
+                else -> sb.append(Regex.escape(c.toString()))
+            }
+        }
+        sb.append("$")
+        Regex(sb.toString(), RegexOption.IGNORE_CASE)
+    }
+    return regex.matches(value)
 }
 
 fun parsePlugins(text: String): List<AppPlugin> = runCatching {
@@ -243,6 +273,13 @@ fun List<AppPlugin>.pluginsToJson(): String = JSONArray().also { arr -> forEach 
 
 enum class PluginState { DONE, ACTIVE, ERROR, NEUTRAL }
 
+/** Resolved tool view for one plugin: original tool, plugin and template scope. */
+class PluginToolScope internal constructor(
+    val tool: ContentPart.Tool,
+    val plugin: AppPlugin?,
+    internal val values: Map<String, Any?>,
+)
+
 /** Resolves plugin templates against a tool call: `{input.board}`, `{metadata.status|неизвестно}`. */
 object PluginEngine {
 
@@ -250,10 +287,17 @@ object PluginEngine {
      * Pick the plugin that renders [toolName] out of the enabled [plugins]: plugins that match
      * (and do not exclude the tool) compete by [AppPlugin.priority] (higher first), then by name.
      */
-    fun pick(plugins: List<AppPlugin>, toolName: String): AppPlugin? =
-        plugins.filter { it.matches(toolName) }
-            .sortedWith(compareByDescending<AppPlugin> { it.priority }.thenBy { it.id.lowercase() })
-            .firstOrNull()
+    fun pick(plugins: List<AppPlugin>, toolName: String): AppPlugin? {
+        var best: AppPlugin? = null
+        for (p in plugins) {
+            if (!p.matches(toolName)) continue
+            val cur = best
+            if (cur == null || p.priority > cur.priority ||
+                (p.priority == cur.priority && p.id.lowercase() < cur.id.lowercase())
+            ) best = p
+        }
+        return best
+    }
 
     /**
      * Tool names carried by a tool part. OpenCode V2 wraps MCP calls in a generic `execute`
@@ -313,10 +357,14 @@ object PluginEngine {
 
     private val templateRegex = Regex("\\{([^\\{\\}]+)\\}")
 
-    private fun toolScope(tool: ContentPart.Tool, plugin: AppPlugin? = null): Map<String, Any?> {
+    /**
+     * Resolved view of a tool call for one plugin: the effective (possibly nested MCP) tool,
+     * parsed input and the template scope. Build it once per card/detail composition.
+     */
+    fun scope(plugin: AppPlugin?, tool: ContentPart.Tool): PluginToolScope {
         val effective = effectiveTool(plugin, tool)
         val input = effective.input ?: runCatching { JSONObject(effective.inputText) }.getOrNull()
-        return mapOf(
+        val values = mapOf(
             "input" to input,
             "metadata" to tool.metadata,
             "output" to tool.output,
@@ -325,6 +373,7 @@ object PluginEngine {
             "tool" to effective.name,
             "status" to tool.status,
         )
+        return PluginToolScope(tool, plugin, values)
     }
 
     /** Resolve a dotted path ("input.board", "metadata.tasks.0.title") in [scope]. */
@@ -405,25 +454,32 @@ object PluginEngine {
         return out
     }
 
-    fun title(plugin: AppPlugin, tool: ContentPart.Tool): String {
-        val scope = toolScope(tool, plugin)
-        val t = if (plugin.title.isNotBlank()) template(plugin.title, scope) else ""
-        return t.ifBlank { tool.name }
+    fun title(plugin: AppPlugin, tool: ContentPart.Tool): String = title(plugin, scope(plugin, tool))
+
+    fun title(plugin: AppPlugin, s: PluginToolScope): String {
+        val t = if (plugin.title.isNotBlank()) template(plugin.title, s.values) else ""
+        return t.ifBlank { s.tool.name }
     }
 
     fun subtitle(plugin: AppPlugin, tool: ContentPart.Tool): String =
-        if (plugin.subtitle.isNotBlank()) template(plugin.subtitle, toolScope(tool, plugin)) else ""
+        subtitle(plugin, scope(plugin, tool))
 
-    fun badge(plugin: AppPlugin, tool: ContentPart.Tool): String =
-        if (plugin.badge.isNotBlank()) template(plugin.badge, toolScope(tool, plugin)) else ""
+    fun subtitle(plugin: AppPlugin, s: PluginToolScope): String =
+        if (plugin.subtitle.isNotBlank()) template(plugin.subtitle, s.values) else ""
 
-    fun fields(plugin: AppPlugin, tool: ContentPart.Tool): List<Pair<String, String>> {
-        val scope = toolScope(tool, plugin)
-        return plugin.fields.mapNotNull { (label, path) ->
-            val v = stringify(resolvePath(scope, path))
+    fun badge(plugin: AppPlugin, tool: ContentPart.Tool): String = badge(plugin, scope(plugin, tool))
+
+    fun badge(plugin: AppPlugin, s: PluginToolScope): String =
+        if (plugin.badge.isNotBlank()) template(plugin.badge, s.values) else ""
+
+    fun fields(plugin: AppPlugin, tool: ContentPart.Tool): List<Pair<String, String>> =
+        fields(plugin, scope(plugin, tool))
+
+    fun fields(plugin: AppPlugin, s: PluginToolScope): List<Pair<String, String>> =
+        plugin.fields.mapNotNull { (label, path) ->
+            val v = stringify(resolvePath(s.values, path))
             if (v.isBlank()) null else label to v
         }
-    }
 
     /** List definitions of [plugin]: `lists` when present, else the legacy single `list`. */
     fun listDefs(plugin: AppPlugin): List<PluginListDef> = when {
@@ -434,20 +490,31 @@ object PluginEngine {
         else -> emptyList()
     }
 
-    fun listItems(plugin: AppPlugin, tool: ContentPart.Tool): List<PluginListItem> =
-        listDefs(plugin).firstOrNull()?.let { listItems(plugin, tool, it) } ?: emptyList()
+    fun listItems(plugin: AppPlugin, tool: ContentPart.Tool): List<PluginListItem> {
+        val def = listDefs(plugin).firstOrNull() ?: return emptyList()
+        return listItems(plugin, scope(plugin, tool), def)
+    }
 
     /** All non-empty list sections of the tool call, in plugin order, together with their heading. */
     fun allLists(plugin: AppPlugin, tool: ContentPart.Tool): List<Pair<String, List<PluginListItem>>> =
-        listDefs(plugin).mapNotNull { def ->
-            val items = listItems(plugin, tool, def)
-            if (items.isEmpty()) null else (def.heading.ifBlank { if (listDefs(plugin).size > 1) def.title else "" }) to items
-        }
+        allLists(plugin, scope(plugin, tool))
 
-    fun listItems(plugin: AppPlugin, tool: ContentPart.Tool, def: PluginListDef): List<PluginListItem> {
+    fun allLists(plugin: AppPlugin, s: PluginToolScope): List<Pair<String, List<PluginListItem>>> {
+        val defs = listDefs(plugin)
+        val multi = defs.size > 1
+        return defs.mapNotNull { def ->
+            val items = listItems(plugin, s, def)
+            if (items.isEmpty()) null else (def.heading.ifBlank { if (multi) def.title else "" }) to items
+        }
+    }
+
+    fun listItems(plugin: AppPlugin, tool: ContentPart.Tool, def: PluginListDef): List<PluginListItem> =
+        listItems(plugin, scope(plugin, tool), def)
+
+    fun listItems(plugin: AppPlugin, s: PluginToolScope, def: PluginListDef): List<PluginListItem> {
         if (def.path.isBlank()) return emptyList()
-        val scope = toolScope(tool, plugin)
-        val effectiveName = (scope["name"] as? String) ?: tool.name
+        val scope = s.values
+        val effectiveName = (scope["name"] as? String) ?: s.tool.name
         // `path` may list alternatives separated by "|" (first JSON array that exists wins).
         // A whole `output` may itself be a JSON array text (e.g. kie_list_models), so parse it too.
         val arr = def.path.split('|').map { it.trim() }.filter { it.isNotEmpty() }
@@ -467,28 +534,31 @@ object PluginEngine {
         val out = ArrayList<PluginListItem>()
         for (i in 0 until arr.length()) {
             val item = arr.opt(i) ?: continue
-            val s = itemScope(item, base)
-            val title = template(def.title, s)
+            val itemValues = itemScope(item, base)
+            val title = template(def.title, itemValues)
             if (title.isBlank()) continue
             out.add(
                 PluginListItem(
                     title = title,
-                    subtitle = if (def.subtitle.isNotBlank()) template(def.subtitle, s) else "",
-                    badge = if (def.badge.isNotBlank()) template(def.badge, s) else "",
-                    state = if (def.state.isNotBlank()) template(def.state, s) else "",
+                    subtitle = if (def.subtitle.isNotBlank()) template(def.subtitle, itemValues) else "",
+                    badge = if (def.badge.isNotBlank()) template(def.badge, itemValues) else "",
+                    state = if (def.state.isNotBlank()) template(def.state, itemValues) else "",
                 ),
             )
         }
         return out
     }
 
-    fun progress(plugin: AppPlugin, tool: ContentPart.Tool): PluginProgress? {
+    fun progress(plugin: AppPlugin, tool: ContentPart.Tool): PluginProgress? =
+        progress(plugin, scope(plugin, tool))
+
+    fun progress(plugin: AppPlugin, s: PluginToolScope): PluginProgress? {
         if (plugin.progressValue.isBlank() || plugin.progressTotal.isBlank()) return null
-        val scope = toolScope(tool, plugin)
-        val v = template("{${plugin.progressValue}}", scope).toDoubleOrNull() ?: return null
-        val t = template("{${plugin.progressTotal}}", scope).toDoubleOrNull() ?: return null
+        val values = s.values
+        val v = template("{${plugin.progressValue}}", values).toDoubleOrNull() ?: return null
+        val t = template("{${plugin.progressTotal}}", values).toDoubleOrNull() ?: return null
         if (t <= 0.0) return null
-        val label = if (plugin.progressLabel.isNotBlank()) template(plugin.progressLabel, scope) else ""
+        val label = if (plugin.progressLabel.isNotBlank()) template(plugin.progressLabel, values) else ""
         return PluginProgress(v.toInt().coerceAtLeast(0), t.toInt().coerceAtLeast(1), label)
     }
 
@@ -516,16 +586,16 @@ object PluginEngine {
         )
     }
 
+    private val doneWords = listOf("done", "completed", "complete", "closed", "finished", "success", "succeeded", "ok", "checked", "verified", "passed", "online", "true", "готово", "выполнено", "закрыто", "сделано")
+    private val activeWords = listOf("running", "in_progress", "in-progress", "in progress", "doing", "active", "started", "pending", "todo", "open", "queued", "в работе", "в процессе", "открыто", "ожидает")
+    private val errorWords = listOf("error", "failed", "fail", "blocked", "cancelled", "canceled", "rejected", "ошибка", "провалено", "заблокировано")
+
     /** Colour bucket for a state text: done/closed → DONE, doing/running → ACTIVE, failed/blocked → ERROR. */
     fun stateOf(text: String): PluginState {
-        val s = text.trim().lowercase()
-        if (s.isEmpty()) return PluginState.NEUTRAL
-        val done = listOf("done", "completed", "complete", "closed", "finished", "success", "succeeded", "ok", "checked", "verified", "passed", "online", "true", "готово", "выполнено", "закрыто", "сделано")
-        val active = listOf("running", "in_progress", "in-progress", "in progress", "doing", "active", "started", "pending", "todo", "open", "queued", "в работе", "в процессе", "открыто", "ожидает")
-        val error = listOf("error", "failed", "fail", "blocked", "cancelled", "canceled", "rejected", "ошибка", "провалено", "заблокировано")
-        if (error.any { s.contains(it) }) return PluginState.ERROR
-        if (done.any { s.contains(it) }) return PluginState.DONE
-        if (active.any { s.contains(it) }) return PluginState.ACTIVE
+        if (text.isBlank()) return PluginState.NEUTRAL
+        if (errorWords.any { text.contains(it, ignoreCase = true) }) return PluginState.ERROR
+        if (doneWords.any { text.contains(it, ignoreCase = true) }) return PluginState.DONE
+        if (activeWords.any { text.contains(it, ignoreCase = true) }) return PluginState.ACTIVE
         return PluginState.NEUTRAL
     }
 }

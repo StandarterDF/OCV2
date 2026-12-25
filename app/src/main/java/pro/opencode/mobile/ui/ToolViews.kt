@@ -226,7 +226,8 @@ fun ToolCard(
     onToggleExpanded: (() -> Unit)? = null,
     onInterrupt: (() -> Unit)? = null,
 ) {
-    val plugin = pro.opencode.mobile.data.PluginEngine.pick(LocalPlugins.current, tool)
+    val plugins = LocalPlugins.current
+    val plugin = remember(plugins, tool) { pro.opencode.mobile.data.PluginEngine.pick(plugins, tool) }
     if (plugin != null) {
         PluginToolCard(
             tool = tool,
@@ -377,7 +378,7 @@ private fun ToolInlineBody(tool: ContentPart.Tool, onLink: (String) -> Unit) {
     Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         when {
             isTodoName(name) -> {
-                val todos = parseTodosFromTool(tool)
+                val todos = remember(tool.input, tool.metadata) { parseTodoItems(tool.input, tool.metadata) }
                 if (todos.isNotEmpty()) {
                     TodoProgressBar(todos)
                     Spacer(Modifier.height(10.dp))
@@ -754,9 +755,14 @@ fun ToolDetailSheet(tool: ContentPart.Tool, onDismiss: () -> Unit, onInterrupt: 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val accent = toolStatusColor(tool.status)
     val name = tool.name.lowercase()
-    val plugin = pro.opencode.mobile.data.PluginEngine.pick(LocalPlugins.current, tool)
+    val plugins = LocalPlugins.current
+    val plugin = remember(plugins, tool) { pro.opencode.mobile.data.PluginEngine.pick(plugins, tool) }
+    val pluginTitle = remember(plugin, tool) { if (plugin != null) pro.opencode.mobile.data.PluginEngine.title(plugin, tool) else "" }
     val imageSources = remember(tool) { toolImageSources(tool) }
     val questionItems = remember(tool.input, tool.inputText) { if (name == "question") questionToolItems(tool) else emptyList() }
+    val todoItems = remember(name, tool.input, tool.metadata) {
+        if (isTodoName(name)) parseTodoItems(tool.input, tool.metadata) else emptyList()
+    }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(
             modifier = Modifier
@@ -770,7 +776,6 @@ fun ToolDetailSheet(tool: ContentPart.Tool, onDismiss: () -> Unit, onInterrupt: 
                 Icon(toolIcon(tool.name), contentDescription = null, tint = accent, modifier = Modifier.size(22.dp))
                 Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    val pluginTitle = if (plugin != null) pro.opencode.mobile.data.PluginEngine.title(plugin, tool) else ""
                     if (plugin != null) {
                         Text(plugin.name, style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
                         Text(
@@ -806,12 +811,11 @@ fun ToolDetailSheet(tool: ContentPart.Tool, onDismiss: () -> Unit, onInterrupt: 
             }
 
             if (isTodoName(name)) {
-                val todos = parseTodosFromTool(tool)
-                if (todos.isNotEmpty()) {
+                if (todoItems.isNotEmpty()) {
                     Column {
-                        TodoProgressBar(todos)
+                        TodoProgressBar(todoItems)
                         Spacer(Modifier.height(12.dp))
-                        TodoChecklist(todos)
+                        TodoChecklist(todoItems)
                     }
                 } else if (tool.output.isNotBlank()) {
                     DetailSection(title = "Результат", text = tool.output) { copyText(context, tool.output) }
@@ -834,12 +838,12 @@ fun ToolDetailSheet(tool: ContentPart.Tool, onDismiss: () -> Unit, onInterrupt: 
                 tool.inputText.isNotBlank() -> prettyJson(tool.inputText)
                 else -> null
             }
-            if (inputToShow != null && !(isTodoName(name) && parseTodosFromTool(tool).isNotEmpty())) {
+            if (inputToShow != null && !(isTodoName(name) && todoItems.isNotEmpty())) {
                 DetailSection(title = if (name == "shell" || name == "bash") "Команда" else "Входные данные", text = inputToShow) {
                     copyText(context, inputToShow)
                 }
             }
-            val todoAlreadyShown = isTodoName(name) && parseTodosFromTool(tool).isNotEmpty()
+            val todoAlreadyShown = isTodoName(name) && todoItems.isNotEmpty()
             // For an image read the picture above replaces the raw "Image read successfully..." text.
             val imageReadStatus = imageSources.isNotEmpty() && name == "read"
             if (tool.output.isNotBlank() && !todoAlreadyShown && !imageReadStatus && questionItems.isEmpty()) {

@@ -143,7 +143,8 @@ class StreamingMarkdownParser {
      */
     fun parseStreaming(source: String): StreamingMarkdownSnapshot {
         if (source == text) lastSnapshot?.let { return it }
-        if (!source.startsWith(text)) reset()
+        // Cheap rejection first: a shorter source or a changed prefix resets the incremental state.
+        if (source.length < text.length || !source.startsWith(text)) reset()
         text = source
         var pos = scannedPos
         while (true) {
@@ -252,7 +253,10 @@ private data class InlineCacheKey(
     val code: Long,
     val codeBg: Long,
     val scope: String,
+    val highlightImages: Boolean,
 )
+
+private val imageMarkerHighlightRegex = Regex("\\[Image (\\d+)]")
 
 private object InlineMarkdownCache {
     private const val MAX_CHARS = 600_000
@@ -286,17 +290,29 @@ private fun cachedInlineMarkdown(
     codeBg: Color,
     onLink: (String) -> Unit,
     scope: String,
+    highlightImages: Boolean = false,
 ): AnnotatedString {
     if (text.isEmpty()) return AnnotatedString("")
-    val key = InlineCacheKey(text, linkColor.value.toLong(), codeColor.value.toLong(), codeBg.value.toLong(), scope)
+    val key = InlineCacheKey(text, linkColor.value.toLong(), codeColor.value.toLong(), codeBg.value.toLong(), scope, highlightImages)
     InlineMarkdownCache.get(key)?.let { return it }
     val built = buildInlineMarkdown(text, linkColor, codeColor, codeBg, onLink)
-    InlineMarkdownCache.put(key, built)
-    return built
+    // Positions must come from the transformed text, not from the source: inline markdown
+    // strips/replaces markers, so source offsets would not match the built string.
+    val result = if (highlightImages && built.text.contains("[Image ")) {
+        val builtText = built.text
+        buildAnnotatedString {
+            append(built)
+            imageMarkerHighlightRegex.findAll(builtText).forEach { m ->
+                addStyle(SpanStyle(color = AccentAmber, fontWeight = FontWeight.SemiBold), m.range.first, m.range.last + 1)
+            }
+        }
+    } else built
+    InlineMarkdownCache.put(key, result)
+    return result
 }
 
 fun parseMarkdown(source: String): List<MdBlock> {
-    val text = source.replace("\r\n", "\n").replace('\r', '\n')
+    val text = if (source.indexOf('\r') < 0) source else source.replace("\r\n", "\n").replace('\r', '\n')
     val lines = text.split('\n')
     val blocks = ArrayList<MdBlock>()
     val paragraph = ArrayList<String>()
@@ -664,6 +680,7 @@ fun MarkdownText(
     selectable: Boolean = true,
     streaming: Boolean = false,
     cacheScope: String = "chat",
+    highlightImages: Boolean = false,
 ) {
     // While streaming, only the completed blocks are parsed as Markdown; the growing tail stays
     // plain text (no inline parsing/layout each delta). Full parsing happens once the stream ends.
@@ -682,7 +699,7 @@ fun MarkdownText(
         blocks.forEach { block ->
             when (block) {
                 is MdBlock.Paragraph -> {
-                    val annotated = cachedInlineMarkdown(block.text, linkColor, codeColor, codeBg, onLink, cacheScope)
+                    val annotated = cachedInlineMarkdown(block.text, linkColor, codeColor, codeBg, onLink, cacheScope, highlightImages)
                     InlineMarkdownText(annotated, bodyStyle, color, cached = useCachedText)
                 }
                 is MdBlock.Heading -> {
@@ -691,7 +708,7 @@ fun MarkdownText(
                         2 -> MaterialTheme.typography.titleMedium
                         else -> MaterialTheme.typography.titleSmall
                     }.copy(color = color)
-                    val annotated = cachedInlineMarkdown(block.text, linkColor, codeColor, codeBg, onLink, cacheScope)
+                    val annotated = cachedInlineMarkdown(block.text, linkColor, codeColor, codeBg, onLink, cacheScope, highlightImages)
                     InlineMarkdownText(annotated, style, color, cached = useCachedText)
                 }
                 is MdBlock.Code -> CodeBlock(block.lang, block.code)
@@ -704,7 +721,7 @@ fun MarkdownText(
                                 .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.6f), RoundedCornerShape(2.dp))
                         )
                         Spacer(Modifier.width(10.dp))
-                        val annotated = cachedInlineMarkdown(block.text, linkColor, codeColor, codeBg, onLink, cacheScope)
+                        val annotated = cachedInlineMarkdown(block.text, linkColor, codeColor, codeBg, onLink, cacheScope, highlightImages)
                         val quoteColor = MaterialTheme.colorScheme.onSurfaceVariant
                         InlineMarkdownText(
                             annotated,
@@ -739,7 +756,7 @@ fun MarkdownText(
                                     )
                                 }
                                 Spacer(Modifier.width(8.dp))
-                                val annotated = cachedInlineMarkdown(item.text, linkColor, codeColor, codeBg, onLink, cacheScope)
+                                val annotated = cachedInlineMarkdown(item.text, linkColor, codeColor, codeBg, onLink, cacheScope, highlightImages)
                                 InlineMarkdownText(
                                     annotated,
                                     bodyStyle,
@@ -758,12 +775,12 @@ fun MarkdownText(
                     } else {
                         val annotated = cachedInlineMarkdown(
                             if (block.alt.isBlank()) block.url else block.alt,
-                            linkColor, codeColor, codeBg, onLink, cacheScope,
+                            linkColor, codeColor, codeBg, onLink, cacheScope, highlightImages,
                         )
                         InlineMarkdownText(annotated, bodyStyle, color, cached = useCachedText)
                     }
                 }
-                is MdBlock.Table -> MarkdownTable(block, linkColor, codeColor, codeBg, bodyStyle, onLink, cacheScope, useCachedText)
+                is MdBlock.Table -> MarkdownTable(block, linkColor, codeColor, codeBg, bodyStyle, onLink, cacheScope, useCachedText, highlightImages)
                 is MdBlock.Math -> MathBlock(block.latex, color)
                 MdBlock.Divider -> HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             }
@@ -791,6 +808,7 @@ private fun MarkdownTable(
     onLink: (String) -> Unit,
     cacheScope: String,
     cached: Boolean,
+    highlightImages: Boolean = false,
 ) {
     val cols = block.headers.size
     if (cols == 0) return
@@ -808,7 +826,7 @@ private fun MarkdownTable(
     val cellStyle = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.onSurface, lineHeight = 17.sp)
     @Composable
     fun cell(text: String, idx: Int, header: Boolean) {
-        val annotated = cachedInlineMarkdown(text, linkColor, codeColor, codeBg, onLink, cacheScope)
+        val annotated = cachedInlineMarkdown(text, linkColor, codeColor, codeBg, onLink, cacheScope, highlightImages)
         val align = when (block.aligns.getOrNull(idx)) {
             "center" -> androidx.compose.ui.text.style.TextAlign.Center
             "right" -> androidx.compose.ui.text.style.TextAlign.End

@@ -34,6 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import pro.opencode.mobile.data.AttachmentInfo
 import pro.opencode.mobile.data.AgentInfo
 import pro.opencode.mobile.data.AppPlugin
 import pro.opencode.mobile.data.CacheDb
@@ -62,7 +63,6 @@ import pro.opencode.mobile.data.SettingsStore
 import pro.opencode.mobile.data.SkillInfo
 import pro.opencode.mobile.data.TokenUsage
 import pro.opencode.mobile.data.UiMessage
-import pro.opencode.mobile.data.reuseUnchangedMessages
 import pro.opencode.mobile.data.activeRootSessions as resolveActiveRootSessions
 import pro.opencode.mobile.data.sessionTreeHasActive
 import pro.opencode.mobile.data.sessionTreeRoot
@@ -110,6 +110,19 @@ import pro.opencode.mobile.net.PluginHubClient
 import pro.opencode.mobile.net.normalizeServerUrl
 import java.io.IOException
 
+private data class CacheSnapshot(
+    val sessions: List<SessionInfo>?,
+    val projects: List<ProjectInfo>?,
+    val active: Set<String>?,
+    val models: List<ModelInfo>?,
+    val modelsDir: String?,
+    val agents: List<AgentInfo>?,
+    val skills: List<SkillInfo>?,
+    val commands: List<CommandInfo>?,
+    val defaultModel: ModelInfo?,
+    val bytes: Long,
+)
+
 private data class CachedContext(
     val models: List<ModelInfo>?,
     val agents: List<AgentInfo>?,
@@ -123,6 +136,8 @@ private data class HistoryPage(
     val hasMore: Boolean,
     /** New cache size, or null when the cached transcript was already up to date. */
     val cacheBytes: Long? = null,
+    /** Raw transcript kept in memory so the next reconcile can skip cache reads/writes. */
+    val cacheState: TranscriptCacheState? = null,
 )
 
 private data class CachedHistory(
@@ -130,6 +145,32 @@ private data class CachedHistory(
     val next: String?,
     val hasMore: Boolean,
 )
+
+private data class CachedRawMessage(
+    val obj: JSONObject,
+    val id: String,
+    val fingerprint: Long,
+)
+
+private data class TranscriptCacheState(
+    val sessionId: String,
+    val messages: List<CachedRawMessage>,
+    val next: String?,
+    val hasMore: Boolean,
+)
+
+private data class ToolPatchKey(val msgId: String, val callId: String)
+
+private class PendingToolPatch {
+    var hasMetadata: Boolean = false
+    var metadata: JSONObject? = null
+    var hasOutput: Boolean = false
+    var output: String = ""
+}
+
+private const val SHELL_POLL_LIMIT = 200_000
+private const val SHELL_TAIL_MAX = 120_000
+private const val SUBAGENT_STATS_TTL_MS = 2_500L
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     val settings = SettingsStore(app)
@@ -144,6 +185,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val cacheDispatcher = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "ocv2-cache").apply { isDaemon = true }
     }.asCoroutineDispatcher()
+
+    /** Single background thread for ANSI terminal frame parsing (keeps main free of frame work). */
+    private val terminalWorkExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ocv2-terminal").apply { isDaemon = true }
+    }
 
     // ---- connection --------------------------------------------------------
     var configured by mutableStateOf(settings.isConfigured)
@@ -181,8 +227,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val bgShellJobs = HashMap<String, Job>()
     private val shellIdInText = Regex("shell ID:\\s*(sh_[A-Za-z0-9]+)")
 
+    private var shellActiveSource: List<RunningShell>? = null
+    private var shellActiveCache: Set<String> = emptySet()
     private val shellActiveSessions: Set<String>
-        get() = runningShellList.asSequence().map { it.sessionId }.toSet()
+        get() {
+            val list = runningShellList
+            if (list !== shellActiveSource) {
+                shellActiveSource = list
+                shellActiveCache = list.asSequence().map { it.sessionId }.toSet()
+            }
+            return shellActiveCache
+        }
 
     private fun resolveSessionDir(sessionId: String): String {
         if (sessionId.isBlank()) return ""
@@ -268,6 +323,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (bgShellJobs[shellId]?.isActive == true) return
         bgShellJobs[shellId] = viewModelScope.launch {
             var failures = 0
+            var byteCursor = 0L
+            val outBuf = StringBuilder()
             while (isActive) {
                 if (!appInForeground) {
                     delay(1500)
@@ -299,11 +356,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     break
                 }
                 val page = withContext(Dispatchers.IO) {
-                    runCatching { api.getShellOutput(shellId, limit = 120_000, dir = queryDir) }.getOrNull()
+                    runCatching { api.getShellOutput(shellId, cursor = byteCursor, limit = SHELL_TAIL_MAX, dir = queryDir) }.getOrNull()
                 }
-                if (page != null && page.output.isNotEmpty()) {
-                    val tail = if (page.output.length > 120_000) page.output.takeLast(120_000) else page.output
-                    if (shellOutputsMap[shellId] != tail) shellOutputsMap = shellOutputsMap + (shellId to tail)
+                if (page != null) {
+                    if (page.size < byteCursor) {
+                        byteCursor = 0L
+                        outBuf.setLength(0)
+                        continue
+                    }
+                    if (page.cursor > byteCursor) byteCursor = page.cursor
+                    if (page.output.isNotEmpty()) {
+                        outBuf.append(page.output)
+                        if (outBuf.length > SHELL_TAIL_MAX) outBuf.delete(0, outBuf.length - SHELL_TAIL_MAX)
+                        val tail = outBuf.toString()
+                        if (shellOutputsMap[shellId] != tail) shellOutputsMap = shellOutputsMap + (shellId to tail)
+                    }
                 }
                 delay(900)
             }
@@ -388,18 +455,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Running shell jobs of this session and all its descendant subagent sessions. */
+    private var shellsForSessionId: String? = null
+    private var shellsForSessionList: List<RunningShell>? = null
+    private var shellsForSessionParents: Map<String, String>? = null
+    private var shellsForSessionResult: List<RunningShell> = emptyList()
+
     fun runningShellsForSession(sessionId: String): List<RunningShell> {
         if (sessionId.isBlank()) return emptyList()
-        return runningShellList.filter { shell ->
+        val list = runningShellList
+        val parents = sessionParents
+        if (sessionId == shellsForSessionId && list === shellsForSessionList && parents === shellsForSessionParents) {
+            return shellsForSessionResult
+        }
+        val result = list.filter { shell ->
             var cur: String? = shell.sessionId
             val seen = HashSet<String>()
             var match = false
             while (cur != null && seen.add(cur)) {
                 if (cur == sessionId) { match = true; break }
-                cur = sessionParents[cur]
+                cur = parents[cur]
             }
             match
         }
+        shellsForSessionId = sessionId
+        shellsForSessionList = list
+        shellsForSessionParents = parents
+        shellsForSessionResult = result
+        return result
     }
 
     /** Root sessions that finished work within the last [activeLingerMinutes] minutes. */
@@ -448,8 +530,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private var liveRootsMemoActive: Set<String>? = null
+    private var liveRootsMemoShells: Set<String>? = null
+    private var liveRootsMemoParents: Map<String, String>? = null
+    private var liveRootsMemoValue: Set<String> = emptySet()
     private val liveActiveRootSessions: Set<String>
-        get() = resolveActiveRootSessions(activeSessions + shellActiveSessions, sessionParents)
+        get() {
+            val active = activeSessions
+            val shells = shellActiveSessions
+            val parents = sessionParents
+            if (active === liveRootsMemoActive && shells === liveRootsMemoShells && parents === liveRootsMemoParents) {
+                return liveRootsMemoValue
+            }
+            val value = resolveActiveRootSessions(active + shells, parents)
+            liveRootsMemoActive = active
+            liveRootsMemoShells = shells
+            liveRootsMemoParents = parents
+            liveRootsMemoValue = value
+            return value
+        }
 
     private var cachedRootIdsSource: List<SessionInfo>? = null
     private var cachedRootIds: Set<String> = emptySet()
@@ -523,6 +622,38 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (sessionParents[childId] == parentId) return
         sessionParents = sessionParents + (childId to parentId)
         sessionParentChecked += childId
+    }
+
+    private fun applyCurrentSessionId(id: String?) {
+        currentSessionId = id
+        sseCurrentSessionId = id
+    }
+
+    /** Updates one session entry in place (one list copy only when the value actually changes). */
+    private fun updateSessionInfo(id: String, transform: (SessionInfo) -> SessionInfo): Boolean {
+        if (id.isBlank()) return false
+        var changed = false
+        val list = sessions
+        val idx = list.indexOfFirst { it.id == id }
+        if (idx >= 0) {
+            val old = list[idx]
+            val next = transform(old)
+            if (next != old) {
+                val copy = list.toMutableList()
+                copy[idx] = next
+                sessions = copy
+                changed = true
+            }
+        }
+        val cur = currentSession
+        if (cur != null && cur.id == id) {
+            val next = transform(cur)
+            if (next != cur) {
+                currentSession = next
+                changed = true
+            }
+        }
+        return changed
     }
 
     private fun recordParentFromData(data: JSONObject) {
@@ -696,37 +827,53 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Counts tools and thoughts in a subagent's child session (cached in memory + CacheDb). */
     fun ensureSubagentStats(sessionId: String, refresh: Boolean = false) {
         if (sessionId.isBlank()) return
-        if (!refresh && !subagentStats.containsKey(sessionId)) {
-            cache.get("subagent_stats:$sessionId")?.let { raw ->
-                runCatching {
-                    val o = JSONObject(raw)
-                    subagentStats = subagentStats + (sessionId to SubagentStats(o.optInt("tools"), o.optInt("thoughts")))
-                }
-            }
-        }
         if (!refresh && subagentStats.containsKey(sessionId)) return
         if (subagentStatsLoading.contains(sessionId)) return
+        if (refresh) {
+            val last = subagentStatsFetchedAt[sessionId] ?: 0L
+            if (System.currentTimeMillis() - last < SUBAGENT_STATS_TTL_MS) return
+        }
         subagentStatsLoading.add(sessionId)
         viewModelScope.launch {
             try {
-                val all = ArrayList<JSONObject>()
-                var cursor: String? = null
-                var pages = 0
-                do {
-                    val page = withContext(Dispatchers.IO) { api.getMessages(sessionId, limit = 200, cursor = cursor, order = "desc") }
-                    all.addAll(page.data)
-                    if (page.data.isEmpty()) break
-                    // With order=desc, cursor.next leads to older messages.
-                    cursor = page.nextCursor
-                    pages++
-                } while (cursor != null && pages < 10)
-                val stats = countSubagentStats(all.map { parseMessage(it) })
-                subagentStats = subagentStats + (sessionId to stats)
-                if (isSessionArchivedForCache(sessionId)) {
-                    cache.remove("subagent_stats:$sessionId")
-                } else {
-                    cache.put("subagent_stats:$sessionId", JSONObject().put("tools", stats.tools).put("thoughts", stats.thoughts).toString())
+                if (!refresh) {
+                    val cached = withContext(Dispatchers.IO) {
+                        cache.get("subagent_stats:$sessionId")?.let { raw ->
+                            runCatching {
+                                val o = JSONObject(raw)
+                                SubagentStats(o.optInt("tools"), o.optInt("thoughts"))
+                            }.getOrNull()
+                        }
+                    }
+                    if (cached != null) {
+                        if (subagentStats[sessionId] != cached) subagentStats = subagentStats + (sessionId to cached)
+                        return@launch
+                    }
                 }
+                val archived = isSessionArchivedForCache(sessionId)
+                val stats = withContext(Dispatchers.IO) {
+                    val all = ArrayList<JSONObject>()
+                    var cursor: String? = null
+                    var pages = 0
+                    do {
+                        val page = api.getMessages(sessionId, limit = 200, cursor = cursor, order = "desc")
+                        all.addAll(page.data)
+                        if (page.data.isEmpty()) break
+                        // With order=desc, cursor.next leads to older messages.
+                        cursor = page.nextCursor
+                        pages++
+                    } while (cursor != null && pages < 10)
+                    val parsed = all.map { parseMessage(it) }
+                    val st = countSubagentStats(parsed)
+                    if (archived) {
+                        cache.remove("subagent_stats:$sessionId")
+                    } else {
+                        cache.put("subagent_stats:$sessionId", JSONObject().put("tools", st.tools).put("thoughts", st.thoughts).toString())
+                    }
+                    st
+                }
+                subagentStatsFetchedAt[sessionId] = System.currentTimeMillis()
+                if (subagentStats[sessionId] != stats) subagentStats = subagentStats + (sessionId to stats)
             } catch (_: Exception) {
             } finally {
                 subagentStatsLoading.remove(sessionId)
@@ -761,7 +908,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Client id of the terminal shown full-screen; null when another screen is visible. */
     var activeTerminalId by mutableStateOf<String?>(null)
         private set
+    /** Mirrors [activeTerminalId] for the terminal frame worker thread. */
+    @Volatile private var activeTerminalIdForWorker: String? = null
     private val terminalHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    private fun applyActiveTerminalId(id: String?) {
+        activeTerminalId = id
+        activeTerminalIdForWorker = id
+    }
     private var terminalSeq = 0
     var projectFilter by mutableStateOf<String?>(null)
         private set
@@ -866,6 +1020,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     private var sseJob: Job? = null
+    /** Session id currently shown in the chat; mirrored for the IO SSE filter. */
+    @Volatile private var sseCurrentSessionId: String? = null
     /** Live output pollers for running shell tools of the open chat (callId -> job/shellID). */
     private val shellOutputJobs = HashMap<String, Job>()
     private val shellOutputIds = HashMap<String, String>()
@@ -880,10 +1036,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Read from the SSE reader thread; mirrors [appInForeground] for event filtering. */
     @Volatile private var foregroundFlag = true
     private val streamIndex = HashMap<String, Int>()
+    /** Assistant messages whose streaming is still in progress (survives reconcile refreshes). */
+    private val streamingMsgIds = HashSet<String>()
     /** Buffered streaming deltas (flushed at ~20 fps: smoother layout, fewer recompositions). */
     private val pendingDeltaBuffers = LinkedHashMap<String, StringBuilder>()
+    /** Coalesced tool metadata/output updates applied in one messages copy on the same flush. */
+    private val pendingToolPatches = LinkedHashMap<ToolPatchKey, PendingToolPatch>()
+    /** Persistent text builders per streaming key: avoids re-copying the whole part tail per delta. */
+    private val streamBuffers = HashMap<String, StringBuilder>()
     private var deltaFlushJob: Job? = null
+    /** Identity cache of the current messages list -> id => index (rebuilt when the list changes). */
+    private var messageIndexList: List<UiMessage>? = null
+    private val messageIndexById = HashMap<String, Int>()
+    /** In-memory raw transcript of the current session (avoids re-reading/re-serializing the cache each reconcile). */
+    private var transcriptCacheState: TranscriptCacheState? = null
+    /** Timestamp of the last network refresh of subagent stats (for the TTL guard). */
+    private val subagentStatsFetchedAt = HashMap<String, Long>()
     private var contextLoadJob: Job? = null
+    private var contextLoadingDir: String? = null
+    private var contextLoadGeneration = 0
     private var lastContextDir: String? = null
     private var olderCursor: String? = null
 
@@ -895,8 +1066,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             settings.legacyBuiltinPluginCleaned = true
         }
         installedPlugins = pluginStore.list()
-        loadCache()
-        cacheBytes = cache.approximateBytes()
+        viewModelScope.launch { loadCache() }
         registerNetworkMonitor()
         // Track when root sessions stop being live so they can stay "active" for the linger period.
         viewModelScope.launch {
@@ -906,6 +1076,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        flushDrafts()
         networkCallback?.let { cb ->
             runCatching {
                 (getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
@@ -921,11 +1092,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             s.socket = null
         }
         terminalSessions = emptyList()
-        activeTerminalId = null
+        applyActiveTerminalId(null)
         runCatching { systemTts?.stop() }
         runCatching { systemTts?.shutdown() }
         systemTts = null
         runCatching { cacheDispatcher.close() }
+        runCatching { terminalWorkExecutor.shutdownNow() }
         super.onCleared()
     }
 
@@ -933,56 +1105,87 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // Cache
     // =======================================================================
 
-    private fun loadCache() {
-        cache.get("sessions")?.let { sessions = parseCachedSessions(it).filter { s -> s.parentID == null } }
-        cache.get("projects")?.let { projects = parseCachedProjects(it) }
-        lastModel = settings.lastModel
-        cache.get("active")?.let { raw ->
-            runCatching {
-                val a = JSONArray(raw)
-                activeSessions = (0 until a.length()).map { a.optString(it) }.toSet()
-            }
+    /** Cache sections already filled from a network/user refresh while [loadCache] was in flight. */
+    private val networkLoadedSections = HashSet<String>()
+    /** Bumped when the active server profile changes, invalidating an older cache snapshot. */
+    private var cacheLoadEpoch = 0
+    private var lastModelChangedSinceLoad = false
+
+    private fun markNetworkLoaded(vararg sections: String) {
+        for (s in sections) networkLoadedSections.add(s)
+    }
+
+    private suspend fun loadCache() {
+        val startEpoch = cacheLoadEpoch
+        val lastDirSetting = settings.lastDirectory
+        val lastModelSetting = settings.lastModel
+        val dir = lastDirSetting.ifBlank { "default" }
+        val snapshot = withContext(Dispatchers.IO) {
+            CacheSnapshot(
+                sessions = cache.get("sessions")?.let { parseCachedSessions(it).filter { s -> s.parentID == null } },
+                projects = cache.get("projects")?.let { parseCachedProjects(it) },
+                active = cache.get("active")?.let { raw ->
+                    runCatching {
+                        val a = JSONArray(raw)
+                        (0 until a.length()).map { a.optString(it) }.toSet()
+                    }.getOrNull()
+                },
+                models = cache.get("models:$dir")?.let { parseCachedModels(it) },
+                modelsDir = lastDirSetting,
+                agents = cache.get("agents:$dir")?.let { parseCachedAgents(it) },
+                skills = cache.get("skills:$dir")?.let { parseCachedSkills(it) },
+                commands = cache.get("commands:$dir")?.let { parseCachedCommands(it) },
+                defaultModel = cache.get("default_model:$dir")?.let { raw ->
+                    parseCachedModels("[$raw]").firstOrNull()
+                },
+                bytes = cache.approximateBytes(),
+            )
         }
-        val dir = settings.lastDirectory.ifBlank { "default" }
-        cache.get("models:$dir")?.let { models = parseCachedModels(it); modelsDir = settings.lastDirectory }
-        cache.get("agents:$dir")?.let { agents = parseCachedAgents(it) }
-        cache.get("skills:$dir")?.let { skills = parseCachedSkills(it) }
-        cache.get("commands:$dir")?.let { commands = parseCachedCommands(it) }
-        cache.get("default_model:$dir")?.let { raw ->
-            defaultModel = parseCachedModels("[$raw]").firstOrNull()
-        }
+        if (startEpoch != cacheLoadEpoch) return
+        if (!lastModelChangedSinceLoad) lastModel = lastModelSetting
+        // The network refresh may have finished first: never overwrite fresher live data (including
+        // legitimately empty network results) with the cache snapshot.
+        if ("sessions" !in networkLoadedSections && sessions.isEmpty()) snapshot.sessions?.let { sessions = it }
+        if ("projects" !in networkLoadedSections && projects.isEmpty()) snapshot.projects?.let { projects = it }
+        if ("active" !in networkLoadedSections && activeSessions.isEmpty()) snapshot.active?.let { activeSessions = it }
+        if ("models" !in networkLoadedSections && models.isEmpty()) snapshot.models?.let { models = it; modelsDir = snapshot.modelsDir }
+        if ("agents" !in networkLoadedSections && agents.isEmpty()) snapshot.agents?.let { agents = it }
+        if ("skills" !in networkLoadedSections && skills.isEmpty()) snapshot.skills?.let { skills = it }
+        if ("commands" !in networkLoadedSections && commands.isEmpty()) snapshot.commands?.let { commands = it }
+        if ("defaultModel" !in networkLoadedSections && defaultModel == null) snapshot.defaultModel?.let { defaultModel = it }
+        cacheBytes = snapshot.bytes
         purgeArchivedSessionsCache()
     }
 
     /** True when [sessionId] (or its parent tree) is archived: its chat data must not stay cached. */
-    private fun isSessionArchivedForCache(sessionId: String): Boolean {
+    private fun isSessionArchivedForCache(
+        sessionId: String,
+        sessionsSnap: List<SessionInfo> = sessions,
+        currentSnap: SessionInfo? = currentSession,
+        parentsSnap: Map<String, String> = sessionParents,
+    ): Boolean {
         if (sessionId.isBlank()) return false
-        if (sessions.firstOrNull { it.id == sessionId }?.isArchived == true) return true
-        if (currentSession?.id == sessionId && currentSession?.isArchived == true) return true
+        if (sessionsSnap.firstOrNull { it.id == sessionId }?.isArchived == true) return true
+        if (currentSnap?.id == sessionId && currentSnap.isArchived == true) return true
         var cur = sessionId
         val seen = HashSet<String>()
         while (seen.add(cur)) {
-            val parent = sessionParents[cur]
-                ?: sessions.firstOrNull { it.id == cur }?.parentID
-                ?: currentSession?.takeIf { it.id == cur }?.parentID
+            val parent = parentsSnap[cur]
+                ?: sessionsSnap.firstOrNull { it.id == cur }?.parentID
+                ?: currentSnap?.takeIf { it.id == cur }?.parentID
                 ?: break
-            if (sessions.firstOrNull { it.id == parent }?.isArchived == true) return true
+            if (sessionsSnap.firstOrNull { it.id == parent }?.isArchived == true) return true
             cur = parent
         }
         return false
     }
 
-    private fun purgeCacheKeysForSession(sessionId: String, removeSessionState: Boolean = false) {
+    /** Removes cached chat keys of [sessionId] in the background and clears in-memory state on main. */
+    private fun clearSessionCacheState(sessionId: String) {
         if (sessionId.isBlank()) return
-        cache.remove("messages:$sessionId")
-        cache.remove("messages_meta:$sessionId")
-        cache.remove("overview_preview:$sessionId")
-        cache.remove("subagent_stats:$sessionId")
         subagentStats = subagentStats - sessionId
-        if (removeSessionState) {
-            settings.removeSessionMcpNames(sessionId)
-            settings.removeChatScroll(sessionId)
-        }
+        subagentStatsFetchedAt.remove(sessionId)
+        if (transcriptCacheState?.sessionId == sessionId) transcriptCacheState = null
     }
 
     /** Persists the session list off the main thread (serialized, so writes stay in order). */
@@ -1001,29 +1204,58 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         sessionParents.forEach { (child, parent) ->
             if (parent == rootId || sessionTreeRoot(child, sessionParents) == rootId) ids.add(child)
         }
-        ids.forEach { purgeCacheKeysForSession(it) }
-        cacheBytes = cache.approximateBytes()
+        ids.forEach { clearSessionCacheState(it) }
+        val allIds = ids.toList()
+        viewModelScope.launch {
+            val bytes = withContext(Dispatchers.IO) {
+                for (sid in allIds) {
+                    cache.remove("messages:$sid")
+                    cache.remove("messages_meta:$sid")
+                    cache.remove("overview_preview:$sid")
+                    cache.remove("subagent_stats:$sid")
+                }
+                cache.approximateBytes()
+            }
+            cacheBytes = bytes
+        }
     }
 
     private var lastPurgedArchivedRoots: Set<String>? = null
 
     /** Removes cached transcripts/previews/stats of every archived session (including old leftovers). */
-    private fun purgeArchivedSessionsCache() {
-        val archivedRoots = sessions.filter { it.isArchived }.map { it.id }.toSet()
+    private suspend fun purgeArchivedSessionsCache() {
+        val sessionsSnap = sessions
+        val archivedRoots = sessionsSnap.filter { it.isArchived }.map { it.id }.toSet()
         if (archivedRoots.isEmpty() || archivedRoots == lastPurgedArchivedRoots) return
         lastPurgedArchivedRoots = archivedRoots
-        val ids = HashSet<String>()
-        for (prefix in listOf("messages:", "messages_meta:", "overview_preview:", "subagent_stats:")) {
-            for (key in cache.keys(prefix)) {
-                val sid = key.removePrefix(prefix)
-                if (sid in archivedRoots || sessionTreeRoot(sid, sessionParents) in archivedRoots || isSessionArchivedForCache(sid)) {
-                    ids.add(sid)
+        val currentSnap = currentSession
+        val parentsSnap = sessionParents
+        val ids = withContext(Dispatchers.IO) {
+            val found = HashSet<String>()
+            for (prefix in listOf("messages:", "messages_meta:", "overview_preview:", "subagent_stats:")) {
+                for (key in cache.keys(prefix)) {
+                    val sid = key.removePrefix(prefix)
+                    if (sid in archivedRoots || sessionTreeRoot(sid, parentsSnap) in archivedRoots ||
+                        isSessionArchivedForCache(sid, sessionsSnap, currentSnap, parentsSnap)
+                    ) {
+                        found.add(sid)
+                    }
                 }
             }
+            found
         }
         if (ids.isEmpty()) return
-        ids.forEach { purgeCacheKeysForSession(it) }
-        cacheBytes = cache.approximateBytes()
+        val bytes = withContext(Dispatchers.IO) {
+            for (sid in ids) {
+                cache.remove("messages:$sid")
+                cache.remove("messages_meta:$sid")
+                cache.remove("overview_preview:$sid")
+                cache.remove("subagent_stats:$sid")
+            }
+            cache.approximateBytes()
+        }
+        ids.forEach { clearSessionCacheState(it) }
+        cacheBytes = bytes
     }
 
     // =======================================================================
@@ -1257,6 +1489,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Make [profile] the active server connection and start fresh sync for it. */
     private suspend fun activateProfile(profile: ServerProfile, info: ServerInfo) {
         clearTerminalSessions()
+        cacheLoadEpoch++
+        networkLoadedSections.clear()
         settings.serverUrl = profile.url
         settings.password = profile.password
         lastModel = settings.lastModel
@@ -1274,9 +1508,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
         }.getOrNull()
         // Different servers have different session lists/models/agents; don't show stale data.
-        currentSessionId = null
+        applyCurrentSessionId(null)
         currentSession = null
         messages = emptyList()
+        transcriptCacheState = null
         permissions = emptyList()
         forms = emptyList()
         inbox = emptyList()
@@ -1367,6 +1602,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun disconnectServer() {
         clearTerminalSessions()
+        cacheLoadEpoch++
+        networkLoadedSections.clear()
         sseJob?.cancel()
         sessionsRefreshJob?.cancel()
         sessionsRefreshRunJob?.cancel()
@@ -1381,11 +1618,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         connectionError = null
         serverInfo = null
         pingMs = null
-        currentSessionId = null
+        applyCurrentSessionId(null)
         currentSession = null
         messages = emptyList()
+        transcriptCacheState = null
         sessions = emptyList()
         lastModel = null
+        lastModelChangedSinceLoad = true
         explorerDir = null
         projects = emptyList()
         activeSessions = emptySet()
@@ -1417,19 +1656,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun openTerminal(dir: String) {
         val session = TerminalSession("term_" + (++terminalSeq), dir)
         terminalSessions = terminalSessions + session
-        activeTerminalId = session.clientId
+        applyActiveTerminalId(session.clientId)
         startTerminalConnection(session, fresh = true)
     }
 
     /** Leave the terminal screen without stopping its PTY; it stays available in the background bar. */
     fun minimizeTerminal() {
-        activeTerminalId = null
+        applyActiveTerminalId(null)
     }
 
     /** Open a terminal that was sent to the background; reconnects if its stream was paused or lost. */
     fun focusTerminal(session: TerminalSession) {
         if (session.deleted || terminalSessions.none { it.clientId == session.clientId }) return
-        activeTerminalId = session.clientId
+        applyActiveTerminalId(session.clientId)
+        session.rev++
         if (!session.exited && !session.connected && !session.connecting) reconnectTerminal(session)
     }
 
@@ -1452,8 +1692,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (id.isNullOrBlank()) {
             startTerminalConnection(session, fresh = true)
         } else {
-            session.screen.clear()
-            session.rev++
+            synchronized(session.screen) {
+                session.screen.clear()
+                session.rev++
+            }
             startTerminalConnection(session, fresh = false)
         }
     }
@@ -1468,7 +1710,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         session.exited = true
         session.status = "Остановлен"
         terminalSessions = terminalSessions.filterNot { it.clientId == session.clientId }
-        if (activeTerminalId == session.clientId) activeTerminalId = null
+        if (activeTerminalId == session.clientId) applyActiveTerminalId(null)
         if (!pid.isNullOrBlank()) {
             viewModelScope.launch { withContext(Dispatchers.IO) { api.deletePty(pid) } }
         }
@@ -1482,8 +1724,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearTerminalScreen(session: TerminalSession) {
-        session.screen.clear()
-        session.rev++
+        synchronized(session.screen) {
+            session.screen.clear()
+            session.rev++
+        }
     }
 
     private fun startTerminalConnection(session: TerminalSession, fresh: Boolean) {
@@ -1550,10 +1794,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             override fun onMessage(webSocket: okhttp3.WebSocket, text: String) {
-                terminalHandler.post {
-                    if (session.deleted || session.generation != gen) return@post
-                    session.screen.feed(text)
-                    session.rev++
+                if (session.deleted || session.generation != gen) return
+                runCatching {
+                    terminalWorkExecutor.execute {
+                        val current = synchronized(session.screen) {
+                            if (session.deleted || session.generation != gen) false
+                            else {
+                                session.screen.feed(text)
+                                true
+                            }
+                        }
+                        // Only the visible terminal bumps Compose state; a minimized one is redrawn on focus.
+                        if (current && activeTerminalIdForWorker == session.clientId &&
+                            session.revPostPending.compareAndSet(false, true)
+                        ) {
+                            terminalHandler.post {
+                                session.revPostPending.set(false)
+                                if (session.deleted || session.generation != gen) return@post
+                                if (activeTerminalId == session.clientId) session.rev++
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1626,7 +1887,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             s.ptyId = null
         }
         terminalSessions = emptyList()
-        activeTerminalId = null
+        applyActiveTerminalId(null)
         if (ids.isNotEmpty() && oldUrl.isNotBlank()) {
             viewModelScope.launch {
                 val stale = ApiClient({ oldUrl }, { oldPw })
@@ -1781,6 +2042,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var speakingText by mutableStateOf<String?>(null)
         private set
+    /** Identity of the UI item currently being spoken (message id or turn id), for O(1) checks. */
+    var speakingId by mutableStateOf<String?>(null)
+        private set
     private var speechPlayer: android.media.MediaPlayer? = null
     private var speechTrack: android.media.AudioTrack? = null
     private var speechFile: java.io.File? = null
@@ -1809,6 +2073,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         runCatching { speechFile?.delete() }
         speechFile = null
         speakingText = null
+        speakingId = null
+    }
+
+    private fun clearSpeaking(text: String) {
+        if (speakingText == text) {
+            speakingText = null
+            speakingId = null
+        }
     }
 
     private fun splitTtsChunks(text: String, maxChars: Int = 3000): List<String> {
@@ -1836,20 +2108,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun systemTtsFailed(gen: Int, text: String, silent: Boolean = false) {
         if (gen != systemSpeechGen) return
         systemSpeechLeft = 0
-        if (speakingText == text) speakingText = null
+        clearSpeaking(text)
         if (!silent) notice = "Не удалось озвучить ответ системным TTS"
     }
 
     private fun startSystemSpeak(text: String) {
         val tts = systemTts
         if (tts == null || !systemTtsReady) {
-            if (speakingText == text) speakingText = null
+            clearSpeaking(text)
             notice = "Системный синтез речи недоступен на устройстве"
             return
         }
         val clean = text.trim()
         if (clean.isEmpty()) {
-            if (speakingText == text) speakingText = null
+            clearSpeaking(text)
             return
         }
         val cyrillic = clean.any { it in '\u0400'..'\u04FF' }
@@ -1862,13 +2134,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (lang == android.speech.tts.TextToSpeech.LANG_MISSING_DATA ||
             lang == android.speech.tts.TextToSpeech.LANG_NOT_SUPPORTED
         ) {
-            if (speakingText == text) speakingText = null
+            clearSpeaking(text)
             notice = "На устройстве нет русского голоса TTS (Настройки Android → Синтез речи)"
             return
         }
         val chunks = splitTtsChunks(clean)
         if (chunks.isEmpty()) {
-            if (speakingText == text) speakingText = null
+            clearSpeaking(text)
             return
         }
         systemSpeechGen++
@@ -1880,7 +2152,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (!utteranceId.orEmpty().startsWith("sys_${gen}_")) return
                 if (gen != systemSpeechGen) return
                 systemSpeechLeft--
-                if (systemSpeechLeft <= 0 && speakingText == text) speakingText = null
+                if (systemSpeechLeft <= 0) clearSpeaking(text)
             }
 
             override fun onError(utteranceId: String?) = systemTtsFailed(gen, text)
@@ -1901,10 +2173,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun speakWithSystemTts(text: String) {
+    private fun speakWithSystemTts(text: String, id: String?) {
         if (text.isBlank()) return
         stopSpeak()
         speakingText = text
+        speakingId = id
         if (systemTts != null && systemTtsReady) {
             startSystemSpeak(text)
             return
@@ -1923,7 +2196,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (pending != null && speakingText == pending) startSystemSpeak(pending)
             } else {
                 systemTtsReady = false
-                if (pending != null && speakingText == pending) speakingText = null
+                if (pending != null) clearSpeaking(pending)
                 if (pending != null) notice = "Системный синтез речи недоступен на устройстве"
             }
         }
@@ -1972,7 +2245,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             object : android.media.AudioTrack.OnPlaybackPositionUpdateListener {
                 override fun onMarkerReached(t: android.media.AudioTrack) {
                     if (speechTrack === t) speechTrack = null
-                    if (speakingText == text) speakingText = null
+                    clearSpeaking(text)
                     runCatching { t.release() }
                 }
 
@@ -1997,7 +2270,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (failed) {
             if (speechTrack === track) speechTrack = null
-            if (speakingText == text) speakingText = null
+            clearSpeaking(text)
             runCatching { track.stop() }
             runCatching { track.release() }
             throw IllegalStateException("Не удалось воспроизвести озвучку")
@@ -2006,17 +2279,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Read a message aloud with the selected TTS provider (OpenCode server model or DeepSeek TTS);
-     * second tap stops it.
+     * second tap stops it. [id] identifies the UI item being spoken.
      */
-    fun toggleSpeak(text: String) {
-        if (speakingText == text) {
+    fun toggleSpeak(text: String, id: String? = null) {
+        if ((id != null && speakingId == id) || (id == null && speakingText == text)) {
             stopSpeak()
             return
         }
         if (text.isBlank()) return
         val provider = pro.opencode.mobile.data.TtsProviders.normalize(ttsProvider)
         if (provider == pro.opencode.mobile.data.TtsProviders.SYSTEM) {
-            speakWithSystemTts(text)
+            speakWithSystemTts(text, id)
             return
         }
         val selectedModel = pro.opencode.mobile.data.parseVoiceModelKey(ttsModel)
@@ -2032,6 +2305,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         stopSpeak()
         speakingText = text
+        speakingId = id
         val voice = ttsVoice
         val key = deepseekApiKey
         val kieKey = kieApiKey
@@ -2094,12 +2368,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     runCatching { f.delete() }
                 }
                 mp.setOnCompletionListener { done ->
-                    if (speakingText == text) speakingText = null
+                    clearSpeaking(text)
                     cleanup(done)
                 }
                 mp.setOnErrorListener { err, what, extra ->
                     val active = speechPlayer === err && speakingText == text
-                    if (speakingText == text) speakingText = null
+                    clearSpeaking(text)
                     cleanup(err)
                     if (active) notice = "Не удалось воспроизвести озвучку (код $what/$extra)"
                     true
@@ -2115,11 +2389,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 mp.prepareAsync()
             } catch (e: CancellationException) {
                 audioFile?.let { runCatching { it.delete() } }
-                if (speakingText == text) speakingText = null
+                clearSpeaking(text)
                 throw e
             } catch (e: Exception) {
                 audioFile?.let { runCatching { it.delete() } }
-                if (speakingText == text) speakingText = null
+                clearSpeaking(text)
                 val raw = e.message ?: ""
                 notice = when {
                     provider == pro.opencode.mobile.data.TtsProviders.DEEPSEEK ||
@@ -2316,10 +2590,38 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- drafts ------------------------------------------------------------
 
-    fun draftFor(sessionId: String): String = settings.draft(sessionId)
+    private val draftJobs = HashMap<String, Job>()
+    private val pendingDrafts = HashMap<String, String>()
 
+    fun draftFor(sessionId: String): String =
+        if (pendingDrafts.containsKey(sessionId)) pendingDrafts[sessionId].orEmpty() else settings.draft(sessionId)
+
+    /** Updates the in-memory draft immediately; the SharedPreferences write is debounced. */
     fun saveDraft(sessionId: String, text: String) {
+        if (sessionId.isBlank()) return
+        pendingDrafts[sessionId] = text
+        draftJobs.remove(sessionId)?.cancel()
+        draftJobs[sessionId] = viewModelScope.launch {
+            delay(300)
+            draftJobs.remove(sessionId)
+            flushDraftNow(sessionId)
+        }
+    }
+
+    private fun flushDraftNow(sessionId: String) {
+        val text = pendingDrafts.remove(sessionId) ?: return
         settings.setDraft(sessionId, text)
+    }
+
+    /** Writes any pending draft of [sessionId] to preferences right away. */
+    fun flushDraft(sessionId: String) {
+        if (sessionId.isBlank()) return
+        draftJobs.remove(sessionId)?.cancel()
+        flushDraftNow(sessionId)
+    }
+
+    fun flushDrafts() {
+        for (id in pendingDrafts.keys.toList()) flushDraft(id)
     }
 
     // ---- settings-backed additions -----------------------------------------
@@ -2426,6 +2728,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         appInForeground = v
         foregroundFlag = v
         if (!v) {
+            flushDrafts()
             // Nothing UI-driven should keep hitting the network or recomposing while hidden.
             sessionsRefreshJob?.cancel()
             resyncJob?.cancel()
@@ -2505,6 +2808,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         settings.hiddenModels = hiddenModels
         if (hidden && lastModel?.providerID == providerID && lastModel?.id == modelID) {
             lastModel = null
+            lastModelChangedSinceLoad = true
             settings.lastModel = null
         }
     }
@@ -2686,7 +2990,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             while (isActive && configured) {
                 try {
                     var received = false
-                    api.events { type -> foregroundFlag || isBackgroundEssential(type) }.collect { event ->
+                    api.events(
+                        typeFilter = { type -> foregroundFlag || isBackgroundEssential(type) },
+                        sessionFilter = { type, sid ->
+                            !isChatOnlySseType(type) || sid.isNullOrBlank() || sid == sseCurrentSessionId
+                        },
+                    ).collect { event ->
                         if (!received) {
                             received = true
                             backoff = 800L
@@ -2768,14 +3077,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             val discoveredParents = discovered.mapNotNull { (id, pid) -> if (!pid.isNullOrBlank()) id to pid else null }.toMap()
             if (discoveredParents.isNotEmpty()) {
-                sessionParents = sessionParents + discoveredParents
+                val changed = discoveredParents.filter { (id, pid) -> sessionParents[id] != pid }
+                if (changed.isNotEmpty()) sessionParents = sessionParents + changed
                 subagentSessionIds += discoveredParents.keys
             }
             sessionParentChecked += discovered.keys
         }
         sessions = root
         projects = projs
-        activeSessions = active
+        if (activeSessions != active) activeSessions = active
+        markNetworkLoaded("sessions", "active")
+        if (!light) markNetworkLoaded("projects")
         purgeArchivedSessionsCache()
         persistSessionsCache()
         withContext(Dispatchers.IO) {
@@ -2904,7 +3216,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val id = currentSessionId ?: return@launch
             runCatching {
                 refreshMessagesInternal(id)
+                if (currentSessionId != id) return@launch
                 loadUsageInternal(id)
+                if (currentSessionId != id) return@launch
                 val dir = currentSession?.locationDir ?: ""
                 val perms = withContext(Dispatchers.IO) { api.listPermissions(dir.ifBlank { null }) }
                 if (currentSessionId == id) permissions = perms.filter { it.sessionID == id }
@@ -3003,10 +3317,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun ensureContext(dir: String, force: Boolean = false) {
         // Display plugins are enabled per project and live only on the phone.
         refreshPluginsFor(dir, currentSession?.projectID)
-        if (!force && lastContextDir == dir && models.isNotEmpty()) return
+        if (!force) {
+            if (lastContextDir == dir && models.isNotEmpty()) return
+            if (contextLoadingDir == dir && contextLoadJob?.isActive == true) return
+        }
         contextLoadJob?.cancel()
         lastContextDir = dir
         val keyDir = dir.ifBlank { "default" }
+        val generation = ++contextLoadGeneration
+        contextLoadingDir = dir
         contextLoadJob = viewModelScope.launch {
             try {
                 if (!force) {
@@ -3047,9 +3366,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (lastContextDir != dir) return@launch
                 models = m
                 agents = a
-                if (sk != null) skills = sk
-                if (cm != null) commands = cm
-                if (d != null) defaultModel = d
+                markNetworkLoaded("models", "agents")
+                if (sk != null) { skills = sk; markNetworkLoaded("skills") }
+                if (cm != null) { commands = cm; markNetworkLoaded("commands") }
+                if (d != null) { defaultModel = d; markNetworkLoaded("defaultModel") }
                 modelsDir = dir
                 withContext(Dispatchers.IO) {
                     cache.put("models:$keyDir", m.modelsToJson())
@@ -3058,7 +3378,45 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     cm?.let { cache.put("commands:$keyDir", it.commandsToJson()) }
                     d?.let { cache.put("default_model:$keyDir", it.toJson().toString()) }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
+            } finally {
+                if (generation == contextLoadGeneration) contextLoadingDir = null
+            }
+        }
+    }
+
+    /** Refreshes only the skill list for [dir] (on skill.updated) without reloading the whole context. */
+    private fun refreshSkillsFor(dir: String) {
+        val keyDir = dir.ifBlank { "default" }
+        val targetDir = dir.ifBlank { null }
+        viewModelScope.launch {
+            val list = runCatching {
+                withContext(Dispatchers.IO) { api.listSkills(targetDir) }
+            }.getOrNull() ?: return@launch
+            if (lastContextDir != dir) return@launch
+            skills = list
+            markNetworkLoaded("skills")
+            withContext(Dispatchers.IO) {
+                runCatching { cache.put("skills:$keyDir", list.skillsToJson()) }
+            }
+        }
+    }
+
+    /** Refreshes only the command list for [dir] (on command.updated). */
+    private fun refreshCommandsFor(dir: String) {
+        val keyDir = dir.ifBlank { "default" }
+        val targetDir = dir.ifBlank { null }
+        viewModelScope.launch {
+            val list = runCatching {
+                withContext(Dispatchers.IO) { api.listCommands(targetDir) }
+            }.getOrNull() ?: return@launch
+            if (lastContextDir != dir) return@launch
+            commands = list
+            markNetworkLoaded("commands")
+            withContext(Dispatchers.IO) {
+                runCatching { cache.put("commands:$keyDir", list.commandsToJson()) }
             }
         }
     }
@@ -3420,7 +3778,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun openSessionInternal(id: String, hint: SessionInfo?) {
         overviewOpen = false
         stopAllShellOutputPolling()
-        currentSessionId = id
+        applyCurrentSessionId(id)
+        if (transcriptCacheState?.sessionId != id) transcriptCacheState = null
         chatError = null
         runError = null
         permissions = emptyList()
@@ -3481,8 +3840,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         val fresh = withContext(Dispatchers.IO) { api.getSession(id) }
                         if (currentSessionId == id) {
                             currentSession = fresh
-                            if (fresh.locationDir.isNotBlank()) ensureContext(fresh.locationDir)
-                            sessions = sessions.map { if (it.id == id) fresh else it }
+                            if (fresh.locationDir.isNotBlank() && fresh.locationDir != dir) ensureContext(fresh.locationDir)
+                            updateSessionInfo(id) { fresh }
                             if (fresh.hasUnreadReply && !overviewOpen) markSessionViewed(id, fresh.idle)
                         }
                     }.onFailure { onNetworkError(it) }
@@ -3515,6 +3874,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun closeChat() {
+        flushDrafts()
         val prev = sessionBackStack.lastOrNull()
         if (prev != null) {
             sessionBackStack = sessionBackStack.dropLast(1)
@@ -3522,9 +3882,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         stopAllShellOutputPolling()
-        currentSessionId = null
+        applyCurrentSessionId(null)
         currentSession = null
         messages = emptyList()
+        transcriptCacheState = null
         permissions = emptyList()
         forms = emptyList()
         inbox = emptyList()
@@ -3594,65 +3955,641 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }.getOrDefault(emptyList())
     }
 
+    /** Cheap raw-JSON fingerprint (hash + length) used to reuse parsed messages and skip cache writes. */
+    private fun rawFingerprint(o: JSONObject): Long {
+        val raw = o.toString()
+        val h = raw.hashCode().toLong() and 0xFFFF_FFFFL
+        return (h shl 32) or (raw.length.toLong() and 0xFFFF_FFFFL)
+    }
+
+    private fun cachedRawEntry(o: JSONObject): CachedRawMessage =
+        CachedRawMessage(o, o.optString("id"), rawFingerprint(o))
+
+    private fun parseCachedRawEntries(raw: String?): List<CachedRawMessage> =
+        rawObjects(raw).map { cachedRawEntry(it) }
+
+    private fun sameRawMessages(a: List<CachedRawMessage>, b: List<CachedRawMessage>): Boolean {
+        if (a.size != b.size) return false
+        for (i in a.indices) {
+            if (a[i].id != b[i].id || a[i].fingerprint != b[i].fingerprint) return false
+        }
+        return true
+    }
+
+    private fun streamingMessageIds(): Set<String> {
+        if (streamIndex.isEmpty() && pendingDeltaBuffers.isEmpty()) return emptySet()
+        val ids = HashSet<String>()
+        for (key in streamIndex.keys) ids.add(key.substringBefore('|'))
+        for (key in pendingDeltaBuffers.keys) {
+            if (key.startsWith("p|")) {
+                val parts = key.split('|', limit = 4)
+                if (parts.size >= 4) ids.add(parts[1])
+            } else if (key.startsWith("t|")) {
+                val parts = key.split('|', limit = 3)
+                if (parts.size >= 3) ids.add(parts[1])
+            }
+        }
+        return ids
+    }
+
+    /** True while a message still shows live streaming UI state (message/part/tool). */
+    private fun hasPendingStreaming(m: UiMessage): Boolean =
+        m.streaming || m.content.any {
+            (it is ContentPart.Text && it.streaming) ||
+                (it is ContentPart.Reasoning && it.streaming) ||
+                (it is ContentPart.Tool && (it.status == "streaming" || it.status == "running"))
+        }
+
+    /** Carries local/SSE-only metrics over a freshly parsed server message. */
+    private fun mergeLocalMessageState(fresh: UiMessage, prev: UiMessage?): UiMessage {
+        if (prev == null) return fresh
+        var out = fresh
+        if (out.firstTokenAt == null && prev.firstTokenAt != null) out = out.copy(firstTokenAt = prev.firstTokenAt)
+        if (out.streamedAt == null && prev.streamedAt != null) out = out.copy(streamedAt = prev.streamedAt)
+        if (out.completedAt == null && prev.completedAt != null) out = out.copy(completedAt = prev.completedAt)
+        if (out.durationMs == null && prev.durationMs != null) out = out.copy(durationMs = prev.durationMs)
+        if (out.tokens == null && prev.tokens != null) out = out.copy(tokens = prev.tokens)
+        if (out.cost == null && prev.cost != null) out = out.copy(cost = prev.cost)
+        if (out.finish == null && prev.finish != null) out = out.copy(finish = prev.finish)
+        return out
+    }
+
+    /** Clears streaming flags/part markers when the session is no longer running. */
+    private fun finalizeStreamingMessages(list: List<UiMessage>): List<UiMessage> {
+        var changed = false
+        val now = System.currentTimeMillis()
+        val out = ArrayList<UiMessage>(list.size)
+        for (m in list) {
+            val needsCleanup = m.type == "assistant" && hasPendingStreaming(m)
+            if (!needsCleanup) {
+                out.add(m)
+                continue
+            }
+            changed = true
+            val completed = m.completedAt ?: now
+            out.add(
+                m.copy(
+                    streaming = false,
+                    completedAt = completed,
+                    durationMs = if (m.created > 0) (completed - m.created).coerceAtLeast(0) else m.durationMs,
+                    content = m.content.map { p ->
+                        when (p) {
+                            is ContentPart.Text -> if (p.streaming) p.copy(streaming = false) else p
+                            is ContentPart.Reasoning -> if (p.streaming) p.copy(streaming = false) else p
+                            is ContentPart.Tool -> if (p.status == "streaming" || p.status == "running") p.copy(status = "completed") else p
+                            else -> p
+                        }
+                    },
+                )
+            )
+        }
+        return if (changed) out else list
+    }
+
+    private fun resetStreamState(msgId: String) {
+        streamIndex.keys.removeAll { it.startsWith("$msgId|") }
+        streamBuffers.keys.removeAll { it.startsWith("$msgId|") }
+        pendingDeltaBuffers.keys.removeAll { it.startsWith("p|$msgId|") || it.startsWith("t|$msgId|") }
+        pendingToolPatches.keys.removeAll { it.msgId == msgId }
+        streamingMsgIds.remove(msgId)
+    }
+
+    /** True when [msgId] has any live local streaming bookkeeping (parts, buffers or pending deltas). */
+    private fun hasStreamState(msgId: String): Boolean {
+        if (msgId in streamingMsgIds) return true
+        val prefix = "$msgId|"
+        if (streamIndex.keys.any { it.startsWith(prefix) }) return true
+        if (streamBuffers.keys.any { it.startsWith(prefix) }) return true
+        if (pendingDeltaBuffers.keys.any { it.startsWith("p|$msgId|") }) return true
+        return false
+    }
+
+    /**
+     * Merges a fresh server copy of an actively streaming assistant message into the local
+     * streaming state: fresh raw text is combined with local/pending tails without duplicating
+     * deltas, streaming flags stay live, and consumed pending deltas are removed.
+     */
+    private fun mergeStreamingMessage(server: UiMessage, local: UiMessage, msgId: String): UiMessage {
+        val pendingPrefix = "p|$msgId|"
+        val pendingByKey = HashMap<String, String>()
+        val pendingKeys = pendingDeltaBuffers.keys.filter { it.startsWith(pendingPrefix) }
+        for (key in pendingKeys) {
+            val parts = key.split('|', limit = 4)
+            if (parts.size == 4) {
+                val rest = "$msgId|${parts[2]}|${parts[3]}"
+                pendingByKey[rest] = pendingDeltaBuffers.remove(key)?.toString().orEmpty()
+            } else {
+                pendingDeltaBuffers.remove(key)
+            }
+        }
+        // Flushed text buffers are rebuilt from the merged part text on the next delta.
+        streamBuffers.keys.removeAll { it.startsWith("$msgId|") }
+
+        val serverTexts = server.content.filterIsInstance<ContentPart.Text>()
+        val serverReasonings = server.content.filterIsInstance<ContentPart.Reasoning>()
+        val serverTools = server.content.filterIsInstance<ContentPart.Tool>()
+        val serverToolsByCallId = HashMap<String, ContentPart.Tool>()
+        for (t in serverTools) if (t.callId.isNotEmpty()) serverToolsByCallId.putIfAbsent(t.callId, t)
+        val localToolIds = local.content.filterIsInstance<ContentPart.Tool>().mapTo(HashSet()) { it.callId }
+        val knownToolIds = localToolIds + serverToolsByCallId.keys
+        // Unflushed tool patches/text-input deltas of this message: apply them to the local tool
+        // state before merging so they are not replayed twice after reconcile.
+        val pendingToolPatchesByCall = HashMap<String, PendingToolPatch>()
+        val patchKeys = pendingToolPatches.keys.filter { it.msgId == msgId && it.callId in knownToolIds }
+        for (key in patchKeys) pendingToolPatches.remove(key)?.let { pendingToolPatchesByCall[key.callId] = it }
+        val pendingToolInputByCall = HashMap<String, String>()
+        val toolInputKeys = pendingDeltaBuffers.keys.filter { key ->
+            key.startsWith("t|$msgId|") && key.removePrefix("t|$msgId|") in knownToolIds
+        }
+        for (key in toolInputKeys) {
+            val sb = pendingDeltaBuffers.remove(key) ?: continue
+            val callId = key.removePrefix("t|$msgId|")
+            if (callId.isNotEmpty()) {
+                pendingToolInputByCall[callId] = (pendingToolInputByCall[callId] ?: "") + sb.toString()
+            }
+        }
+
+        val merged = ArrayList<ContentPart>(maxOf(local.content.size, server.content.size))
+        var textOrdinal = 0
+        var reasoningOrdinal = 0
+        val usedServerToolIds = HashSet<String>()
+
+        fun keyOf(kind: String, ordinal: Int) = "$msgId|$kind|$ordinal"
+
+        for (p in local.content) {
+            when (p) {
+                is ContentPart.Text -> {
+                    val ordinal = textOrdinal++
+                    val pending = pendingByKey.remove(keyOf("text", ordinal)).orEmpty()
+                    val serverPart = serverTexts.getOrNull(ordinal)
+                    val text = mergeStreamText(serverPart?.text ?: "", p.text, pending)
+                    merged.add(p.copy(text = text))
+                }
+                is ContentPart.Reasoning -> {
+                    val ordinal = reasoningOrdinal++
+                    val pending = pendingByKey.remove(keyOf("reasoning", ordinal)).orEmpty()
+                    val serverPart = serverReasonings.getOrNull(ordinal)
+                    val text = mergeStreamText(serverPart?.text ?: "", p.text, pending)
+                    merged.add(p.copy(text = text, seconds = p.seconds ?: serverPart?.seconds))
+                }
+                is ContentPart.Tool -> {
+                    var localTool = applyPendingToolPatch(p, pendingToolPatchesByCall.remove(p.callId))
+                    pendingToolInputByCall.remove(p.callId)?.let { delta ->
+                        if (delta.isNotEmpty()) localTool = localTool.copy(inputText = localTool.inputText + delta)
+                    }
+                    val serverTool = if (p.callId.isNotEmpty()) serverToolsByCallId[p.callId] else null
+                    if (serverTool != null) {
+                        usedServerToolIds.add(p.callId)
+                        merged.add(mergeStreamingTool(localTool, serverTool))
+                    } else {
+                        merged.add(localTool)
+                    }
+                }
+                else -> merged.add(p)
+            }
+        }
+        for (i in textOrdinal until serverTexts.size) {
+            val sp = serverTexts[i]
+            val pending = pendingByKey.remove(keyOf("text", i)).orEmpty()
+            val text = mergeStreamText(sp.text, "", pending)
+            merged.add(sp.copy(text = text, streaming = false))
+        }
+        for (i in reasoningOrdinal until serverReasonings.size) {
+            val sp = serverReasonings[i]
+            val pending = pendingByKey.remove(keyOf("reasoning", i)).orEmpty()
+            val text = mergeStreamText(sp.text, "", pending)
+            merged.add(sp.copy(text = text, streaming = false))
+        }
+        for (t in serverTools) {
+            if (t.callId in usedServerToolIds) continue
+            usedServerToolIds.add(t.callId)
+            var mergedTool = applyPendingToolPatch(t, pendingToolPatchesByCall.remove(t.callId))
+            pendingToolInputByCall.remove(t.callId)?.let { delta ->
+                if (delta.isNotEmpty()) mergedTool = mergedTool.copy(inputText = mergedTool.inputText + delta)
+            }
+            merged.add(mergedTool)
+        }
+        if (pendingByKey.isNotEmpty()) {
+            val leftovers = pendingByKey.entries.sortedWith(
+                compareBy(
+                    { it.key.substringAfter("$msgId|").substringBefore('|') },
+                    { it.key.substringAfterLast('|').toIntOrNull() ?: 0 },
+                )
+            )
+            for ((key, delta) in leftovers) {
+                if (delta.isEmpty()) continue
+                val kind = key.removePrefix("$msgId|").substringBefore('|')
+                when (kind) {
+                    "text" -> {
+                        merged.add(ContentPart.Text(delta, streaming = true))
+                        streamIndex[key] = merged.lastIndex
+                        streamBuffers.remove(key)
+                        streamingMsgIds.add(msgId)
+                    }
+                    "reasoning" -> {
+                        merged.add(ContentPart.Reasoning(delta, streaming = true))
+                        streamIndex[key] = merged.lastIndex
+                        streamBuffers.remove(key)
+                        streamingMsgIds.add(msgId)
+                    }
+                }
+            }
+        }
+        return mergeLocalMessageState(server, local).copy(content = merged, streaming = true)
+    }
+
+    private fun isTerminalToolStatus(status: String): Boolean =
+        status == "completed" || status == "error" || status == "failed" || status == "success"
+
+    private fun pickLongerToolText(local: String, server: String): String = when {
+        server.isEmpty() -> local
+        local.isEmpty() -> server
+        server == local -> server
+        server.startsWith(local) -> server
+        local.startsWith(server) -> local
+        server.contains(local) -> server
+        local.contains(server) -> local
+        else -> if (server.length >= local.length) server else local
+    }
+
+    private fun applyPendingToolPatch(t: ContentPart.Tool, patch: PendingToolPatch?): ContentPart.Tool {
+        if (patch == null) return t
+        var out = t
+        if (patch.hasMetadata && patch.metadata != null) out = out.copy(metadata = patch.metadata)
+        if (patch.hasOutput && patch.output.isNotEmpty() &&
+            (out.status == "running" || out.status == "streaming")
+        ) {
+            out = out.copy(output = patch.output)
+        }
+        return out
+    }
+
+    /**
+     * Merges a fresh server tool part into the local one: server terminal status and newer
+     * output/metadata/input/files win over stale local running/streaming state, while locally
+     * streamed input/output not yet reflected by the server is preserved without duplication.
+     */
+    private fun mergeStreamingTool(local: ContentPart.Tool, server: ContentPart.Tool): ContentPart.Tool {
+        val serverTerminal = isTerminalToolStatus(server.status)
+        val localTerminal = isTerminalToolStatus(local.status)
+        val status = when {
+            serverTerminal -> server.status
+            localTerminal -> local.status
+            server.status.isNotBlank() && server.status != "streaming" -> server.status
+            else -> local.status
+        }
+        val output = pickLongerToolText(local.output, server.output)
+        val inputText = pickLongerToolText(local.inputText, server.inputText)
+        val input = when {
+            server.input != null && local.input != null ->
+                if (server.input.toString().length >= local.input.toString().length) server.input else local.input
+            server.input != null && (serverTerminal || local.input == null) -> server.input
+            else -> local.input
+        }
+        val metadata = when {
+            server.metadata != null && (local.metadata == null || serverTerminal) -> server.metadata
+            local.metadata != null -> local.metadata
+            else -> server.metadata
+        }
+        val files = when {
+            server.files.isNotEmpty() && (local.files.isEmpty() || serverTerminal) -> server.files
+            local.files.isNotEmpty() -> local.files
+            else -> server.files
+        }
+        val images = when {
+            server.images.isNotEmpty() && (local.images.isEmpty() || serverTerminal) -> server.images
+            local.images.isNotEmpty() -> local.images
+            else -> server.images
+        }
+        val error = when {
+            serverTerminal && (server.status == "completed" || server.status == "success") -> null
+            serverTerminal -> server.error ?: local.error
+            else -> local.error ?: server.error
+        }
+        return local.copy(
+            name = server.name.ifBlank { local.name },
+            status = status,
+            input = input,
+            inputText = inputText,
+            output = output,
+            error = error,
+            metadata = metadata,
+            files = files,
+            images = images,
+            created = if (local.created > 0) local.created else server.created,
+            ran = local.ran ?: server.ran,
+            completed = when {
+                serverTerminal -> server.completed ?: local.completed ?: System.currentTimeMillis()
+                local.completed != null -> local.completed
+                else -> server.completed
+            },
+        )
+    }
+
+    /** Combines server text, already shown local text and unflushed pending deltas without overlap. */
+    private fun mergeStreamText(serverText: String, localText: String, pending: String): String {
+        val localFull = localText + pending
+        return when {
+            serverText.isEmpty() -> localFull
+            localFull.isEmpty() -> serverText
+            serverText.startsWith(localFull) -> serverText
+            localFull.startsWith(serverText) -> localFull
+            serverText.contains(localFull) -> serverText
+            localFull.contains(serverText) -> localFull
+            else -> {
+                var common = 0
+                val lim = minOf(serverText.length, localFull.length)
+                while (common < lim && serverText[common] == localFull[common]) common++
+                if (localFull.length - common >= serverText.length - common) localFull else serverText
+            }
+        }
+    }
+
+    private fun sameAttachmentSet(a: List<AttachmentInfo>, b: List<AttachmentInfo>): Boolean {
+        if (a.size != b.size) return false
+        for (i in a.indices) {
+            val x = a[i]
+            val y = b[i]
+            if (x.name != null && y.name != null && x.name != y.name) return false
+            if (!x.mime.isNullOrBlank() && !y.mime.isNullOrBlank() &&
+                !x.mime.equals(y.mime, ignoreCase = true)
+            ) return false
+        }
+        return true
+    }
+
+    /** Re-maps text/reasoning part keys of [msgId] to their ordinals in the replaced content. */
+    private fun remapStreamState(msgId: String, m: UiMessage) {
+        val prefix = "$msgId|"
+        val keys = streamIndex.keys.filter { it.startsWith(prefix) }
+        for (key in keys) {
+            val rest = key.removePrefix(prefix)
+            val kind = rest.substringBefore('|')
+            val ordinal = rest.substringAfter('|', "").toIntOrNull()
+            var idx = -1
+            if (ordinal != null) {
+                var seen = 0
+                for (i in m.content.indices) {
+                    val p = m.content[i]
+                    val match = when (kind) {
+                        "text" -> p is ContentPart.Text
+                        "reasoning" -> p is ContentPart.Reasoning
+                        else -> false
+                    }
+                    if (match) {
+                        if (seen == ordinal) {
+                            idx = i
+                            break
+                        }
+                        seen++
+                    }
+                }
+            }
+            if (idx >= 0) {
+                streamIndex[key] = idx
+                streamBuffers.remove(key)
+            } else {
+                streamIndex.remove(key)
+                streamBuffers.remove(key)
+            }
+        }
+    }
+
     private suspend fun refreshMessagesInternal(id: String) {
         val (raw, next) = fetchRecentMessages(id, startCursor = null, targetUserMessages = 10)
         if (currentSessionId != id) return
         val archived = isSessionArchivedForCache(id) || currentSession?.isArchived == true
         val previousMessages = messages
+        val previousById = HashMap<String, UiMessage>(previousMessages.size)
+        for (m in previousMessages) previousById[m.id] = m
+        val streamReuseAllowed = id in activeSessions
+        val cachedState = transcriptCacheState?.takeIf { it.sessionId == id }
         val page = withContext(Dispatchers.IO) {
             val freshAsc = raw.reversed()
-            var finalAsc: List<JSONObject> = freshAsc
+            val freshEntries = freshAsc.map { cachedRawEntry(it) }
+            var finalEntries: List<CachedRawMessage> = freshEntries
             var finalNext = next
             var finalHasMore = next != null
             var bytes: Long? = null
+            var newState: TranscriptCacheState? = null
+            var existingEntries: List<CachedRawMessage> = emptyList()
             if (archived) {
                 // Archived chats are loaded from the server only and never grow the cache again.
+                existingEntries = cachedState?.messages ?: emptyList()
                 cache.remove("messages:$id")
                 cache.remove("messages_meta:$id")
                 bytes = cache.approximateBytes()
+                newState = TranscriptCacheState(id, finalEntries, finalNext, finalHasMore && finalNext != null)
             } else {
                 // Keep older pages already cached before the fresh recent window.
-                val existingRaw = cache.get("messages:$id")
-                val existingMeta = readHistoryMeta(id)
-                val cachedObjs = rawObjects(existingRaw)
-                val freshFirstId = freshAsc.firstOrNull()?.optString("id")
-                val idx = if (freshFirstId.isNullOrBlank()) -1 else cachedObjs.indexOfFirst { it.optString("id") == freshFirstId }
+                val existingMeta: Pair<String?, Boolean>?
+                if (cachedState != null) {
+                    existingEntries = cachedState.messages
+                    existingMeta = cachedState.next to cachedState.hasMore
+                } else {
+                    existingEntries = parseCachedRawEntries(cache.get("messages:$id"))
+                    existingMeta = readHistoryMeta(id)
+                }
+                val freshFirstId = freshEntries.firstOrNull()?.id
+                val idx = if (freshFirstId.isNullOrBlank()) -1 else existingEntries.indexOfFirst { it.id == freshFirstId }
                 if (idx > 0) {
-                    finalAsc = cachedObjs.subList(0, idx) + freshAsc
+                    finalEntries = existingEntries.subList(0, idx) + freshEntries
                     if (existingMeta != null) {
                         finalNext = existingMeta.first
                         finalHasMore = existingMeta.second && existingMeta.first != null
                     }
                 }
-                val arr = JSONArray()
-                finalAsc.forEach { arr.put(it) }
-                val newRaw = arr.toString()
+                val sameContent = sameRawMessages(existingEntries, finalEntries)
                 var changed = false
-                if (newRaw != existingRaw) {
-                    cache.put("messages:$id", newRaw)
+                if (!sameContent) {
+                    val arr = JSONArray()
+                    finalEntries.forEach { arr.put(it.obj) }
+                    cache.put("messages:$id", arr.toString())
                     changed = true
                 }
-                if (existingMeta?.first != finalNext || existingMeta?.second != (finalHasMore && finalNext != null)) {
+                val metaHasMore = finalHasMore && finalNext != null
+                if (existingMeta?.first != finalNext || existingMeta?.second != metaHasMore) {
                     writeHistoryMeta(id, finalNext, finalHasMore)
                     changed = true
                 }
                 if (changed) bytes = cache.approximateBytes()
+                newState = TranscriptCacheState(
+                    sessionId = id,
+                    messages = if (!changed && existingEntries.isNotEmpty()) existingEntries else finalEntries,
+                    next = finalNext,
+                    hasMore = metaHasMore,
+                )
             }
-            val msgs = finalAsc.map { parseMessage(it) }
-            val stable = reuseUnchangedMessages(previousMessages, msgs)
-            HistoryPage(stable, finalNext, finalHasMore, bytes)
+            // Reuse previously parsed instances when the raw JSON is unchanged; parse only changed messages.
+            val prevFpById = HashMap<String, Long>(existingEntries.size)
+            for (e in existingEntries) if (e.id.isNotBlank()) prevFpById[e.id] = e.fingerprint
+            val parsed = ArrayList<UiMessage>(finalEntries.size)
+            var sameInstances = previousMessages.size == finalEntries.size
+            for (i in finalEntries.indices) {
+                val entry = finalEntries[i]
+                val prev = if (entry.id.isNotBlank()) previousById[entry.id] else null
+                val prevFp = if (entry.id.isNotBlank()) prevFpById[entry.id] else null
+                // Reuse the parsed instance only when the raw JSON is unchanged AND it carries no
+                // stale local streaming state (a finished session may have been left streaming
+                // after a background finish). Local timing/token metrics are carried over below.
+                val canReuse = prev != null && prevFp != null && prevFp == entry.fingerprint &&
+                    (!hasPendingStreaming(prev) || streamReuseAllowed)
+                val msg = if (canReuse) prev else mergeLocalMessageState(parseMessage(entry.obj), prev)
+                parsed.add(msg)
+                if (sameInstances && previousMessages[i] !== msg) sameInstances = false
+            }
+            val stable = if (sameInstances) previousMessages else parsed
+            HistoryPage(stable, finalNext, finalHasMore, bytes, newState)
         }
         if (currentSessionId != id) return
         val history = page
-        val stable = if (messages === previousMessages) history.messages
-            else reuseUnchangedMessages(messages, history.messages)
+        transcriptCacheState = history.cacheState
+        // A finished session should have all queued deltas applied before its streaming
+        // bookkeeping is finalized and dropped.
+        if (id !in activeSessions) flushPendingDeltasNow()
+        // Merge messages that changed on main while the IO refresh was in flight: preserve local
+        // and SSE updates, keep messages that appeared only on main (local_..., new assistant)
+        // and never resurrect entries removed locally by reset/edit.
+        val current = messages
+        val currentById = HashMap<String, UiMessage>(current.size)
+        for (m in current) currentById[m.id] = m
+        val emitted = HashSet<String>(history.messages.size + current.size)
+        val out = ArrayList<UiMessage>(history.messages.size + current.size)
+        for (h in history.messages) {
+            val cur = currentById[h.id]
+            val prev = previousById[h.id]
+            if (cur == null) {
+                if (prev != null) continue
+                out.add(h)
+                emitted.add(h.id)
+                continue
+            }
+            val activeStream = cur.type == "assistant" && id in activeSessions &&
+                (hasStreamState(h.id) || cur.streaming)
+            val kept = when {
+                cur !== prev -> cur
+                activeStream && h !== cur -> mergeStreamingMessage(h, cur, h.id)
+                hasPendingStreaming(cur) && !streamReuseAllowed -> mergeLocalMessageState(h, cur)
+                else -> h
+            }
+            out.add(kept)
+            emitted.add(h.id)
+        }
+        val merged: List<UiMessage> = if (current.all { it.id in emitted }) out else {
+            val outIndex = HashMap<String, Int>(out.size)
+            out.forEachIndexed { idx, m -> outIndex[m.id] = idx }
+            val currentIndexById = HashMap<String, Int>(current.size)
+            for (i in current.indices) currentIndexById[current[i].id] = i
+            val historyIndexById = HashMap<String, Int>(history.messages.size)
+            for (i in history.messages.indices) {
+                val hid = history.messages[i].id
+                if (hid.isNotBlank()) historyIndexById.putIfAbsent(hid, i)
+            }
+            val insertsAfter = HashMap<Int, MutableList<UiMessage>>()
+            val claimedServerMessages = HashSet<String>()
+            var lastKnown = -1
+            for (m in current) {
+                val idx = outIndex[m.id]
+                if (idx != null) {
+                    lastKnown = idx
+                    continue
+                }
+                // A sent local user message is replaced by the matching new server message once it
+                // appears in history (failed ones keep their inline НЕ ОТПРАВЛЕНО state). Matching
+                // is one-to-one and repeats on every reconcile: all server user messages are
+                // considered, including ones already known from previousById.
+                if (m.id.startsWith("local_") && m.localError == null && m.type == "user") {
+                    val mIdx = currentIndexById[m.id] ?: -1
+                    // Older history pages are those before the last message shared with `current`
+                    // that sits BEFORE this local bubble (messages after it, like a streaming
+                    // assistant reply, must not hide a fresh server echo of this local message).
+                    var boundHistoryIdx = -1
+                    if (mIdx > 0) {
+                        for (i in mIdx - 1 downTo 0) {
+                            val sharedIdx = historyIndexById[current[i].id]
+                            if (sharedIdx != null) {
+                                boundHistoryIdx = sharedIdx
+                                break
+                            }
+                        }
+                    }
+                    val hasTime = m.created > 0
+                    var best: UiMessage? = null
+                    var bestDist = Long.MAX_VALUE
+                    history.messages.forEachIndexed { hIdx, h ->
+                        if (h.type != "user" || h.id in claimedServerMessages || h.id == m.id) return@forEachIndexed
+                        if (h.text != m.text || !sameAttachmentSet(h.files, m.files)) return@forEachIndexed
+                        val hCurIdx = currentIndexById[h.id]
+                        // Removed locally or older server row placed before this local bubble.
+                        if (hCurIdx == null && h.id in previousById) return@forEachIndexed
+                        if (hCurIdx != null && mIdx >= 0 && hCurIdx <= mIdx) return@forEachIndexed
+                        // Older history pages ahead of the shared rows preceding this local bubble.
+                        if (hCurIdx == null && hIdx <= boundHistoryIdx) return@forEachIndexed
+                        val brandNew = hCurIdx == null && h.id !in previousById
+                        // Brand-new recent echoes tolerate clock skew; known rows use a symmetric window.
+                        if (!brandNew && hasTime && h.created > 0 &&
+                            kotlin.math.abs(h.created - m.created) > 300_000L
+                        ) return@forEachIndexed
+                        val dist = if (hasTime && h.created > 0) kotlin.math.abs(h.created - m.created) else Long.MAX_VALUE
+                        if (best == null || dist < bestDist) {
+                            best = h
+                            bestDist = dist
+                        }
+                    }
+                    if (best != null) {
+                        claimedServerMessages.add(best.id)
+                        continue
+                    }
+                }
+                insertsAfter.getOrPut(lastKnown) { ArrayList() }.add(m)
+            }
+            val withLocal = ArrayList<UiMessage>(out.size + current.size - emitted.size)
+            insertsAfter[-1]?.let { withLocal.addAll(it) }
+            for (i in out.indices) {
+                withLocal.add(out[i])
+                insertsAfter[i]?.let { withLocal.addAll(it) }
+            }
+            withLocal
+        }
+        val stableRaw = when {
+            merged.size == current.size && merged.indices.all { merged[it] === current[it] } -> current
+            merged.size == history.messages.size && merged.indices.all { merged[it] === history.messages[it] } -> history.messages
+            else -> merged
+        }
+        // When the session is no longer running, never keep a stale local streaming flag.
+        val stable = if (id in activeSessions) stableRaw else finalizeStreamingMessages(stableRaw)
         val unchanged = stable === messages && messages.isNotEmpty()
         if (!unchanged) {
             messages = stable
             reconcileShellMessages(id, stable, currentSession?.locationDir.orEmpty())
             resumeShellOutputPolling()
-            streamIndex.clear()
-            clearPendingDeltas()
+            // Keep stream part indices and buffered deltas while the stream is active; only
+            // send/reset state for messages that disappeared or when the session finished.
+            val stableById = HashMap<String, UiMessage>(stable.size)
+            for (m in stable) stableById[m.id] = m
+            if (id !in activeSessions) {
+                streamingMsgIds.clear()
+                streamIndex.clear()
+                clearPendingDeltas()
+            } else {
+                val streamIds = HashSet<String>(streamingMessageIds())
+                streamIds.addAll(streamingMsgIds)
+                for (m in previousMessages) if (m.streaming) streamIds.add(m.id)
+                for (m in current) if (m.streaming) streamIds.add(m.id)
+                for (msgId in streamIds) {
+                    val sm = stableById[msgId]
+                    if (sm == null) {
+                        resetStreamState(msgId)
+                        continue
+                    }
+                    val source = currentById[msgId] ?: previousById[msgId]
+                    if (source != null && source !== sm) {
+                        // Reconcile replaced the streaming message object (fresh raw/merged):
+                        // recalculate part indices against the new content, keep buffers intact.
+                        remapStreamState(msgId, sm)
+                    }
+                }
+            }
         }
         // Latest pages are requested newest-first, so older messages are behind cursor.next.
         hasMoreOlder = history.hasMore
@@ -3691,6 +4628,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     parsed to cache.approximateBytes()
                 }
                 if (currentSessionId != id) return@launch
+                if (transcriptCacheState?.sessionId == id) transcriptCacheState = null
                 if (result.first.isNotEmpty()) messages = result.first + messages
                 reconcileShellMessages(id, messages, currentSession?.locationDir.orEmpty())
                 olderCursor = next
@@ -3745,6 +4683,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (model == null || model.id.isBlank() || model.providerID.isBlank()) return
         if (lastModel == model) return
         lastModel = model
+        lastModelChangedSinceLoad = true
         settings.lastModel = model
     }
 
@@ -3763,9 +4702,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 settings.lastDirectory = dir
                 rememberModel(effectiveModel ?: s.model)
                 sessionBackStack = emptyList()
-                currentSessionId = s.id
+                applyCurrentSessionId(s.id)
                 currentSession = s
                 messages = emptyList()
+                transcriptCacheState = null
                 permissions = emptyList()
                 forms = emptyList()
                 inbox = emptyList()
@@ -3871,12 +4811,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val backup = sessions
         sessions = sessions.filter { it.id != id }
         persistSessionsCache()
-        cache.remove("messages:$id")
+        if (transcriptCacheState?.sessionId == id) transcriptCacheState = null
         settings.removeSessionMcpNames(id)
         settings.removeChatScroll(id)
         if (currentSessionId == id) closeChat()
         viewModelScope.launch {
             try {
+                withContext(Dispatchers.IO) {
+                    cache.remove("messages:$id")
+                    cache.remove("messages_meta:$id")
+                    cache.remove("overview_preview:$id")
+                    cache.remove("subagent_stats:$id")
+                }
                 withContext(Dispatchers.IO) { api.deleteSession(id) }
             } catch (e: Exception) {
                 sessions = backup
@@ -4047,7 +4993,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 sending = false
                 rememberModel(usedModel)
-                activeSessions = activeSessions + id
+                if (id !in activeSessions) activeSessions = activeSessions + id
                 scheduleSessionsRefresh(1200)
                 if (steering) {
                     refreshFormsAndInbox(id)
@@ -4120,7 +5066,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     scheduleChatReconcile(id, 150)
                     return@launch
                 }
-                activeSessions = activeSessions - id
+                if (id in activeSessions) activeSessions = activeSessions - id
                 scheduleSessionsRefresh(300)
                 // A prompt queued while the agent was busy must not stay stuck after stopping:
                 // switching pending user items to "steer" wakes the session execution again.
@@ -4171,7 +5117,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         mcpSessionId = sid
         if (dir != mcpDir) {
             mcpDir = dir
-            mcpServers = cache.get("mcp:${dir.ifBlank { "default" }}")?.let { parseCachedMcp(it) } ?: emptyList()
+            mcpServers = emptyList()
+            viewModelScope.launch {
+                val cached = withContext(Dispatchers.IO) {
+                    cache.get("mcp:${dir.ifBlank { "default" }}")?.let { parseCachedMcp(it) }
+                }
+                if (mcpDir == dir && mcpServers.isEmpty()) mcpServers = cached ?: emptyList()
+            }
         }
         mcpError = null
         viewModelScope.launch {
@@ -4193,7 +5145,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val list = withContext(Dispatchers.IO) { api.listMcp(dir.ifBlank { null }) }
                 if (mcpDir == dir) {
                     mcpServers = list
-                    cache.put("mcp:${dir.ifBlank { "default" }}", list.mcpToJson())
+                    val json = list.mcpToJson()
+                    withContext(Dispatchers.IO) {
+                        runCatching { cache.put("mcp:${dir.ifBlank { "default" }}", json) }
+                    }
                 }
             } catch (e: Exception) {
                 if (mcpDir == dir) mcpError = e.message ?: "Не удалось загрузить MCP"
@@ -4256,7 +5211,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val list = runCatching { withContext(Dispatchers.IO) { api.listMcp(dir.ifBlank { null }) } }.getOrNull() ?: continue
                     if (mcpDir == dir) {
                         mcpServers = list
-                        cache.put("mcp:${dir.ifBlank { "default" }}", list.mcpToJson())
+                        val json = list.mcpToJson()
+                        withContext(Dispatchers.IO) {
+                            runCatching { cache.put("mcp:${dir.ifBlank { "default" }}", json) }
+                        }
                     }
                     val cur = list.firstOrNull { it.name == name }
                     if (cur != null && cur.status != "pending") break
@@ -4300,7 +5258,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 mcpServers = mcpServers.filter { it.name != server.name }
-                cache.put("mcp:${dir.ifBlank { "default" }}", mcpServers.mcpToJson())
+                val json = mcpServers.mcpToJson()
+                withContext(Dispatchers.IO) {
+                    runCatching { cache.put("mcp:${dir.ifBlank { "default" }}", json) }
+                }
                 notice = "MCP-сервер «${server.name}» удалён из конфигурации"
             } catch (e: Exception) {
                 mcpError = e.message ?: "Не удалось удалить MCP-сервер"
@@ -4318,13 +5279,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * local/private one. Remote mode saves traffic: sent photos are re-encoded and viewed images
      * are compressed on the PC before transfer; in local mode everything goes without re-encoding.
      */
+    private var networkRemoteUrl: String? = null
+    private var networkRemoteCached = false
     val networkRemote: Boolean
-        get() = LocalSites.isRemoteServer(settings.serverUrl)
+        get() {
+            val url = settings.serverUrl
+            if (url != networkRemoteUrl) {
+                networkRemoteUrl = url
+                networkRemoteCached = LocalSites.isRemoteServer(url)
+            }
+            return networkRemoteCached
+        }
 
     /** Byte-budget LRU: keeps recently viewed images warm without clearing all on overflow. */
-    private val imageCache = object : LruCache<String, Bitmap>(64 * 1024) {
+    val imageCache = object : LruCache<String, Bitmap>(64 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
     }
+    /** In-flight image loads keyed like [imageCacheKey]: identical concurrent requests share one PC relay call. */
+    private val imageLoadLock = Any()
+    private val imageLoads = HashMap<String, kotlinx.coroutines.Deferred<Bitmap?>>()
     /** Failed image loads are remembered briefly so scrolling a row back does not retry the network. */
     private val failedImages = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val imageHttp: okhttp3.OkHttpClient = okhttp3.OkHttpClient.Builder()
@@ -4366,60 +5339,71 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         val remote = networkRemote
         val compressPreview = remote && !full
-        val bmp = withContext(Dispatchers.IO) {
-            runCatching {
-                val bytes: ByteArray = when {
-                    s.startsWith("data:image", true) -> {
-                        val b64 = s.substringAfter("base64,", "")
-                        if (b64.isBlank()) ByteArray(0) else Base64.decode(b64, Base64.DEFAULT)
-                    }
-                    s.startsWith("http://", true) || s.startsWith("https://", true) -> {
-                        if (localSitesRelay && LocalSites.shouldRelay(s)) {
-                            // Local site on the PC: the phone cannot reach it directly.
-                            if (compressPreview) {
-                                relay.fetchImageCompressed(s)?.takeIf { it.isNotEmpty() }
-                                    ?: relay.fetch(s, "GET", emptyMap()).body
-                            } else {
-                                relay.fetch(s, "GET", emptyMap()).body
+        val deferred = synchronized(imageLoadLock) {
+            imageCache.get(key)?.let { return it }
+            failedImages[key]?.let { until -> if (System.currentTimeMillis() < until) return null }
+            imageLoads[key] ?: viewModelScope.async(Dispatchers.IO) {
+                try {
+                    if (!isActive) return@async null
+                    val bmp = runCatching {
+                        val bytes: ByteArray = when {
+                            s.startsWith("data:image", true) -> {
+                                val b64 = s.substringAfter("base64,", "")
+                                if (b64.isBlank()) ByteArray(0) else Base64.decode(b64, Base64.DEFAULT)
                             }
-                        } else if (compressPreview) {
-                            // Remote phone preview: let the PC download and downscale the picture.
-                            relay.fetchImageCompressed(s)?.takeIf { it.isNotEmpty() } ?: directHttpBytes(s)
-                        } else {
-                            // Local network or fullscreen view: full quality straight from the source.
-                            directHttpBytes(s)
+                            s.startsWith("http://", true) || s.startsWith("https://", true) -> {
+                                if (localSitesRelay && LocalSites.shouldRelay(s)) {
+                                    // Local site on the PC: the phone cannot reach it directly.
+                                    if (compressPreview) {
+                                        relay.fetchImageCompressed(s)?.takeIf { it.isNotEmpty() }
+                                            ?: relay.fetch(s, "GET", emptyMap()).body
+                                    } else {
+                                        relay.fetch(s, "GET", emptyMap()).body
+                                    }
+                                } else if (compressPreview) {
+                                    // Remote phone preview: let the PC download and downscale the picture.
+                                    relay.fetchImageCompressed(s)?.takeIf { it.isNotEmpty() } ?: directHttpBytes(s)
+                                } else {
+                                    // Local network or fullscreen view: full quality straight from the source.
+                                    directHttpBytes(s)
+                                }
+                            }
+                            else -> {
+                                val path = s.removePrefix("file:///").removePrefix("file://")
+                                if (path.isBlank()) ByteArray(0)
+                                else if (compressPreview) {
+                                    relay.readImageFileCompressed(path)?.takeIf { it.isNotEmpty() } ?: relay.readFile(path)
+                                } else {
+                                    relay.readFile(path)
+                                }
+                            }
                         }
-                    }
-                    else -> {
-                        val path = s.removePrefix("file:///").removePrefix("file://")
-                        if (path.isBlank()) ByteArray(0)
-                        else if (compressPreview) {
-                            relay.readImageFileCompressed(path)?.takeIf { it.isNotEmpty() } ?: relay.readFile(path)
-                        } else {
-                            relay.readFile(path)
+                        if (!isActive) return@async null
+                        if (bytes.isEmpty()) return@runCatching null
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                        val cap = when {
+                            full -> 4096
+                            compressPreview -> 1280
+                            else -> 2048
                         }
+                        var sample = 1
+                        while (bounds.outWidth / sample > cap || bounds.outHeight / sample > cap) sample *= 2
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+                    }.getOrNull()
+                    if (bmp != null) {
+                        failedImages.remove(key)
+                        imageCache.put(key, bmp)
+                    } else {
+                        failedImages[key] = System.currentTimeMillis() + 60_000L
                     }
+                    bmp
+                } finally {
+                    synchronized(imageLoadLock) { imageLoads.remove(key) }
                 }
-                if (bytes.isEmpty()) return@runCatching null
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                val cap = when {
-                    full -> 4096
-                    compressPreview -> 1280
-                    else -> 2048
-                }
-                var sample = 1
-                while (bounds.outWidth / sample > cap || bounds.outHeight / sample > cap) sample *= 2
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
-            }.getOrNull()
+            }.also { imageLoads[key] = it }
         }
-        if (bmp != null) {
-            failedImages.remove(key)
-            imageCache.put(key, bmp)
-        } else {
-            failedImages[key] = now + 60_000L
-        }
-        return bmp
+        return deferred.await()
     }
 
     // =======================================================================
@@ -4749,10 +5733,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun onEvent(e: JSONObject) {
         val type = e.optString("type")
         val data = e.optJSONObject("data") ?: JSONObject()
-        runCatching { recordParentFromData(data) }
         // In the background the SSE reader already filters to notification-critical types.
         // Safeguard for a foreground/background race: never run UI sync work for other events.
         if (!appInForeground && !isBackgroundEssential(type)) return
+        // Any session.* event may carry the child/parent ids; skip the high-frequency chat stream
+        // events (their parent is already known and they arrive dozens of times per second).
+        if (type.startsWith("session.") && !isChatOnlySseType(type)) {
+            runCatching { recordParentFromData(data) }
+        }
         when (type) {
             "server.connected" -> {
                 connection = ConnState.ONLINE
@@ -4767,28 +5755,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (parent.isNotBlank() && childId.isNotBlank()) subagentSessionIds += childId
                 scheduleSessionsRefresh(250)
             }
-            "skill.updated", "command.updated" -> {
+            "skill.updated" -> {
                 val dir = currentSession?.locationDir
-                if (!dir.isNullOrBlank()) ensureContext(dir, force = true)
+                if (!dir.isNullOrBlank()) refreshSkillsFor(dir)
+            }
+            "command.updated" -> {
+                val dir = currentSession?.locationDir
+                if (!dir.isNullOrBlank()) refreshCommandsFor(dir)
             }
             "session.renamed" -> {
                 val id = data.optString("sessionID")
                 val title = data.optString("title")
-                sessions = sessions.map { if (it.id == id) it.copy(title = title) else it }
-                if (currentSession?.id == id) currentSession = currentSession?.copy(title = title)
-                persistSessionsCache()
+                if (updateSessionInfo(id) { it.copy(title = title) }) persistSessionsCache()
             }
             "session.deleted" -> {
                 val id = data.optString("sessionID")
+                val before = sessions.size
                 sessions = sessions.filter { it.id != id }
+                if (sessions.size != before) persistSessionsCache()
                 if (currentSessionId == id) closeChat()
-                persistSessionsCache()
             }
             "session.archived" -> {
                 val id = data.optString("sessionID").ifBlank { data.optString("id") }
                 if (id.isNotBlank()) {
                     val now = System.currentTimeMillis()
-                    sessions = sessions.map { if (it.id == id) it.copy(archived = now) else it }
+                    updateSessionInfo(id) { it.copy(archived = now) }
                     purgeSessionCacheTree(id)
                 }
                 scheduleSessionsRefresh(300)
@@ -4797,31 +5788,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             "session.model.selected" -> {
                 val id = data.optString("sessionID")
                 val model = ModelRef.parse(data.optJSONObject("model"))
-                if (model != null) {
-                    sessions = sessions.map { if (it.id == id) it.copy(model = model) else it }
-                    if (currentSession?.id == id) currentSession = currentSession?.copy(model = model)
-                }
+                if (model != null) updateSessionInfo(id) { it.copy(model = model) }
             }
             "session.agent.selected" -> {
                 val id = data.optString("sessionID")
                 val agent = data.optString("agent")
-                sessions = sessions.map { if (it.id == id) it.copy(agent = agent) else it }
-                if (currentSession?.id == id) currentSession = currentSession?.copy(agent = agent)
+                updateSessionInfo(id) { it.copy(agent = agent) }
             }
             "session.usage.updated" -> {
                 val id = data.optString("sessionID")
                 val tokens = TokenUsage.parse(data.optJSONObject("tokens"))
                 val cost = data.optDouble("cost", 0.0)
-                sessions = sessions.map { if (it.id == id) it.copy(tokens = tokens, cost = cost) else it }
-                if (currentSession?.id == id) currentSession = currentSession?.copy(tokens = tokens, cost = cost)
+                updateSessionInfo(id) { it.copy(tokens = tokens, cost = cost) }
             }
             "session.status" -> {
                 val id = data.optString("sessionID")
                 val st = data.optJSONObject("status")?.optString("type") ?: "idle"
                 if (st == "idle") {
-                    activeSessions = activeSessions - id
+                    if (id in activeSessions) activeSessions = activeSessions - id
                 } else {
-                    activeSessions = activeSessions + id
+                    if (id !in activeSessions) activeSessions = activeSessions + id
                     onExecutionStarted(id)
                 }
                 pauseSseIfIdleInBackground()
@@ -4847,7 +5833,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             "session.execution.started" -> {
                 val id = data.optString("sessionID")
-                activeSessions = activeSessions + id
+                if (id !in activeSessions) activeSessions = activeSessions + id
                 onExecutionStarted(id)
                 if (currentSessionId == id) runError = null
                 if (appInForeground) scheduleSessionsRefresh(500)
@@ -4869,11 +5855,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 finishExecution(id)
                 onExecutionFinished(id, failed = true, errorText = msg)
             }
-            "session.execution.interrupted" -> finishExecution(data.optString("sessionID"))
+            "session.execution.interrupted" -> {
+                finishExecution(data.optString("sessionID"))
+            }
             "session.idle" -> finishExecution(data.optString("sessionID"))
             "session.step.started" -> {
                 val sid = data.optString("sessionID")
-                activeSessions = activeSessions + sid
+                if (sid !in activeSessions) activeSessions = activeSessions + sid
                 onExecutionStarted(sid)
                 if (sid == currentSessionId) {
                     ensureAssistant(
@@ -4944,16 +5932,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val msgId = data.optString("assistantMessageID")
                 val callId = data.optString("id")
                 val metadata = data.optJSONObject("metadata")
-                updateTool(msgId, callId) { t ->
-                    t.copy(metadata = metadata ?: t.metadata)
-                }
+                queueToolMetadata(msgId, callId, metadata)
                 val shellId = metadata?.optString("shellID")?.takeIf { it.isNotBlank() && it != "null" }
                 if (shellId != null) {
                     val sid = currentSessionId ?: ""
                     val dir = resolveSessionDir(sid)
                     ensureShellOutputPolling(msgId, callId, shellId, dir)
-                    val toolNow = messages.firstOrNull { it.id == msgId }
-                        ?.content?.firstOrNull { it is ContentPart.Tool && it.callId == callId } as? ContentPart.Tool
+                    val toolNow = currentTool(msgId, callId)
                     val entry = RunningShell(
                         sessionId = sid,
                         shellId = shellId,
@@ -4966,22 +5951,42 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             "session.tool.success" -> if (data.optString("sessionID") == currentSessionId) {
+                val sid = data.optString("sessionID")
+                val msgId = data.optString("assistantMessageID")
+                val callId = data.optString("id")
                 val metadata = data.optJSONObject("metadata")
-                toolFinished(
-                    data.optString("assistantMessageID"), data.optString("id"), "completed",
-                    output = toolContentText(data.optJSONArray("content")),
-                    error = null, metadata = metadata, files = FileDiff.listFromMetadata(metadata),
-                )
+                val content = data.optJSONArray("content")
+                viewModelScope.launch {
+                    val prepared = withContext(Dispatchers.IO) {
+                        toolContentText(content) to FileDiff.listFromMetadata(metadata)
+                    }
+                    if (currentSessionId != sid) return@launch
+                    toolFinished(
+                        msgId, callId, "completed",
+                        output = prepared.first,
+                        error = null, metadata = metadata, files = prepared.second,
+                    )
+                }
             }
             "session.tool.failed" -> if (data.optString("sessionID") == currentSessionId) {
+                val sid = data.optString("sessionID")
+                val msgId = data.optString("assistantMessageID")
+                val callId = data.optString("id")
                 val metadata = data.optJSONObject("metadata")
+                val content = data.optJSONArray("content")
                 val err = data.optJSONObject("error")
-                toolFinished(
-                    data.optString("assistantMessageID"), data.optString("id"), "error",
-                    output = toolContentText(data.optJSONArray("content")),
-                    error = err?.optString("message") ?: err?.optString("type") ?: "Ошибка инструмента",
-                    metadata = metadata, files = FileDiff.listFromMetadata(metadata),
-                )
+                val errorMsg = err?.optString("message") ?: err?.optString("type") ?: "Ошибка инструмента"
+                viewModelScope.launch {
+                    val prepared = withContext(Dispatchers.IO) {
+                        toolContentText(content) to FileDiff.listFromMetadata(metadata)
+                    }
+                    if (currentSessionId != sid) return@launch
+                    toolFinished(
+                        msgId, callId, "error",
+                        output = prepared.first,
+                        error = errorMsg, metadata = metadata, files = prepared.second,
+                    )
+                }
             }
             "session.retry.scheduled" -> if (data.optString("sessionID") == currentSessionId) {
                 val msg = data.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
@@ -5040,11 +6045,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 mcpPollJob = viewModelScope.launch {
                     delay(250)
                     val dir = mcpDir
-                    runCatching { withContext(Dispatchers.IO) { api.listMcp(dir.ifBlank { null }) } }.getOrNull()?.let { list ->
-                        if (mcpDir == dir && mcpSessionId.isNotBlank()) {
-                            mcpServers = list
-                            cache.put("mcp:${dir.ifBlank { "default" }}", list.mcpToJson())
-                        }
+                    val list = runCatching { withContext(Dispatchers.IO) { api.listMcp(dir.ifBlank { null }) } }.getOrNull()
+                    if (list != null && mcpDir == dir && mcpSessionId.isNotBlank()) {
+                        mcpServers = list
+                        val json = list.mcpToJson()
+                        withContext(Dispatchers.IO) { cache.put("mcp:${dir.ifBlank { "default" }}", json) }
                     }
                 }
             }
@@ -5063,42 +6068,43 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         else -> false
     }
 
+    /** Events that only the currently open chat consumes; other sessions' copies are dropped in the IO reader. */
+    private fun isChatOnlySseType(type: String): Boolean = when (type) {
+        "session.step.first-token", "session.step.ended",
+        "session.text.started", "session.text.delta", "session.text.ended",
+        "session.reasoning.started", "session.reasoning.delta", "session.reasoning.ended",
+        "session.tool.input.started", "session.tool.input.delta", "session.tool.input.ended",
+        "session.tool.called", "session.tool.progress", "session.tool.success", "session.tool.failed",
+        "session.retry.scheduled", "session.compaction.started",
+        "session.inbox.delivered", "session.inbox.cancelled", "session.message.content.updated",
+        -> true
+        else -> false
+    }
+
     private fun finishExecution(id: String) {
         if (id.isBlank()) return
         flushPendingDeltasNow()
-        activeSessions = activeSessions - id
+        if (id in activeSessions) activeSessions = activeSessions - id
         if (currentSessionId == id) stopAllShellOutputPolling()
+        if (currentSessionId == id) {
+            // Clean streaming markers even in background: a later foreground resync must not
+            // keep reusing a stale streaming=true message.
+            messages = finalizeStreamingMessages(messages)
+            // Streamed messages are now finalized: drop their stream indices/buffers.
+            val liveStreamIds = HashSet<String>()
+            for (m in messages) {
+                if (hasPendingStreaming(m)) liveStreamIds.add(m.id)
+            }
+            streamingMsgIds.retainAll(liveStreamIds)
+            streamIndex.keys.removeAll { it.substringBefore('|') !in liveStreamIds }
+            streamBuffers.keys.removeAll { it.substringBefore('|') !in liveStreamIds }
+            scheduleChatReconcile(id, 300)
+        }
         if (!appInForeground) {
             // Keep battery cost to a single coalesced catch-up (or none) when hidden.
             scheduleBackgroundCatchup()
             pauseSseIfIdleInBackground()
             return
-        }
-        if (currentSessionId == id) {
-            messages = messages.map { m ->
-                val needsCleanup = m.type == "assistant" && (m.streaming || m.content.any {
-                    (it is ContentPart.Text && it.streaming) || (it is ContentPart.Reasoning && it.streaming) ||
-                        (it is ContentPart.Tool && (it.status == "streaming" || it.status == "running"))
-                })
-                if (needsCleanup) {
-                    val now = System.currentTimeMillis()
-                    val completed = m.completedAt ?: now
-                    m.copy(
-                        streaming = false,
-                        completedAt = completed,
-                        durationMs = if (m.created > 0) (completed - m.created).coerceAtLeast(0) else m.durationMs,
-                        content = m.content.map { p ->
-                            when (p) {
-                                is ContentPart.Text -> if (p.streaming) p.copy(streaming = false) else p
-                                is ContentPart.Reasoning -> if (p.streaming) p.copy(streaming = false) else p
-                                is ContentPart.Tool -> if (p.status == "streaming") p.copy(status = "completed") else p
-                                else -> p
-                            }
-                        },
-                    )
-                } else m
-            }
-            scheduleChatReconcile(id, 300)
         }
         if (appInForeground) scheduleSessionsRefresh(500)
     }
@@ -5133,7 +6139,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ---- message mutation helpers (main thread) ---------------------------
 
     private fun updateMessage(id: String, transform: (UiMessage) -> UiMessage) {
-        val idx = messages.indexOfFirst { it.id == id }
+        val idx = messageIndex(id)
         if (idx < 0) return
         val copy = messages.toMutableList()
         copy[idx] = transform(copy[idx])
@@ -5142,7 +6148,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun ensureAssistant(msgId: String, agent: String?, model: ModelRef?, started: Long) {
         if (msgId.isBlank()) return
-        if (messages.any { it.id == msgId }) {
+        streamingMsgIds.add(msgId)
+        if (messageIndex(msgId) >= 0) {
             updateMessage(msgId) { it.copy(streaming = true) }
             return
         }
@@ -5156,12 +6163,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         ensureAssistant(msgId, currentSession?.agent, currentSession?.model, System.currentTimeMillis())
         val key = "$msgId|$kind|$ordinal"
         if (streamIndex.containsKey(key)) return
-        val idx = messages.indexOfFirst { it.id == msgId }
+        val idx = messageIndex(msgId)
         if (idx < 0) return
         val m = messages[idx]
         val part: ContentPart = if (kind == "text") ContentPart.Text("", streaming = true) else ContentPart.Reasoning("", streaming = true)
         val newContent = m.content + part
         streamIndex[key] = newContent.lastIndex
+        streamBuffers.remove(key)
         val copy = messages.toMutableList()
         copy[idx] = m.copy(content = newContent, streaming = true)
         messages = copy
@@ -5180,6 +6188,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun enqueueDelta(key: String, delta: String) {
         pendingDeltaBuffers.getOrPut(key) { StringBuilder() }.append(delta)
+        scheduleDeltaFlush()
+    }
+
+    /** Coalesces `session.tool.progress` metadata for the next flush (latest wins per tool call). */
+    private fun queueToolMetadata(msgId: String, callId: String, metadata: JSONObject?) {
+        if (msgId.isBlank() || callId.isBlank() || metadata == null) return
+        val patch = pendingToolPatches.getOrPut(ToolPatchKey(msgId, callId)) { PendingToolPatch() }
+        patch.hasMetadata = true
+        patch.metadata = metadata
+        scheduleDeltaFlush()
+    }
+
+    /** Coalesces a running shell tool's output tail for the next flush. */
+    private fun queueToolOutput(msgId: String, callId: String, output: String) {
+        if (msgId.isBlank() || callId.isBlank()) return
+        val patch = pendingToolPatches.getOrPut(ToolPatchKey(msgId, callId)) { PendingToolPatch() }
+        patch.hasOutput = true
+        patch.output = output
+        scheduleDeltaFlush()
+    }
+
+    private fun scheduleDeltaFlush() {
         if (deltaFlushJob?.isActive != true) {
             deltaFlushJob = viewModelScope.launch {
                 delay(50L)
@@ -5199,18 +6229,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         deltaFlushJob?.cancel()
         deltaFlushJob = null
         pendingDeltaBuffers.clear()
+        pendingToolPatches.clear()
+        streamBuffers.clear()
+        streamingMsgIds.clear()
     }
 
-    /** Applies all buffered deltas with at most one `messages` state update per message. */
+    private fun messageIndex(id: String): Int {
+        val list = messages
+        if (messageIndexList !== list) {
+            messageIndexById.clear()
+            for (i in list.indices) messageIndexById[list[i].id] = i
+            messageIndexList = list
+        }
+        return messageIndexById[id] ?: -1
+    }
+
+    /** Applies all buffered deltas and tool patches with at most one `messages` state update per group. */
     private fun flushPendingDeltas() {
-        if (pendingDeltaBuffers.isEmpty()) return
-        val batch = ArrayList<Pair<String, String>>(pendingDeltaBuffers.size)
-        for ((k, sb) in pendingDeltaBuffers) batch.add(k to sb.toString())
+        if (pendingDeltaBuffers.isEmpty() && pendingToolPatches.isEmpty()) return
+        val batch = ArrayList<Pair<String, StringBuilder>>(pendingDeltaBuffers.size)
+        for ((k, sb) in pendingDeltaBuffers) batch.add(k to sb)
         pendingDeltaBuffers.clear()
 
         // Text / reasoning deltas, grouped per assistant message.
-        val byMsg = LinkedHashMap<String, MutableList<Pair<Int, String>>>()
-        for ((key, delta) in batch) {
+        val byMsg = LinkedHashMap<String, MutableList<Pair<String, StringBuilder>>>()
+        for ((key, deltaSb) in batch) {
             if (!key.startsWith("p|")) continue
             val parts = key.split("|", limit = 4)
             if (parts.size < 4) continue
@@ -5219,32 +6262,91 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val ordinal = parts[3].toIntOrNull() ?: continue
             val streamKey = "$msgId|$kind|$ordinal"
             if (!streamIndex.containsKey(streamKey)) startPart(msgId, kind, ordinal)
-            val partIdx = streamIndex[streamKey] ?: continue
-            byMsg.getOrPut(msgId) { ArrayList() }.add(partIdx to delta)
+            if (!streamIndex.containsKey(streamKey)) continue
+            byMsg.getOrPut(msgId) { ArrayList() }.add(streamKey to deltaSb)
         }
-        for ((msgId, additions) in byMsg) {
-            val idx = messages.indexOfFirst { it.id == msgId }
-            if (idx < 0) continue
-            val m = messages[idx]
-            val newContent = m.content.toMutableList()
-            for ((partIdx, delta) in additions) {
-                if (partIdx !in newContent.indices) continue
-                when (val p = newContent[partIdx]) {
-                    is ContentPart.Text -> newContent[partIdx] = p.copy(text = p.text + delta, streaming = true)
-                    is ContentPart.Reasoning -> newContent[partIdx] = p.copy(text = p.text + delta, streaming = true)
-                    else -> Unit
+        if (byMsg.isNotEmpty()) {
+            val base = messages
+            val idxById = HashMap<String, Int>(base.size)
+            for (i in base.indices) idxById[base[i].id] = i
+            val copy = base.toMutableList()
+            var changed = false
+            for ((msgId, additions) in byMsg) {
+                val idx = idxById[msgId] ?: continue
+                val m = copy[idx]
+                var newContent: MutableList<ContentPart>? = null
+                for ((streamKey, deltaSb) in additions) {
+                    val partIdx = streamIndex[streamKey] ?: continue
+                    if (partIdx !in m.content.indices) continue
+                    val content = newContent ?: m.content.toMutableList().also { newContent = it }
+                    val p = content[partIdx]
+                    val oldText = when (p) {
+                        is ContentPart.Text -> p.text
+                        is ContentPart.Reasoning -> p.text
+                        else -> continue
+                    }
+                    val buf = streamBuffers[streamKey]
+                    if (buf == null || buf.length != oldText.length) {
+                        val fresh = StringBuilder(oldText.length + deltaSb.length).append(oldText).append(deltaSb)
+                        streamBuffers[streamKey] = fresh
+                        val newText = fresh.toString()
+                        content[partIdx] = when (p) {
+                            is ContentPart.Text -> p.copy(text = newText, streaming = true)
+                            is ContentPart.Reasoning -> p.copy(text = newText, streaming = true)
+                            else -> p
+                        }
+                    } else {
+                        buf.append(deltaSb)
+                        val newText = buf.toString()
+                        content[partIdx] = when (p) {
+                            is ContentPart.Text -> p.copy(text = newText, streaming = true)
+                            is ContentPart.Reasoning -> p.copy(text = newText, streaming = true)
+                            else -> p
+                        }
+                    }
+                    changed = true
                 }
+                val nc = newContent
+                if (nc != null) copy[idx] = m.copy(content = nc, streaming = true)
             }
-            val copy = messages.toMutableList()
-            copy[idx] = m.copy(content = newContent, streaming = true)
-            messages = copy
+            if (changed) messages = copy
         }
 
         // Tool input streaming deltas.
-        for ((key, delta) in batch) {
+        for ((key, deltaSb) in batch) {
             if (!key.startsWith("t|")) continue
             val parts = key.split("|", limit = 3)
-            if (parts.size == 3) appendToolInput(parts[1], parts[2], delta)
+            if (parts.size == 3) appendToolInput(parts[1], parts[2], deltaSb.toString())
+        }
+
+        // Coalesced tool metadata (progress events) and shell output tails, one copy per flush.
+        if (pendingToolPatches.isNotEmpty()) {
+            val patches = ArrayList<Pair<ToolPatchKey, PendingToolPatch>>(pendingToolPatches.size)
+            for ((k, p) in pendingToolPatches) patches.add(k to p)
+            pendingToolPatches.clear()
+            val base = messages
+            val idxById = HashMap<String, Int>(base.size)
+            for (i in base.indices) idxById[base[i].id] = i
+            val copy = base.toMutableList()
+            var changed = false
+            for ((key, patch) in patches) {
+                val idx = idxById[key.msgId] ?: continue
+                val m = copy[idx]
+                val tIdx = findTool(m, key.callId)
+                if (tIdx < 0) continue
+                val t = m.content[tIdx] as ContentPart.Tool
+                var nt = t
+                if (patch.hasMetadata && patch.metadata != null) nt = nt.copy(metadata = patch.metadata)
+                if (patch.hasOutput && (nt.status == "running" || nt.status == "streaming")) {
+                    nt = nt.copy(output = patch.output)
+                }
+                if (nt == t) continue
+                val newContent = m.content.toMutableList()
+                newContent[tIdx] = nt
+                copy[idx] = m.copy(content = newContent)
+                changed = true
+            }
+            if (changed) messages = copy
         }
     }
 
@@ -5252,7 +6354,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         flushPendingDeltasNow()
         val key = "$msgId|$kind|$ordinal"
         if (!streamIndex.containsKey(key)) startPart(msgId, kind, ordinal)
-        val idx = messages.indexOfFirst { it.id == msgId }
+        val idx = messageIndex(msgId)
         if (idx < 0) return
         val m = messages[idx]
         val partIdx = streamIndex[key] ?: return
@@ -5263,6 +6365,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             is ContentPart.Reasoning -> newContent[partIdx] = p.copy(text = finalText.ifEmpty { p.text }, streaming = false)
             else -> return
         }
+        // The final text is authoritative; drop any buffered delta builder for this part.
+        streamBuffers.remove(key)
         val copy = messages.toMutableList()
         copy[idx] = m.copy(content = newContent)
         messages = copy
@@ -5274,7 +6378,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun startTool(msgId: String, callId: String, name: String) {
         if (callId.isBlank()) return
         ensureAssistant(msgId, currentSession?.agent, currentSession?.model, System.currentTimeMillis())
-        val idx = messages.indexOfFirst { it.id == msgId }
+        val idx = messageIndex(msgId)
         if (idx < 0) return
         val m = messages[idx]
         if (findTool(m, callId) >= 0) return
@@ -5289,28 +6393,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun appendToolInput(msgId: String, callId: String, delta: String) {
         if (delta.isEmpty()) return
-        val idx = messages.indexOfFirst { it.id == msgId }
+        var idx = messageIndex(msgId)
         if (idx < 0) return
-        val m = messages[idx]
+        var m = messages[idx]
         var tIdx = findTool(m, callId)
         if (tIdx < 0) {
             startTool(msgId, callId, "tool")
-            val m2 = messages.firstOrNull { it.id == msgId } ?: return
-            tIdx = findTool(m2, callId)
+            idx = messageIndex(msgId)
+            if (idx < 0) return
+            m = messages[idx]
+            tIdx = findTool(m, callId)
             if (tIdx < 0) return
         }
-        val cur = messages[idx]
-        val newContent = cur.content.toMutableList()
+        val newContent = m.content.toMutableList()
         val t = newContent[tIdx] as ContentPart.Tool
         newContent[tIdx] = t.copy(inputText = t.inputText + delta)
         val copy = messages.toMutableList()
-        copy[idx] = cur.copy(content = newContent)
+        copy[idx] = m.copy(content = newContent)
         messages = copy
     }
 
     private fun endToolInput(msgId: String, callId: String, text: String) {
         flushPendingDeltasNow()
-        val idx = messages.indexOfFirst { it.id == msgId }
+        val idx = messageIndex(msgId)
         if (idx < 0) return
         val m = messages[idx]
         val tIdx = findTool(m, callId)
@@ -5331,7 +6436,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun toolCalled(msgId: String, callId: String, input: JSONObject?, executed: Boolean) {
         if (callId.isBlank()) return
         ensureAssistant(msgId, currentSession?.agent, currentSession?.model, System.currentTimeMillis())
-        val idx = messages.indexOfFirst { it.id == msgId }
+        val idx = messageIndex(msgId)
         if (idx < 0) return
         val m = messages[idx]
         val tIdx = findTool(m, callId)
@@ -5353,7 +6458,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun updateTool(msgId: String, callId: String, transform: (ContentPart.Tool) -> ContentPart.Tool) {
-        val idx = messages.indexOfFirst { it.id == msgId }
+        val idx = messageIndex(msgId)
         if (idx < 0) return
         val m = messages[idx]
         val tIdx = findTool(m, callId)
@@ -5365,7 +6470,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         messages = copy
     }
 
-    private fun isShellToolName(name: String): Boolean = name.lowercase() in setOf("shell", "bash")
+    private fun currentTool(msgId: String, callId: String): ContentPart.Tool? {
+        val idx = messageIndex(msgId)
+        if (idx < 0) return null
+        val m = messages[idx]
+        val tIdx = findTool(m, callId)
+        return if (tIdx >= 0) m.content[tIdx] as? ContentPart.Tool else null
+    }
+
+    private fun isShellToolName(name: String): Boolean = name.equals("shell", ignoreCase = true) || name.equals("bash", ignoreCase = true)
 
     private fun shellIdOf(tool: ContentPart.Tool): String? {
         if (!isShellToolName(tool.name)) return null
@@ -5394,16 +6507,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val queryDir = dir.ifBlank { resolveSessionDir(currentSessionId ?: "") }.ifBlank { null }
         shellOutputJobs[callId] = viewModelScope.launch {
             var failures = 0
+            var byteCursor = 0L
+            val outBuf = StringBuilder()
             while (isActive) {
                 if (!appInForeground) {
                     delay(800)
                     continue
                 }
-                val tool = messages.firstOrNull { it.id == msgId }
-                    ?.content?.firstOrNull { it is ContentPart.Tool && it.callId == callId } as? ContentPart.Tool
+                val tool = currentTool(msgId, callId)
                 if (tool == null || (tool.status != "running" && tool.status != "streaming")) break
                 val page = runCatching {
-                    withContext(Dispatchers.IO) { api.getShellOutput(shellId, limit = 1_500_000, dir = queryDir) }
+                    withContext(Dispatchers.IO) {
+                        api.getShellOutput(shellId, cursor = byteCursor, limit = SHELL_POLL_LIMIT, dir = queryDir)
+                    }
                 }.getOrNull()
                 if (page == null) {
                     failures++
@@ -5412,15 +6528,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     continue
                 }
                 failures = 0
-                val out = page.output
-                if (out.isNotEmpty()) {
-                    val tail = if (out.length > 120_000) out.takeLast(120_000) else out
-                    if (shellOutputsMap[shellId] != tail) shellOutputsMap = shellOutputsMap + (shellId to tail)
-                    // Avoid recomposing the whole chat when the output has not changed.
-                    if (tail != tool.output) {
-                        updateTool(msgId, callId) { t ->
-                            if (t.status == "running" || t.status == "streaming") t.copy(output = tail) else t
-                        }
+                if (page.size < byteCursor) {
+                    byteCursor = 0L
+                    outBuf.setLength(0)
+                    continue
+                }
+                if (page.cursor > byteCursor) byteCursor = page.cursor
+                if (page.output.isNotEmpty()) {
+                    outBuf.append(page.output)
+                    if (outBuf.length > SHELL_TAIL_MAX) outBuf.delete(0, outBuf.length - SHELL_TAIL_MAX)
+                    if (appInForeground) {
+                        val tail = outBuf.toString()
+                        if (shellOutputsMap[shellId] != tail) shellOutputsMap = shellOutputsMap + (shellId to tail)
+                        // Avoid recomposing the whole chat when the output has not changed.
+                        if (tail != tool.output) queueToolOutput(msgId, callId, tail)
                     }
                 }
                 delay(650)
@@ -5454,8 +6575,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         msgId: String, callId: String, status: String,
         output: String, error: String?, metadata: JSONObject?, files: List<FileDiff>,
     ) {
+        flushPendingDeltasNow()
         stopShellOutputPolling(callId)
-        val idx = messages.indexOfFirst { it.id == msgId }
+        val idx = messageIndex(msgId)
         if (idx < 0) return
         val m = messages[idx]
         val tIdx = findTool(m, callId)

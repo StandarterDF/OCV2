@@ -9,24 +9,31 @@ package pro.opencode.mobile.data
  * markdown and keeps a fallback snapshot in case the page is unreachable or changes shape.
  */
 
+private val voiceSpacesRegex = Regex("\\s+")
+private val minuteSuffixRegex = Regex("\\s*/\\s*minute", RegexOption.IGNORE_CASE)
+private val perHourRegex = Regex("\\$[0-9.]+\\s+per hour", RegexOption.IGNORE_CASE)
+private val perHourSuffixRegex = Regex("\\s+per hour", RegexOption.IGNORE_CASE)
+private val perMillionCharsRegex = Regex("\\s*/\\s*1M characters", RegexOption.IGNORE_CASE)
+private val perMillionTokensRegex = Regex("\\s*per\\s+1M\\s+tokens", RegexOption.IGNORE_CASE)
+
 private fun normalizeVoiceModelName(name: String): String =
-    name.replace("**", "").trim().lowercase().replace(Regex("\\s+"), " ")
+    name.replace("**", "").trim().lowercase().replace(voiceSpacesRegex, " ")
 
 private fun toRussianPrice(price: String, note: String): String? {
     val p = price.trim()
     val n = note.trim().trimEnd('.')
     return when {
         p.contains("/ minute", ignoreCase = true) -> {
-            val perMin = p.replace(Regex("\\s*/\\s*minute", RegexOption.IGNORE_CASE), " / мин")
-            val perHour = Regex("\\$[0-9.]+\\s+per hour", RegexOption.IGNORE_CASE)
+            val perMin = p.replace(minuteSuffixRegex, " / мин")
+            val perHour = perHourRegex
                 .find(n)?.value
-                ?.replace(Regex("\\s+per hour", RegexOption.IGNORE_CASE), " / ч")
+                ?.replace(perHourSuffixRegex, " / ч")
             if (perHour != null) "$perMin · $perHour" else perMin
         }
         p.contains("/ 1M characters", ignoreCase = true) ->
-            p.replace(Regex("\\s*/\\s*1M characters", RegexOption.IGNORE_CASE), " за 1M символов")
+            p.replace(perMillionCharsRegex, " за 1M символов")
         p.contains("per 1M tokens", ignoreCase = true) -> {
-            val tokens = p.replace(Regex("\\s*per\\s+1M\\s+tokens", RegexOption.IGNORE_CASE), " за 1M токенов")
+            val tokens = p.replace(perMillionTokensRegex, " за 1M токенов")
             when {
                 n.contains("Audio and text input", ignoreCase = true) -> "$tokens · аудио/текст → текст"
                 n.contains("Input text / audio output", ignoreCase = true) -> "$tokens · текст → аудио"

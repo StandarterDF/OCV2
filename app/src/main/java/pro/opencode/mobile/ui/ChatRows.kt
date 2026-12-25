@@ -18,10 +18,12 @@ sealed interface ChatRow {
     val key: String
 
     data class UserRow(override val key: String, val msg: UiMessage) : ChatRow
-    class AssistantTurn(override val key: String, val messages: List<UiMessage>) : ChatRow {
-        /** Render-time derived data cached on this row instance and reused when it scrolls back. */
-        internal val runtime: AssistantTurnRuntime = AssistantTurnRuntime()
-    }
+    class AssistantTurn(
+        override val key: String,
+        val messages: List<UiMessage>,
+        /** Render-time derived data cached on this row instance and reused across streaming updates. */
+        internal val runtime: AssistantTurnRuntime = AssistantTurnRuntime(),
+    ) : ChatRow
     data class SubagentResultRow(override val key: String, val msg: UiMessage) : ChatRow
     data class ShellResultRow(override val key: String, val msg: UiMessage) : ChatRow
     data class OtherRow(override val key: String, val msg: UiMessage) : ChatRow
@@ -57,9 +59,24 @@ private fun decodeEntities(s: String): String = s
 
 fun isBackgroundResult(text: String): Boolean = text.trimStart().startsWith("<background-result")
 
+private object BackgroundResultCache {
+    private const val MAX = 64
+    private val map = object : LinkedHashMap<String, BackgroundResult?>(MAX, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, BackgroundResult?>?): Boolean = size > MAX
+    }
+    @Synchronized fun lookup(text: String): Pair<Boolean, BackgroundResult?> =
+        if (map.containsKey(text)) true to map[text] else false to null
+    @Synchronized fun store(text: String, value: BackgroundResult?) { map[text] = value }
+}
+
 fun parseBackgroundResult(text: String): BackgroundResult? {
+    val (hit, cached) = BackgroundResultCache.lookup(text)
+    if (hit) return cached
     val t = text.trim()
-    if (!t.startsWith("<background-result")) return null
+    if (!t.startsWith("<background-result")) {
+        BackgroundResultCache.store(text, null)
+        return null
+    }
     val tagEnd = t.indexOf('>')
     val openTag = if (tagEnd >= 0) t.substring(0, tagEnd + 1) else t
     val attrs = bgAttrRegex.findAll(openTag).associate {
@@ -74,7 +91,7 @@ fun parseBackgroundResult(text: String): BackgroundResult? {
     val sessionId = listOf("sessionid", "session_id", "childid", "child_id", "session")
         .firstNotNullOfOrNull { k -> attrs[k]?.trim()?.takeIf { it.isNotEmpty() } }
         ?: bgSessionIdRegex.find(openTag)?.value
-    return BackgroundResult(
+    val result = BackgroundResult(
         kind = attrs["kind"] ?: "",
         sessionID = sessionId,
         agent = attrs["agent"],
@@ -85,6 +102,8 @@ fun parseBackgroundResult(text: String): BackgroundResult? {
         command = attrs["command"],
         exit = attrs["exit"]?.trim()?.toIntOrNull(),
     )
+    BackgroundResultCache.store(text, result)
+    return result
 }
 
 /** A subagent child session that is running right now (shown in the session info sheet). */
@@ -142,12 +161,19 @@ fun countSubagentStats(messages: List<UiMessage>): SubagentStats {
 }
 
 /** First meaningful line of a subagent report, skipping the "Статус"/"Модель" meta lines. */
+private val bgPreviewCache = object : LinkedHashMap<String, String>(32, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 64
+}
+
 fun backgroundResultPreview(body: String): String {
+    synchronized(bgPreviewCache) { bgPreviewCache[body]?.let { return it } }
     val lines = body.lines().map { it.trim() }.filter {
         it.isNotEmpty() && !it.startsWith("**Статус") && !it.startsWith("**Модель") && it != "</background-result>"
     }
     val first = lines.firstOrNull() ?: return ""
-    return first.replace("**", "").replace("`", "").trim().take(160)
+    val result = first.replace("**", "").replace("`", "").trim().take(160)
+    synchronized(bgPreviewCache) { bgPreviewCache[body] = result }
+    return result
 }
 
 /**
@@ -200,7 +226,7 @@ class ChatRowsCache {
                         val turn = ArrayList<UiMessage>(oldLastRow.messages.size + 1)
                         turn.addAll(oldLastRow.messages.dropLast(1))
                         turn.add(lastNew)
-                        ChatRow.AssistantTurn(oldLastRow.key, turn)
+                        ChatRow.AssistantTurn(oldLastRow.key, turn, oldLastRow.runtime)
                     }
                     lastNew.type != "assistant" -> buildChatRows(listOf(lastNew)).firstOrNull()
                     else -> buildChatRows(listOf(lastNew)).firstOrNull()
@@ -209,7 +235,9 @@ class ChatRowsCache {
                     val out = ArrayList<ChatRow>(lastRows.size)
                     out.addAll(lastRows.subList(0, lastRows.size - 1))
                     out.add(newRow)
-                    return commit(messages, out)
+                    byKey.remove(oldLastRow.key)
+                    byKey[newRow.key] = newRow
+                    return commit(messages, out, rebuildIndex = false)
                 }
             }
         }
@@ -225,7 +253,7 @@ class ChatRowsCache {
                 val turn = ArrayList<UiMessage>(oldTurn.messages.size + 1)
                 turn.addAll(oldTurn.messages)
                 turn.add(lastNew)
-                ChatRow.AssistantTurn(oldTurn.key, turn)
+                ChatRow.AssistantTurn(oldTurn.key, turn, oldTurn.runtime)
             } else {
                 buildChatRows(listOf(lastNew)).firstOrNull()
             }
@@ -238,7 +266,8 @@ class ChatRowsCache {
                     out.addAll(lastRows)
                     out.add(newRow)
                 }
-                return commit(messages, out)
+                byKey[newRow.key] = newRow
+                return commit(messages, out, rebuildIndex = false)
             }
         }
         // Fast path 3: older history prepended.
@@ -254,7 +283,7 @@ class ChatRowsCache {
                     val merged = ArrayList<UiMessage>(olderLast.messages.size + oldFirst.messages.size)
                     merged.addAll(olderLast.messages)
                     merged.addAll(oldFirst.messages)
-                    out.add(ChatRow.AssistantTurn(olderLast.key, merged))
+                    out.add(ChatRow.AssistantTurn(olderLast.key, merged, oldFirst.runtime))
                     out.addAll(lastRows.subList(1, lastRows.size))
                 } else {
                     out.addAll(olderRows)
@@ -270,7 +299,8 @@ class ChatRowsCache {
             val old = byKey[row.key]
             val reused = when {
                 row is ChatRow.AssistantTurn && old is ChatRow.AssistantTurn ->
-                    if (sameMessageRefs(row.messages, old.messages)) old else row
+                    if (sameMessageRefs(row.messages, old.messages)) old
+                    else ChatRow.AssistantTurn(row.key, row.messages, old.runtime)
                 row is ChatRow.UserRow && old is ChatRow.UserRow ->
                     if (row.msg === old.msg) old else row
                 row is ChatRow.SubagentResultRow && old is ChatRow.SubagentResultRow ->
@@ -299,11 +329,13 @@ class ChatRowsCache {
         return commit(messages, out)
     }
 
-    private fun commit(messages: List<UiMessage>, rows: List<ChatRow>): List<ChatRow> {
+    private fun commit(messages: List<UiMessage>, rows: List<ChatRow>, rebuildIndex: Boolean = true): List<ChatRow> {
         lastMessages = messages
         lastRows = rows
-        byKey.clear()
-        rows.forEach { byKey[it.key] = it }
+        if (rebuildIndex) {
+            byKey.clear()
+            rows.forEach { byKey[it.key] = it }
+        }
         return rows
     }
 

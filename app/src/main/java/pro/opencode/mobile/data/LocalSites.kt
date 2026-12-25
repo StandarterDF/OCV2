@@ -8,6 +8,8 @@ import java.net.URI
  */
 object LocalSites {
 
+    private val portOnlyRegex = Regex("^:?(\\d{2,5})(/.*)?$")
+
     /** Turn whatever the user typed into a URL: local hosts go over http, public hosts over https. */
     fun normalizeAddress(raw: String): String {
         val t = raw.trim()
@@ -17,7 +19,7 @@ object LocalSites {
         if (t.contains(' ') || t.contains('\n')) return searchUrl(t)
 
         // A bare port ("3000" or ":3000") means a dev server on the computer's localhost.
-        val portOnly = Regex("^:?(\\d{2,5})(/.*)?$").matchEntire(t)
+        val portOnly = portOnlyRegex.matchEntire(t)
         if (portOnly != null) {
             return "http://127.0.0.1:" + portOnly.groupValues[1] + portOnly.groupValues[2]
         }

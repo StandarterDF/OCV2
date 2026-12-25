@@ -8,7 +8,7 @@ val TODO_TOOL_NAMES = setOf(
     "todowrite", "todo_write", "todos", "todo", "todoupdate", "todo_update", "todoread", "todo_read",
 )
 
-fun isTodoToolName(name: String): Boolean = name.lowercase() in TODO_TOOL_NAMES
+fun isTodoToolName(name: String): Boolean = TODO_TOOL_NAMES.any { it.equals(name, ignoreCase = true) }
 
 private fun normalizeTodoStatus(raw: String): String = when (raw.lowercase()) {
     "completed", "complete", "done", "finished" -> "completed"
