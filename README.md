@@ -25,7 +25,7 @@ powershell -ExecutionPolicy Bypass -File build-apk.ps1
 powershell -ExecutionPolicy Bypass -File build-apk.ps1 -DebugOnly
 
 # установка на подключённый телефон или эмулятор
-adb install -r dist\OCV2-2.0.0-debug.apk
+adb install -r dist\OCV2-2.6.0-debug.apk
 ```
 
 Подключение: выполните на компьютере `opencode pair` и отсканируйте QR-код в приложении
