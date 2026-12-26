@@ -351,6 +351,16 @@ class ChatRowsCache {
     }
 }
 
+fun uniqueChatRowKeys(rows: List<ChatRow>): List<String> {
+    if (rows.isEmpty()) return emptyList()
+    val seen = HashMap<String, Int>(rows.size)
+    return rows.map { row ->
+        val count = (seen[row.key] ?: 0) + 1
+        seen[row.key] = count
+        if (count == 1) row.key else "${row.key}#$count"
+    }
+}
+
 fun buildChatRows(messages: List<UiMessage>): List<ChatRow> {
     val rows = ArrayList<ChatRow>()
     val turn = ArrayList<UiMessage>()

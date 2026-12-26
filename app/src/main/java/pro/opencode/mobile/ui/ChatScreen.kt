@@ -1876,6 +1876,7 @@ private fun ChatTranscriptContent(
         }
     } else {
         val baseDensity = LocalDensity.current
+        val rowKeys = remember(rows) { uniqueChatRowKeys(rows) }
         val textMeasurer = rememberTextMeasurer(cacheSize = 160)
         CompositionLocalProvider(
             LocalDensity provides Density(baseDensity.density, baseDensity.fontScale * vm.chatFontScale),
@@ -1889,7 +1890,7 @@ private fun ChatTranscriptContent(
             ) {
                 itemsIndexed(
                     rows,
-                    key = { _, row -> row.key },
+                    key = { index, _ -> rowKeys.getOrElse(index) { "row_$index" } },
                     contentType = { _, row ->
                         when (row) {
                             is ChatRow.UserRow -> 0

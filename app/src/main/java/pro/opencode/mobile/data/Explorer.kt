@@ -49,6 +49,17 @@ object ExplorerFiles {
         "lock", "cmake", "mk", "makefile", "tex", "diff", "patch", "svg",
     )
 
+    /** Makes list keys unique while keeping the first key unchanged (for LazyColumn safety). */
+    fun uniqueKeys(keys: List<String>): List<String> {
+        if (keys.isEmpty()) return emptyList()
+        val seen = HashMap<String, Int>(keys.size)
+        return keys.map { key ->
+            val count = (seen[key] ?: 0) + 1
+            seen[key] = count
+            if (count == 1) key else "$key#$count"
+        }
+    }
+
     fun fileName(path: String): String {
         val norm = path.replace('\\', '/').trimEnd('/')
         return norm.substringAfterLast('/')

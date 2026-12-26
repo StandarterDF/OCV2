@@ -567,7 +567,7 @@ fun toolContentText(arr: JSONArray?): String {
                 val isImage = uri?.startsWith("data:image", ignoreCase = true) == true || mime.startsWith("image/", ignoreCase = true)
                 // Never dump a base64 data: URI into the text output.
                 val label = o.str("name")?.takeIf { it.isNotBlank() }
-                    ?: uri?.takeIf { it.isNotBlank() && !it.startsWith("data:", ignoreCase = true) }
+                    ?: uri?.takeIf { it.isNotBlank() && !it.startsWith("data:", ignoreCase = true) && !LocalMedia.isRef(it) }
                     ?: if (isImage) "изображение" else o.strOr("mime", "file")
                 sb.append("[файл] ").append(label)
             }

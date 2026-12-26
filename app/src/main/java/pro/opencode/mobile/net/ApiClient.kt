@@ -86,7 +86,13 @@ import java.util.concurrent.TimeUnit
 
 class ApiException(val status: Int, message: String) : IOException(message)
 
-data class MessagesPage(val data: List<JSONObject>, val nextCursor: String?, val prevCursor: String?)
+data class MessagesPage(
+    val data: List<JSONObject>,
+    val nextCursor: String?,
+    val prevCursor: String?,
+    /** Approximate raw page size for history-fetch memory budgets. */
+    val approxChars: Int = 0,
+)
 
 data class ShellJobInfo(val id: String, val status: String, val exit: Int?)
 data class ShellOutputPage(val output: String, val cursor: Long, val size: Long, val truncated: Boolean)
@@ -395,11 +401,17 @@ class ApiClient(
             q += "limit" to limit.toString()
             q += "order" to order
         }
-        val o = JSONObject(get("/api/session/${enc(sessionId)}/message", q))
+        val raw = get("/api/session/${enc(sessionId)}/message", q)
+        val o = JSONObject(raw)
         val arr = o.optJSONArray("data") ?: JSONArray()
         val data = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
         val c = o.optJSONObject("cursor")
-        MessagesPage(data, c?.optString("next")?.takeIf { it.isNotBlank() && it != "null" }, c?.optString("previous")?.takeIf { it.isNotBlank() && it != "null" })
+        MessagesPage(
+            data,
+            c?.optString("next")?.takeIf { it.isNotBlank() && it != "null" },
+            c?.optString("previous")?.takeIf { it.isNotBlank() && it != "null" },
+            raw.length,
+        )
     }
 
     suspend fun getActiveSessions(): Set<String> = io {

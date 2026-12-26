@@ -9,6 +9,7 @@ import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import pro.opencode.mobile.UiAttachment
+import pro.opencode.mobile.data.LocalMedia
 import java.io.ByteArrayOutputStream
 
 private const val MAX_IMAGE_DIM = 1600
@@ -101,7 +102,8 @@ fun attachmentFromBitmap(original: UiAttachment, bmp: Bitmap, quality: Int = 90)
 fun decodeBase64Image(data: String?, maxSide: Int? = null): Bitmap? {
     if (data.isNullOrBlank()) return null
     return runCatching {
-        val bytes = Base64.decode(data, Base64.DEFAULT)
+        val bytes = if (LocalMedia.isRef(data)) LocalMedia.readBytes(data) else Base64.decode(data, Base64.DEFAULT)
+        if (bytes == null || bytes.isEmpty()) return@runCatching null
         if (maxSide == null) return@runCatching BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
@@ -114,7 +116,7 @@ fun decodeBase64Image(data: String?, maxSide: Int? = null): Bitmap? {
 // Chat rows are disposed when scrolled out of LazyColumn; re-decoding the same attachment on
 // every scroll back into view made photo-heavy chats stutter. Keep decoded bitmaps within a
 // byte budget instead of a tiny fixed entry count.
-private const val DECODED_IMAGE_CACHE_BYTES = 40 * 1024 * 1024
+private const val DECODED_IMAGE_CACHE_BYTES = 20 * 1024 * 1024
 private val decodedImageCache = object : LinkedHashMap<String, Bitmap>(16, 0.75f, true) {
     var totalBytes = 0
     override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean {

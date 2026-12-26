@@ -57,9 +57,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import pro.opencode.mobile.AppViewModel
 import pro.opencode.mobile.data.ContentPart
+import pro.opencode.mobile.data.MessageMedia
 import pro.opencode.mobile.data.UiMessage
 import pro.opencode.mobile.data.parseMessage
 
@@ -369,7 +372,12 @@ fun SubagentSheet(vm: AppViewModel, tool: ContentPart.Tool, initialTab: String =
         while (true) {
             try {
                 val page = vm.api.getMessages(cid, limit = 40, order = "desc")
-                childMessages = page.data.reversed().map { parseMessage(it) }
+                childMessages = withContext(Dispatchers.IO) {
+                    page.data.reversed().map {
+                        MessageMedia.sanitizeMessage(it)
+                        parseMessage(it)
+                    }
+                }
                 childLoading = false
                 childError = null
             } catch (e: Exception) {

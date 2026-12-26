@@ -47,6 +47,8 @@ import pro.opencode.mobile.data.FormInfo
 import pro.opencode.mobile.data.InboxItem
 import pro.opencode.mobile.data.KieVoiceModel
 import pro.opencode.mobile.data.LocalSites
+import pro.opencode.mobile.data.LocalMedia
+import pro.opencode.mobile.data.MessageMedia
 import pro.opencode.mobile.data.MessageSearchHit
 import pro.opencode.mobile.data.McpServer
 import pro.opencode.mobile.data.ModelInfo
@@ -180,6 +182,9 @@ private class PendingToolPatch {
 private const val SHELL_POLL_LIMIT = 200_000
 private const val SHELL_TAIL_MAX = 120_000
 private const val SUBAGENT_STATS_TTL_MS = 2_500L
+/** Bounds for first-load/older-page history fetching so image-heavy chats never pull tens of MB. */
+private const val HISTORY_PAGE_LIMIT = 20
+private const val HISTORY_MAX_TOTAL_CHARS = 3_000_000
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     val settings = SettingsStore(app)
@@ -873,7 +878,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         cursor = page.nextCursor
                         pages++
                     } while (cursor != null && pages < 10)
-                    val parsed = all.map { parseMessage(it) }
+                    val parsed = all.map {
+                        MessageMedia.sanitizeMessage(it)
+                        parseMessage(it)
+                    }
                     val st = countSubagentStats(parsed)
                     if (archived) {
                         cache.remove("subagent_stats:$sessionId")
@@ -2517,7 +2525,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             try {
-                val bytes = withContext(Dispatchers.IO) { android.util.Base64.decode(base64, android.util.Base64.DEFAULT) }
+                val bytes = withContext(Dispatchers.IO) {
+                    if (LocalMedia.isRef(base64)) {
+                        LocalMedia.readBytes(base64) ?: throw IllegalStateException("Вложение больше не доступно")
+                    } else {
+                        android.util.Base64.decode(base64, android.util.Base64.DEFAULT)
+                    }
+                }
                 withContext(Dispatchers.IO) { api.fsWriteBytes(rootDir.ifBlank { null }, relPath.trim(), bytes) }
                 notice = "Сохранено в проект: ${relPath.trim()}"
             } catch (e: Exception) {
@@ -2527,9 +2541,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Send the same user message again as a new turn. */
+    /** Resolve a stored attachment (inline base64 or a local media file ref) for sending. */
+    private fun uiAttachmentFromInfo(f: AttachmentInfo): UiAttachment? {
+        val raw = f.data ?: return null
+        val b64 = if (LocalMedia.isRef(raw)) LocalMedia.readBase64(raw) else raw
+        if (b64.isNullOrBlank()) return null
+        return UiAttachment(f.name ?: "file", f.mime ?: "application/octet-stream", b64)
+    }
+
     fun resendMessage(msg: UiMessage) {
-        val atts = msg.files.map { f -> UiAttachment(f.name ?: "file", f.mime ?: "application/octet-stream", f.data ?: "") }
-            .filter { it.base64.isNotBlank() }
+        val atts = msg.files.mapNotNull(::uiAttachmentFromInfo)
         if (msg.text.isBlank() && atts.isEmpty()) return
         sendMessage(msg.text, atts)
     }
@@ -2541,8 +2562,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun editAndResend(messageID: String, newText: String) {
         val id = currentSessionId ?: return
         val original = messages.firstOrNull { it.id == messageID } ?: return
-        val atts = original.files.map { f -> UiAttachment(f.name ?: "file", f.mime ?: "application/octet-stream", f.data ?: "") }
-            .filter { it.base64.isNotBlank() }
+        val atts = original.files.mapNotNull(::uiAttachmentFromInfo)
         if (newText.isBlank() && atts.isEmpty()) return
         viewModelScope.launch {
             var staged = false
@@ -3450,8 +3470,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val providers = runCatching {
                     withContext(Dispatchers.IO) { api.listProviders() }
                 }.getOrDefault(emptyMap()).takeIf { it.isNotEmpty() }
-                val mDeferred = async(Dispatchers.IO) { api.listModels(targetDir, providers = providers) }
-                val aDeferred = async(Dispatchers.IO) { api.listAgents(targetDir) }
+                // Every parallel request handles its own network failure: an uncaught async
+                // failure cancels the parent job and crashes the app when offline.
+                val mDeferred = async(Dispatchers.IO) {
+                    runCatching { api.listModels(targetDir, providers = providers) }.getOrNull()
+                }
+                val aDeferred = async(Dispatchers.IO) {
+                    runCatching { api.listAgents(targetDir) }.getOrNull()
+                }
                 val dDeferred = async(Dispatchers.IO) {
                     runCatching { api.getDefaultModel(targetDir, providers = providers) }.getOrNull()
                 }
@@ -3467,19 +3493,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val sk = skDeferred.await()
                 val cm = cmDeferred.await()
                 if (lastContextDir != dir) return@launch
-                models = m
-                agents = a
-                markNetworkLoaded("models", "agents")
+                if (m != null) {
+                    models = m
+                    markNetworkLoaded("models")
+                }
+                if (a != null) {
+                    agents = a
+                    markNetworkLoaded("agents")
+                }
                 if (sk != null) { skills = sk; markNetworkLoaded("skills") }
                 if (cm != null) { commands = cm; markNetworkLoaded("commands") }
                 if (d != null) { defaultModel = d; markNetworkLoaded("defaultModel") }
-                modelsDir = dir
-                withContext(Dispatchers.IO) {
-                    cache.put("models:$keyDir", m.modelsToJson())
-                    cache.put("agents:$keyDir", a.agentsToJson())
-                    sk?.let { cache.put("skills:$keyDir", it.skillsToJson()) }
-                    cm?.let { cache.put("commands:$keyDir", it.commandsToJson()) }
-                    d?.let { cache.put("default_model:$keyDir", it.toJson().toString()) }
+                if (m != null && a != null) modelsDir = dir
+                if (m != null || a != null || sk != null || cm != null || d != null) {
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            m?.let { cache.put("models:$keyDir", it.modelsToJson()) }
+                            a?.let { cache.put("agents:$keyDir", it.agentsToJson()) }
+                            sk?.let { cache.put("skills:$keyDir", it.skillsToJson()) }
+                            cm?.let { cache.put("commands:$keyDir", it.commandsToJson()) }
+                            d?.let { cache.put("default_model:$keyDir", it.toJson().toString()) }
+                        }
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -3918,7 +3953,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     CachedHistory(emptyList(), null, false)
                 } else {
                     val raw = cache.get("messages:$id") ?: return@withContext CachedHistory(emptyList(), null, false)
-                    val list = runCatching { parseMessages(JSONArray(raw)) }.getOrDefault(emptyList())
+                    val list = runCatching {
+                        val arr = JSONArray(raw)
+                        (0 until arr.length()).mapNotNull { idx ->
+                            val o = arr.optJSONObject(idx) ?: return@mapNotNull null
+                            MessageMedia.sanitizeMessage(o)
+                            parseMessage(o)
+                        }
+                    }.getOrDefault(emptyList())
                     val meta = readHistoryMeta(id)
                     CachedHistory(list, meta?.first, meta?.second ?: false)
                 }
@@ -3957,7 +3999,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     } catch (e: Exception) {
                         if (currentSessionId == id) {
                             messagesLoading = false
-                            chatError = e.message ?: "Не удалось загрузить сообщения"
+                            // A cached transcript is already on screen: offline/failed refresh is
+                            // not an error state, just keep showing the cache.
+                            chatError = if (messages.isEmpty()) e.message ?: "Не удалось загрузить сообщения" else null
                         }
                         onNetworkError(e)
                     }
@@ -4016,9 +4060,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         var users = 0
         var pages = 0
         var next: String? = null
+        var totalChars = 0
         do {
             val page = withContext(Dispatchers.IO) {
-                api.getMessages(id, limit = 50, cursor = cursor, order = "desc")
+                api.getMessages(id, limit = HISTORY_PAGE_LIMIT, cursor = cursor, order = "desc")
             }
             raw.addAll(page.data)
             users += page.data.count {
@@ -4028,7 +4073,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             next = page.nextCursor
             cursor = next
             pages++
-        } while (cursor != null && users < targetUserMessages && pages < maxPages)
+            totalChars += page.approxChars
+        } while (cursor != null && users < targetUserMessages && pages < maxPages &&
+            totalChars < HISTORY_MAX_TOTAL_CHARS)
         return raw to next
     }
 
@@ -4069,7 +4116,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         CachedRawMessage(o, o.optString("id"), rawFingerprint(o))
 
     private fun parseCachedRawEntries(raw: String?): List<CachedRawMessage> =
-        rawObjects(raw).map { cachedRawEntry(it) }
+        rawObjects(raw).map {
+            MessageMedia.sanitizeMessage(it)
+            cachedRawEntry(it)
+        }
 
     private fun sameRawMessages(a: List<CachedRawMessage>, b: List<CachedRawMessage>): Boolean {
         if (a.size != b.size) return false
@@ -4501,6 +4551,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val cachedState = transcriptCacheState?.takeIf { it.sessionId == id }
         val page = withContext(Dispatchers.IO) {
             val freshAsc = raw.reversed()
+            // Move embedded base64 pictures/PDFs out of JSON before caching or keeping in memory.
+            freshAsc.forEach { MessageMedia.sanitizeMessage(it) }
             val freshEntries = freshAsc.map { cachedRawEntry(it) }
             var finalEntries: List<CachedRawMessage> = freshEntries
             var finalNext = next
@@ -4748,9 +4800,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val olderAsc = raw.reversed().filter { it.optString("id") !in knownIds }
                 val archived = isSessionArchivedForCache(id) || currentSession?.isArchived == true
                 val result = withContext(Dispatchers.IO) {
+                    olderAsc.forEach { MessageMedia.sanitizeMessage(it) }
                     val parsed = olderAsc.map { parseMessage(it) }
                     if (!archived && olderAsc.isNotEmpty()) {
                         val existingRaw = rawObjects(cache.get("messages:$id"))
+                        existingRaw.forEach { MessageMedia.sanitizeMessage(it) }
                         val existingIds = existingRaw.mapTo(HashSet()) { it.optString("id") }
                         val arr = JSONArray()
                         olderAsc.filter { it.optString("id") !in existingIds }.forEach { arr.put(it) }
@@ -4885,7 +4939,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             withContext(Dispatchers.IO) {
                 runCatching {
-                    api.getMessages(sessionId, limit = 40, order = "desc").data.reversed().map { parseMessage(it) }
+                    api.getMessages(sessionId, limit = 40, order = "desc").data.reversed().map {
+                        MessageMedia.sanitizeMessage(it)
+                        parseMessage(it)
+                    }
                 }.getOrDefault(emptyList())
             }
         }
@@ -5183,9 +5240,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Resend a failed local message (text + its attachments). */
     fun retryMessage(msg: UiMessage) {
         if (msg.localError == null) return
-        val atts = msg.files.map { f ->
-            UiAttachment(f.name ?: "file", f.mime ?: "application/octet-stream", f.data ?: "")
-        }.filter { it.base64.isNotBlank() }
+        val atts = msg.files.mapNotNull(::uiAttachmentFromInfo)
         messages = messages.filter { it.id != msg.id }
         sendMessage(msg.text, atts)
     }
@@ -5427,7 +5482,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
 
     /** Byte-budget LRU: keeps recently viewed images warm without clearing all on overflow. */
-    val imageCache = object : LruCache<String, Bitmap>(64 * 1024) {
+    val imageCache = object : LruCache<String, Bitmap>(20 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
     }
     /** In-flight image loads keyed like [imageCacheKey]: identical concurrent requests share one PC relay call. */
@@ -5482,6 +5537,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     if (!isActive) return@async null
                     val bmp = runCatching {
                         val bytes: ByteArray = when {
+                            LocalMedia.isRef(s) -> LocalMedia.readBytes(s) ?: ByteArray(0)
                             s.startsWith("data:image", true) -> {
                                 val b64 = s.substringAfter("base64,", "")
                                 if (b64.isBlank()) ByteArray(0) else Base64.decode(b64, Base64.DEFAULT)
@@ -5519,8 +5575,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
                         val cap = when {
                             full -> 4096
-                            compressPreview -> 1280
-                            else -> 2048
+                            else -> 1280
                         }
                         var sample = 1
                         while (bounds.outWidth / sample > cap || bounds.outHeight / sample > cap) sample *= 2
@@ -5528,7 +5583,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }.getOrNull()
                     if (bmp != null) {
                         failedImages.remove(key)
-                        imageCache.put(key, bmp)
+                        // Huge fullscreen bitmaps would blow the cache budget; keep previews only.
+                        if (bmp.byteCount <= 8 * 1024 * 1024) imageCache.put(key, bmp)
                     } else {
                         failedImages[key] = System.currentTimeMillis() + 60_000L
                     }
@@ -5798,6 +5854,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val bytes = withContext(Dispatchers.IO) {
                 cache.clear()
+                LocalMedia.clear()
                 cache.approximateBytes()
             }
             overviewPreviews = emptyMap()

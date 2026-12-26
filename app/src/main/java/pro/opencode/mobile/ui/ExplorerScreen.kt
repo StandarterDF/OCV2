@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -344,6 +345,9 @@ private fun ExplorerDirView(
     }
     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
     val activeFound = found
+    val foundKeys = remember(activeFound) {
+        activeFound?.let { ExplorerFiles.uniqueKeys(it.map { e -> "f_" + e.path }) }.orEmpty()
+    }
     when {
         q.length >= 2 -> when {
             searchError != null -> Text(searchError ?: "", style = MaterialTheme.typography.bodySmall, color = AccentRed, modifier = Modifier.padding(18.dp))
@@ -352,7 +356,7 @@ private fun ExplorerDirView(
             }
             activeFound.isEmpty() -> Text("Файлы не найдены", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(18.dp))
             else -> LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
-                items(activeFound, key = { "f_" + it.path }) { e ->
+                itemsIndexed(activeFound, key = { idx, _ -> foundKeys.getOrElse(idx) { "f_$idx" } }) { _, e ->
                     Row(
                         modifier = Modifier.fillMaxWidth().clickable {
                             if (e.isDir) onOpenDir(e.path) else onOpenFile(e.path)
@@ -405,8 +409,10 @@ private fun ExplorerDirView(
             Spacer(Modifier.height(8.dp))
             Text("Папка пуста", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        else -> LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
-            items(entries, key = { it.path }) { e ->
+        else -> {
+            val entryKeys = remember(entries) { ExplorerFiles.uniqueKeys(entries.map { it.path }) }
+            LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+            itemsIndexed(entries, key = { idx, _ -> entryKeys.getOrElse(idx) { "e_$idx" } }) { _, e ->
                 val kind = if (e.isDir) null else ExplorerFiles.kindOf(e.path)
                 Row(
                     modifier = Modifier
@@ -462,6 +468,7 @@ private fun ExplorerDirView(
     }
     }
     }
+}
 }
 
 @SuppressLint("SetJavaScriptEnabled")

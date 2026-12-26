@@ -15,7 +15,7 @@ import java.io.File
  * keeps only a `@file:<name>` marker. Everything the app shows is cached here first,
  * so sessions and chats open instantly even before (or without) a network round-trip.
  */
-class CacheDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "ocv2_cache.db", null, 1) {
+class CacheDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "ocv2_cache.db", null, 2) {
 
     private val dir: File = File(context.applicationContext.filesDir, "cache").apply { mkdirs() }
     private val fileMarker = "@file:"
@@ -25,7 +25,21 @@ class CacheDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "
         db.execSQL("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated INTEGER NOT NULL)")
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            // v1 transcripts could be tens of MB (inline base64 images/PDFs) and caused OOM on open.
+            // Drop them once; refreshed transcripts now store attachments as local file refs.
+            val keys = ArrayList<String>()
+            runCatching {
+                db.rawQuery("SELECT key FROM kv WHERE key LIKE ?", arrayOf("messages:%")).use { c ->
+                    while (c.moveToNext()) keys.add(c.getString(0))
+                }
+            }
+            keys.forEach { key -> runCatching { fileFor(key).delete() } }
+            db.delete("kv", "key LIKE ?", arrayOf("messages:%"))
+            db.delete("kv", "key LIKE ?", arrayOf("messages_meta:%"))
+        }
+    }
 
     private fun fileFor(key: String): File {
         val safe = SAFE_KEY_REGEX.replace(key, "_").take(80)

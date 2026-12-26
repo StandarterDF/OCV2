@@ -28,6 +28,9 @@ class BackgroundService : Service() {
         private const val ACTION_STOP = "pro.opencode.mobile.action.BACKGROUND_STOP"
         private const val EXTRA_MINUTES = "minutes"
 
+        /** True between [start] and [stop]/[onDestroy]; stops a never-started service from lingering. */
+        @Volatile private var startRequested = false
+
         /** [minutes]: -1 = unlimited, >0 = stop automatically after this many minutes. */
         fun start(context: Context, minutes: Int) {
             if (minutes == 0) return
@@ -35,14 +38,23 @@ class BackgroundService : Service() {
                 action = ACTION_START
                 putExtra(EXTRA_MINUTES, minutes)
             }
+            startRequested = true
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
                 else context.startService(intent)
-            }
+            }.onFailure { startRequested = false }
         }
 
         fun stop(context: Context) {
-            runCatching { context.stopService(Intent(context, BackgroundService::class.java)) }
+            if (!startRequested) return
+            startRequested = false
+            // Do not call stopService() while a startForegroundService() request is still pending:
+            // Android then crashes with ForegroundServiceDidNotStartInTimeException without ever
+            // delivering onStartCommand(). Sending ACTION_STOP lets the service call
+            // startForeground() first and then stop itself cleanly.
+            val intent = Intent(context, BackgroundService::class.java).setAction(ACTION_STOP)
+            runCatching { context.startService(intent) }
+                .onFailure { runCatching { context.stopService(intent.setAction(null)) } }
         }
     }
 
@@ -52,18 +64,13 @@ class BackgroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
         val minutes = intent?.getIntExtra(EXTRA_MINUTES, 60) ?: 60
-        if (minutes == 0) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
+        val stop = intent?.action == ACTION_STOP || minutes == 0
         ensureChannel()
-        val notification = buildNotification(minutes)
+        // Always enter foreground before anything else: a pending startForegroundService()
+        // request (including one stopped right after launch) must satisfy its deadline.
         runCatching {
+            val notification = buildNotification(if (stop) -1 else minutes)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ServiceCompat.startForeground(
                     this,
@@ -75,6 +82,11 @@ class BackgroundService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
         }.onFailure {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (stop) {
+            handler.removeCallbacks(stopRunnable)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -90,6 +102,7 @@ class BackgroundService : Service() {
     }
 
     override fun onDestroy() {
+        startRequested = false
         handler.removeCallbacks(stopRunnable)
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         super.onDestroy()
