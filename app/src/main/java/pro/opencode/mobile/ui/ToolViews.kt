@@ -248,11 +248,7 @@ fun ToolCard(
     }
     val accent = toolStatusColor(tool.status)
     val running = tool.status == "running" || tool.status == "streaming"
-    val duration = when {
-        tool.completed != null && tool.created > 0 -> tool.completed - tool.created
-        tool.completed != null && tool.ran != null -> tool.completed - tool.ran
-        else -> null
-    }
+    val duration = toolDurationMs(tool)
 
     Surface(
         shape = RoundedCornerShape(6.dp),
@@ -349,6 +345,265 @@ fun ToolCard(
                                 Icon(Icons.Rounded.ContentCopy, contentDescription = "Скопировать", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(15.dp))
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun toolDurationMs(tool: ContentPart.Tool): Long? = when {
+    tool.completed != null && tool.created > 0 -> tool.completed - tool.created
+    tool.completed != null && tool.ran != null -> tool.completed - tool.ran
+    else -> null
+}
+
+/**
+ * One card for a run of consecutive edits/writes of the same file (see `groupStepEntries`).
+ * The header shows the file once, the summed time and a `×N` count; expanding lists every edit.
+ */
+@Composable
+fun MergedToolCard(
+    tools: List<ContentPart.Tool>,
+    onLink: (String) -> Unit = {},
+    expanded: Boolean? = null,
+    onToggleExpanded: (() -> Unit)? = null,
+    onInterrupt: (() -> Unit)? = null,
+) {
+    val first = tools.firstOrNull() ?: return
+    var localExpanded by remember(first.callId, tools.size) { mutableStateOf(false) }
+    val isExpanded = expanded ?: localExpanded
+    val toggle = {
+        if (onToggleExpanded != null) onToggleExpanded() else localExpanded = !localExpanded
+    }
+    var detailOpen by remember { mutableStateOf(false) }
+    val hasError = tools.any { it.status == "error" }
+    val running = tools.any { it.status == "running" || it.status == "streaming" }
+    val accent = when {
+        hasError -> AccentRed
+        running -> AccentAmber
+        tools.all { it.status == "completed" } -> AccentGreen
+        else -> AccentBlue
+    }
+    val duration = tools.sumOf { toolDurationMs(it) ?: 0L }.takeIf { it > 0 }
+    val names = tools.map { it.name.lowercase() }.distinct().joinToString("+")
+
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, if (hasError) AccentRed.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column {
+            Row(
+                modifier = Modifier.fillMaxWidth().clickable { toggle() }.padding(start = 10.dp, end = 6.dp, top = 9.dp, bottom = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(toolIcon(first.name), contentDescription = null, tint = accent, modifier = Modifier.size(17.dp))
+                Spacer(Modifier.width(9.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = toolTitle(first.name).uppercase(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = accent,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                        Spacer(Modifier.width(7.dp))
+                        Text(
+                            text = names,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Spacer(Modifier.width(7.dp))
+                        Text(
+                            text = "×${tools.size}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = accent,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                        if (duration != null && !running) {
+                            Spacer(Modifier.width(7.dp))
+                            Text(formatDuration(duration), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    val summary = toolSummary(first)
+                    if (summary.isNotBlank()) {
+                        Text(
+                            text = summary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 3.dp),
+                        )
+                    }
+                }
+                if (running) {
+                    CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.8.dp, color = accent)
+                    Spacer(Modifier.width(8.dp))
+                } else if (hasError) {
+                    Icon(Icons.Rounded.ErrorOutline, contentDescription = "Ошибка", tint = AccentRed, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(6.dp))
+                }
+                Icon(
+                    imageVector = if (isExpanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
+                    contentDescription = if (isExpanded) "Свернуть" else "Развернуть",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            AnimatedVisibility(visible = isExpanded) {
+                Column {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    tools.forEachIndexed { index, tool ->
+                        if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "${index + 1}/${tools.size}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = toolStatusLabel(tool.status).uppercase(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = toolStatusColor(tool.status),
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            val d = toolDurationMs(tool)
+                            if (d != null && d > 0) {
+                                Spacer(Modifier.width(8.dp))
+                                Text(formatDuration(d), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        ToolInlineBody(tool, onLink)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(onClick = { detailOpen = true }) {
+                            Icon(Icons.Rounded.OpenInFull, contentDescription = null, modifier = Modifier.size(13.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("ПОДРОБНЕЕ", style = MaterialTheme.typography.labelSmall)
+                        }
+                        if (running && onInterrupt != null) {
+                            TextButton(onClick = onInterrupt) {
+                                Icon(Icons.Rounded.Stop, contentDescription = null, tint = AccentRed, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("ПРЕРВАТЬ", style = MaterialTheme.typography.labelSmall, color = AccentRed, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (detailOpen) {
+        MergedToolDetailSheet(tools = tools, onDismiss = { detailOpen = false }, onInterrupt = onInterrupt, onLink = onLink)
+    }
+}
+
+@Composable
+private fun MergedToolDetailSheet(
+    tools: List<ContentPart.Tool>,
+    onDismiss: () -> Unit,
+    onInterrupt: (() -> Unit)? = null,
+    onLink: (String) -> Unit = {},
+) {
+    val first = tools.firstOrNull() ?: return
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val running = tools.any { it.status == "running" || it.status == "streaming" }
+    val hasError = tools.any { it.status == "error" }
+    val accent = when {
+        hasError -> AccentRed
+        running -> AccentAmber
+        else -> AccentGreen
+    }
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(toolIcon(first.name), contentDescription = null, tint = accent, modifier = Modifier.size(22.dp))
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = toolTitle(first.name) + " ×" + tools.size,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    val total = tools.sumOf { toolDurationMs(it) ?: 0L }
+                    Text(
+                        text = toolSummary(first) + (if (total > 0) " · " + formatDuration(total) else ""),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = accent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Закрыть", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            tools.forEachIndexed { index, tool ->
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, if (tool.status == "error") AccentRed.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "${index + 1}/${tools.size} · " + toolStatusLabel(tool.status).uppercase(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = toolStatusColor(tool.status),
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            toolDurationMs(tool)?.takeIf { it > 0 }?.let {
+                                Text(formatDuration(it), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        ToolInlineBody(tool, onLink)
+                    }
+                }
+            }
+            if (running && onInterrupt != null) {
+                Surface(
+                    onClick = onInterrupt,
+                    shape = RoundedCornerShape(6.dp),
+                    color = AccentRed.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, AccentRed.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(Icons.Rounded.Stop, contentDescription = null, tint = AccentRed, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(7.dp))
+                        Text("ПРЕРВАТЬ ВЫПОЛНЕНИЕ", style = MaterialTheme.typography.labelSmall, color = AccentRed, fontWeight = FontWeight.Bold)
                     }
                 }
             }

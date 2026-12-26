@@ -90,6 +90,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import pro.opencode.mobile.AppViewModel
 import pro.opencode.mobile.ConnState
+import pro.opencode.mobile.PairRedeem
 import pro.opencode.mobile.data.ServerProfile
 import pro.opencode.mobile.net.parsePairQr
 import pro.opencode.mobile.net.scanLocalServers
@@ -113,6 +114,9 @@ fun SettingsScreen(vm: AppViewModel) {
     }
     LaunchedEffect(vm.connection) {
         if (vm.connection == ConnState.ONLINE) vm.refreshPing()
+    }
+    LaunchedEffect(Unit) {
+        vm.updater.checkIfNeeded()
     }
 
     LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
@@ -688,6 +692,12 @@ fun SettingsScreen(vm: AppViewModel) {
             }
         }
 
+        item(key = "updates") {
+            Column(modifier = Modifier.padding(horizontal = 12.dp).padding(top = 14.dp)) {
+                AppUpdateSection(vm)
+            }
+        }
+
         item(key = "about") {
             Column(modifier = Modifier.padding(horizontal = 12.dp).padding(top = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SectionLabel("О приложении")
@@ -851,23 +861,29 @@ private fun ProfileEditorDialog(vm: AppViewModel, request: ProfileDialogRequest,
             return
         }
         val base = data.baseUrl
+        val candidates = data.baseUrls.ifEmpty { listOfNotNull(base) }
+        if (base == null || candidates.isEmpty()) {
+            error = "В QR локальный адрес компьютера (127.0.0.1). Укажите адрес сервера в поле выше и отсканируйте QR ещё раз."
+            return
+        }
         url = base
         error = null
         loading = true
         scope.launch {
             val tokenRes = when {
-                !data.code.isNullOrBlank() -> vm.redeemPairToken(base, data.code)
-                !data.password.isNullOrBlank() -> Result.success(data.password)
+                !data.code.isNullOrBlank() -> vm.redeemPairToken(candidates, data.code)
+                !data.password.isNullOrBlank() -> Result.success(PairRedeem(data.password, base))
                 else -> Result.failure(Exception("В QR нет кода подключения"))
             }
-            val token = tokenRes.getOrNull()
-            if (token == null) {
+            val redeemed = tokenRes.getOrNull()
+            if (redeemed == null) {
                 loading = false
                 error = tokenRes.exceptionOrNull()?.message ?: "Не удалось подключиться по QR"
                 return@launch
             }
-            password = token
-            val res = vm.saveProfile(request.id, name, base, token, activateOnSave)
+            password = redeemed.token
+            val saveUrls = if (!data.code.isNullOrBlank()) listOf(redeemed.baseUrl) else candidates
+            val res = vm.saveProfile(request.id, name, saveUrls, redeemed.token, activateOnSave)
             loading = false
             res.onSuccess { onDismiss() }.onFailure { error = it.message ?: "Не удалось подключиться по QR" }
         }
@@ -940,7 +956,7 @@ private fun ProfileEditorDialog(vm: AppViewModel, request: ProfileDialogRequest,
                 }
                 if (scanDone) {
                     if (found.isEmpty()) {
-                        Text("Хосты с портом 28894 в локальной сети не найдены", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Серверы OpenCode в локальной сети не найдены", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     } else {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             found.forEach { s ->

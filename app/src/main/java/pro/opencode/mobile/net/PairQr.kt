@@ -17,6 +17,8 @@ data class PairQrData(
     val code: String?,
     val password: String? = null,
     val loopbackOnly: Boolean = false,
+    /** Every usable server origin from the QR, in preference order (local first, tunnel after). */
+    val baseUrls: List<String> = listOfNotNull(baseUrl),
 )
 
 private val codeRegex = Regex("^[A-Za-z0-9_\\-]{8,128}$")
@@ -62,10 +64,22 @@ fun parsePairQr(raw: String, fallbackUrl: String = ""): PairQrData? {
         val password = listOf("password", "token", "secret")
             .firstNotNullOfOrNull { k -> obj.optString(k).takeIf { it.isNotBlank() } }
         if (code == null && password == null) return null
-        // A single explicit url wins; a `urls` list only supplies the address when there is no
-        // fallback (typed/scanned local address) and no explicit url.
-        val origin = url ?: if (fallback == null) bestPairOrigin(urls) ?: "" else ""
-        return resolveTarget(normalizeServerUrl(origin), code, password, fallback)
+        // A single explicit url wins; otherwise pick from `urls` (the remote HTTPS tunnel when
+        // present). The typed/remembered address is only used when the QR lists it too, or when
+        // the QR has no usable address of its own.
+        val explicit = normalizeServerUrl(url.orEmpty())
+        val stated = urls.map { normalizeServerUrl(it) }.filter { it.isNotBlank() }
+        val origin = url ?: bestPairOrigin(urls, fallback) ?: ""
+        val data = resolveTarget(normalizeServerUrl(origin), code, password, fallback) ?: return null
+        // Every non-loopback origin from the QR stays available for failover: the phone tries a
+        // reachable local address first and falls back to the tunnel when it is not there.
+        val nonLoopback = (if (explicit.isNotBlank()) listOf(explicit) else stated)
+            .filter { candidate -> !isLoopbackHost(runCatching { URI(candidate).host }.getOrNull()) }
+        val candidates = ArrayList<String>()
+        candidates.addAll(nonLoopback)
+        if (fallback != null && (fallback in nonLoopback || nonLoopback.isEmpty())) candidates.add(fallback)
+        if (candidates.isEmpty()) data.baseUrl?.let { candidates.add(it) }
+        return data.copy(baseUrls = candidates.distinct())
     }
 
     // opencode://pair?... or any custom scheme with query
@@ -114,19 +128,20 @@ fun parsePairQr(raw: String, fallbackUrl: String = ""): PairQrData? {
 }
 
 /**
- * Picks the most likely reachable address from a pairing `urls` list. Prefers non-loopback
- * origins and, among them, an `https://` address (the OpenTunnel remote URL works from any
- * network); falls back to the first candidate otherwise.
+ * Picks the most likely reachable address from a pairing `urls` list. Prefers `https://` (the
+ * OpenTunnel remote URL works from any network) among non-loopback origins; when [fallback] is
+ * one of those listed origins it is used instead so an explicitly chosen LAN address stays fast.
+ * A fallback that is not listed in the QR (stale profile or a bogus scan hit) never overrides it.
  */
-private fun bestPairOrigin(urls: List<String>): String? {
+private fun bestPairOrigin(urls: List<String>, fallback: String?): String? {
     val normalized = urls.map { normalizeServerUrl(it) }.filter { it.isNotBlank() }
     if (normalized.isEmpty()) return null
     val nonLoopback = normalized.filter { url ->
-        val host = runCatching { URI(url).host }.getOrNull()
-        !isLoopbackHost(host)
+        !isLoopbackHost(runCatching { URI(url).host }.getOrNull())
     }
-    val pool = nonLoopback.ifEmpty { normalized }
-    return pool.firstOrNull { it.startsWith("https://", ignoreCase = true) } ?: pool.first()
+    if (nonLoopback.isEmpty()) return normalized.first()
+    if (fallback != null && fallback in nonLoopback) return fallback
+    return nonLoopback.firstOrNull { it.startsWith("https://", ignoreCase = true) } ?: nonLoopback.first()
 }
 
 private fun resolveTarget(origin: String, code: String?, password: String?, fallback: String?): PairQrData? {

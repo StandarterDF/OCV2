@@ -104,7 +104,8 @@ fun OnboardingScreen(vm: AppViewModel) {
             return
         }
         val base = data.baseUrl
-        if (base == null) {
+        val candidates = data.baseUrls.ifEmpty { listOfNotNull(base) }
+        if (base == null || candidates.isEmpty()) {
             error = "В QR нет адреса сервера. Укажите адрес в поле «Адрес сервера» и отсканируйте код ещё раз."
             return
         }
@@ -113,8 +114,8 @@ fun OnboardingScreen(vm: AppViewModel) {
         loading = true
         scope.launch {
             val result = when {
-                !data.code.isNullOrBlank() -> vm.pairWithCode(base, data.code)
-                !data.password.isNullOrBlank() -> vm.applyConnection(base, data.password)
+                !data.code.isNullOrBlank() -> vm.pairWithCode(candidates, data.code)
+                !data.password.isNullOrBlank() -> vm.applyConnection(candidates, data.password)
                 else -> Result.failure(Exception("В QR нет кода подключения"))
             }
             loading = false
@@ -213,7 +214,7 @@ fun OnboardingScreen(vm: AppViewModel) {
             } else if (scanDone) {
                 if (foundServers.isEmpty()) {
                     Text(
-                        "Активные хосты с портом 28894 не найдены. Проверьте, что телефон в той же Wi-Fi-сети и сервер запущен командой opencode serve.",
+                        "Серверы OpenCode в локальной сети не найдены. Проверьте, что телефон в той же Wi-Fi-сети и сервер запущен командой opencode serve.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(vertical = 2.dp),
@@ -234,7 +235,7 @@ fun OnboardingScreen(vm: AppViewModel) {
                                     Spacer(Modifier.width(10.dp))
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(s.url, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace), color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                                        Text("${s.host} · порт 28894 открыт · ${s.latencyMs} мс", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text("${s.host} · сервер OpenCode · ${s.latencyMs} мс", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                     Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
                                 }

@@ -3335,7 +3335,9 @@ class AssistantTurnRuntime {
                         }
                         toolsBySeg[idx] = tools
                         thoughtsBySeg[idx] = thoughts
-                        if (busy) {
+                        // Once a later segment (next step text, tool chain, image, skill) exists,
+                        // this chain is finished: only the very last chain of the turn can be busy.
+                        if (busy && idx == segments.lastIndex) {
                             busyBySeg[idx] = true
                             groupBusy = true
                         }
@@ -4013,9 +4015,26 @@ private fun TurnGroup(
                             modifier = Modifier.padding(start = 2.dp, top = 2.dp),
                         )
                     }
-                    stepParts.forEachIndexed { i, p ->
-                        when (p) {
-                            is ContentPart.Reasoning -> {
+                    val entries = remember(stepParts) { groupStepEntries(stepParts) }
+                    entries.forEach { entry ->
+                        val i = entry.index
+                        when (entry) {
+                            is StepEntry.EditRun -> {
+                                val stateKey = statePrefix + "tool:" + entry.tools.first().callId
+                                MergedToolCard(
+                                    tools = entry.tools,
+                                    onLink = onLink,
+                                    expanded = vm.isChatNodeExpanded(stateKey, false),
+                                    onToggleExpanded = { vm.toggleChatNodeExpanded(stateKey, false) },
+                                    onInterrupt = if (busy || vm.currentSessionId?.let { vm.isSessionActive(it) } == true) {
+                                        { vm.stopCurrent() }
+                                    } else null,
+                                )
+                            }
+                            is StepEntry.Single -> {
+                                val p = entry.part
+                                when (p) {
+                                    is ContentPart.Reasoning -> {
                                 val partKey = "${msg.id}:r:$i"
                                 val stateKey = statePrefix + "reasoning:" + partKey
                                 val tokenInfo = if (vm.reasoningMetric == "tokens") {
@@ -4055,6 +4074,8 @@ private fun TurnGroup(
                                 selectable = !p.streaming,
                                 streaming = p.streaming,
                             )
+                                }
+                            }
                         }
                     }
                 }

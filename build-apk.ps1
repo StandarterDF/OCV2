@@ -130,7 +130,7 @@ try {
 }
 if ($gradleExit -ne 0) { throw "Gradle завершился с кодом $gradleExit" }
 
-$version = '2.4.1'
+$version = '2.5.0'
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 

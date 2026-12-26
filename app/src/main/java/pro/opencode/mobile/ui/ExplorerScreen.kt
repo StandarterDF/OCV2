@@ -53,7 +53,11 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image as ImageIcon
 import androidx.compose.material.icons.rounded.InsertDriveFile
+import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Slideshow
+import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Web
 import androidx.compose.material3.CircularProgressIndicator
@@ -90,10 +94,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import pro.opencode.mobile.AppViewModel
+import pro.opencode.mobile.data.CsvTables
 import pro.opencode.mobile.data.ExplorerFiles
 import pro.opencode.mobile.data.ExplorerKind
 import pro.opencode.mobile.data.FsEntry
 import pro.opencode.mobile.data.FsFile
+import pro.opencode.mobile.util.openFileExternally
 import java.io.ByteArrayInputStream
 
 private const val MAX_TEXT_BYTES = 2 * 1024 * 1024
@@ -415,6 +421,10 @@ private fun ExplorerDirView(
                             kind == ExplorerKind.HTML -> Icons.Rounded.Web
                             kind == ExplorerKind.MARKDOWN -> Icons.Rounded.Description
                             kind == ExplorerKind.IMAGE -> Icons.Rounded.ImageIcon
+                            kind == ExplorerKind.PDF -> Icons.Rounded.PictureAsPdf
+                            kind == ExplorerKind.DOCX || kind == ExplorerKind.ODT || kind == ExplorerKind.RTF -> Icons.Rounded.Description
+                            kind == ExplorerKind.XLSX || kind == ExplorerKind.ODS || kind == ExplorerKind.CSV -> Icons.Rounded.TableChart
+                            kind == ExplorerKind.PPTX -> Icons.Rounded.Slideshow
                             kind == ExplorerKind.BINARY -> Icons.Rounded.InsertDriveFile
                             else -> Icons.Rounded.Code
                         },
@@ -424,6 +434,10 @@ private fun ExplorerDirView(
                             kind == ExplorerKind.HTML -> AccentBlue
                             kind == ExplorerKind.MARKDOWN -> AccentViolet
                             kind == ExplorerKind.IMAGE -> AccentGreen
+                            kind == ExplorerKind.PDF -> AccentRed
+                            kind == ExplorerKind.DOCX || kind == ExplorerKind.ODT || kind == ExplorerKind.RTF -> AccentBlue
+                            kind == ExplorerKind.XLSX || kind == ExplorerKind.ODS || kind == ExplorerKind.CSV -> AccentGreen
+                            kind == ExplorerKind.PPTX -> AccentAmber
                             else -> MaterialTheme.colorScheme.onSurfaceVariant
                         },
                         modifier = Modifier.size(19.dp),
@@ -465,13 +479,14 @@ private fun ExplorerFileView(
     var file by remember(relPath) { mutableStateOf<FsFile?>(null) }
     var error by remember(relPath) { mutableStateOf<String?>(null) }
     var tick by remember(relPath) { mutableIntStateOf(0) }
-    val canPreview = kind == ExplorerKind.HTML || kind == ExplorerKind.MARKDOWN
+    val canPreview = kind == ExplorerKind.HTML || kind == ExplorerKind.MARKDOWN || kind == ExplorerKind.CSV
     var mode by remember(relPath) { mutableStateOf(if (canPreview) "preview" else "code") }
     val scope = rememberCoroutineScope()
     var editing by remember(relPath) { mutableStateOf(false) }
     var editText by remember(relPath) { mutableStateOf("") }
     var saving by remember(relPath) { mutableStateOf(false) }
     var downloading by remember(relPath) { mutableStateOf(false) }
+    var opening by remember(relPath) { mutableStateOf(false) }
 
     val saveDocument = rememberLauncherForActivityResult(
         remember(relPath) { ActivityResultContracts.CreateDocument(ExplorerFiles.mimeForPath(relPath)) },
@@ -500,6 +515,29 @@ private fun ExplorerFileView(
         if (!downloading) saveDocument.launch(ExplorerFiles.fileName(relPath))
     }
 
+    fun openExternally() {
+        if (opening) return
+        opening = true
+        scope.launch {
+            try {
+                val loaded = file
+                val data = loaded?.bytes ?: withContext(Dispatchers.IO) {
+                    vm.api.fsRead(rootDir.ifBlank { null }, relPath).bytes
+                }
+                val guessed = ExplorerFiles.mimeForPath(relPath)
+                val mime = if (guessed == "application/octet-stream") loaded?.contentType?.ifBlank { guessed } ?: guessed else guessed
+                val ok = withContext(Dispatchers.IO) {
+                    openFileExternally(context, data, ExplorerFiles.fileName(relPath), mime)
+                }
+                if (!ok) vm.notice = "Нет приложения для открытия этого файла"
+            } catch (e: Exception) {
+                vm.notice = e.message ?: "Не удалось открыть файл"
+            } finally {
+                opening = false
+            }
+        }
+    }
+
     fun saveFile() {
         if (saving) return
         saving = true
@@ -518,8 +556,8 @@ private fun ExplorerFileView(
     LaunchedEffect(relPath, tick) {
         file = null
         error = null
-        // Binary files (APK, archives, executables) are not loaded for preview:
-        // fetch them on demand when the user taps "Скачать".
+        // Truly binary files (APK, archives, executables) are not loaded for preview:
+        // fetch them on demand when the user taps "Скачать" or "Открыть в приложении".
         if (kind == ExplorerKind.BINARY) return@LaunchedEffect
         runCatching { withContext(Dispatchers.IO) { vm.api.fsRead(rootDir.ifBlank { null }, relPath) } }
             .onSuccess { file = it }
@@ -527,11 +565,12 @@ private fun ExplorerFileView(
     }
 
     val f = file
+    val isTextish = ExplorerFiles.isTextual(kind) || kind == ExplorerKind.CSV
     val text = remember(f, kind) {
-        if (f == null || !ExplorerFiles.isTextual(kind) || !ExplorerFiles.isProbablyText(f.bytes)) ""
+        if (f == null || !isTextish || !ExplorerFiles.isProbablyText(f.bytes)) ""
         else {
             val slice = if (f.bytes.size > MAX_TEXT_BYTES) f.bytes.copyOfRange(0, TRUNCATED_BYTES) else f.bytes
-            String(slice, Charsets.UTF_8)
+            if (kind == ExplorerKind.CSV) CsvTables.decode(slice) else String(slice, Charsets.UTF_8)
         }
     }
 
@@ -559,6 +598,15 @@ private fun ExplorerFileView(
             }
         }
         if (!editing) {
+            if (!ExplorerFiles.isTextual(kind)) {
+                IconButton(onClick = { openExternally() }, enabled = !opening && error == null) {
+                    if (opening) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = AccentAmber)
+                    } else {
+                        Icon(Icons.Rounded.OpenInNew, contentDescription = "Открыть в другом приложении", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
             IconButton(onClick = { downloadFile() }, enabled = !downloading && error == null) {
                 if (downloading) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = AccentAmber)
@@ -605,28 +653,57 @@ private fun ExplorerFileView(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(14.dp))
-            Surface(
-                onClick = { downloadFile() },
-                enabled = !downloading,
-                shape = RoundedCornerShape(6.dp),
-                color = MaterialTheme.colorScheme.primary,
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                Surface(
+                    onClick = { openExternally() },
+                    enabled = !opening,
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 ) {
-                    if (downloading) {
-                        CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
-                    } else {
-                        Icon(Icons.Rounded.Download, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(17.dp))
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (opening) {
+                            CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = AccentAmber)
+                        } else {
+                            Icon(Icons.Rounded.OpenInNew, contentDescription = null, tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(17.dp))
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (opening) "Открываем…" else "Открыть",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontWeight = FontWeight.Bold,
+                        )
                     }
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        if (downloading) "Скачиваем…" else "Скачать",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onPrimary,
-                        fontWeight = FontWeight.Bold,
-                    )
+                }
+                Surface(
+                    onClick = { downloadFile() },
+                    enabled = !downloading,
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (downloading) {
+                            CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                        } else {
+                            Icon(Icons.Rounded.Download, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(17.dp))
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (downloading) "Скачиваем…" else "Скачать",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
                 }
             }
         }
@@ -654,13 +731,14 @@ private fun ExplorerFileView(
             if (editing) return@Column
             if (canPreview) {
                 SegmentedControl(
-                    options = listOf("preview" to "Просмотр", "code" to "Код"),
+                    options = if (kind == ExplorerKind.CSV) listOf("preview" to "Таблица", "code" to "Код")
+                    else listOf("preview" to "Просмотр", "code" to "Код"),
                     selected = mode,
                     onSelect = { mode = it },
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 )
             }
-            val truncated = ExplorerFiles.isTextual(kind) && f.bytes.size > MAX_TEXT_BYTES
+            val truncated = isTextish && f.bytes.size > MAX_TEXT_BYTES && (ExplorerFiles.isTextual(kind) || mode == "code")
             if (truncated) {
                 Text(
                     text = "Файл большой (${f.bytes.size / 1024} КБ) — показаны первые ${TRUNCATED_BYTES / 1024} КБ",
@@ -671,6 +749,7 @@ private fun ExplorerFileView(
             }
             when {
                 kind == ExplorerKind.IMAGE -> ExplorerImageView(f, relPath)
+                kind == ExplorerKind.PDF -> PdfPreview(f.bytes)
                 kind == ExplorerKind.HTML && mode == "preview" -> ExplorerHtmlPreview(vm, rootDir, relPath)
                 kind == ExplorerKind.MARKDOWN && mode == "preview" -> ExplorerMarkdownPreview(
                     vm = vm,
@@ -679,7 +758,21 @@ private fun ExplorerFileView(
                     text = text,
                     onOpenRel = onOpenRel,
                 )
+                kind == ExplorerKind.CSV && mode == "preview" -> ExplorerDocumentPreview(
+                    relPath = relPath,
+                    kind = kind,
+                    bytes = f.bytes,
+                    onOpenUrl = { url -> if (url.startsWith("http://", true) || url.startsWith("https://", true)) vm.browserUrl = url },
+                )
+                kind == ExplorerKind.DOCX || kind == ExplorerKind.ODT || kind == ExplorerKind.RTF ||
+                    kind == ExplorerKind.XLSX || kind == ExplorerKind.ODS || kind == ExplorerKind.PPTX -> ExplorerDocumentPreview(
+                    relPath = relPath,
+                    kind = kind,
+                    bytes = f.bytes,
+                    onOpenUrl = { url -> if (url.startsWith("http://", true) || url.startsWith("https://", true)) vm.browserUrl = url },
+                )
                 ExplorerFiles.isTextual(kind) && ExplorerFiles.isProbablyText(f.bytes) -> ExplorerCodeView(text)
+                kind == ExplorerKind.CSV -> ExplorerCodeView(text)
                 else -> Column(
                     modifier = Modifier.fillMaxSize().padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,

@@ -69,8 +69,12 @@ import pro.opencode.mobile.data.sessionTreeRoot
 import pro.opencode.mobile.data.autoFormAnswer
 import pro.opencode.mobile.data.currentDeviceIpv4
 import pro.opencode.mobile.data.gatewayCandidates
+import pro.opencode.mobile.data.ipv4HostOfUrl
+import pro.opencode.mobile.data.isPrivateIpv4
 import pro.opencode.mobile.data.normalizeGatewayUrl
+import pro.opencode.mobile.data.parseIpv4
 import pro.opencode.mobile.data.primaryGateways
+import pro.opencode.mobile.data.subnet24
 import pro.opencode.mobile.data.unreadOverviewSessions
 import pro.opencode.mobile.data.agentsToJson
 import pro.opencode.mobile.data.overviewPreviewFromRaw
@@ -109,6 +113,9 @@ import pro.opencode.mobile.net.ApiException
 import pro.opencode.mobile.net.PluginHubClient
 import pro.opencode.mobile.net.normalizeServerUrl
 import java.io.IOException
+
+/** Pairing code redeemed on a working gateway of the server. */
+data class PairRedeem(val token: String, val baseUrl: String)
 
 private data class CacheSnapshot(
     val sessions: List<SessionInfo>?,
@@ -179,6 +186,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val relay = pro.opencode.mobile.net.LocalRelay(api)
     val pluginStore = pro.opencode.mobile.data.PluginStore(app)
     val pluginHub = PluginHubClient()
+    val updater = pro.opencode.mobile.util.AppUpdater(app)
     val appContext: Application get() = getApplication()
 
     /** Single-threaded dispatcher for cache writes: keeps their order and offloads disk/JSON work from the UI thread. */
@@ -1535,22 +1543,64 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         refreshAll()
     }
 
-    /** Test and, on success, persist the new connection settings as a server profile. */
-    suspend fun applyConnection(url: String, pw: String): Result<ServerInfo> {
-        val normalized = normalizeServerUrl(url)
-        val result = testConnection(normalized, pw)
-        result.onSuccess { info ->
-            val host = profileHost(normalized)
+    private fun candidateTimeoutSec(url: String): Long = if (LocalSites.isRemoteServer(url)) 10L else 2L
+
+    /**
+     * Orders pairing/connection candidates for the current network: local addresses in the
+     * phone's /24 subnet first, then the remote HTTPS tunnel, then any other origin.
+     */
+    private fun pairCandidates(urls: List<String>): List<String> {
+        val normalized = urls.map { normalizeServerUrl(it) }
+            .filter { it.startsWith("http://", true) || it.startsWith("https://", true) }
+            .distinct()
+        if (normalized.size <= 1) return normalized
+        val deviceSubnet = currentDeviceIpv4(getApplication())?.let { subnet24(it) }
+        val local = ArrayList<String>()
+        val tunnel = ArrayList<String>()
+        val other = ArrayList<String>()
+        for (candidate in normalized) {
+            val host = LocalSites.hostOf(candidate)
+            val ip = ipv4HostOfUrl(candidate)
+            when {
+                ip != null && parseIpv4(ip)?.get(0) == 127 -> Unit
+                ip != null && deviceSubnet != null && subnet24(ip) == deviceSubnet -> local.add(candidate)
+                ip != null && isPrivateIpv4(ip) -> other.add(candidate)
+                LocalSites.isLocalHost(host) -> other.add(candidate)
+                candidate.startsWith("https://", true) -> tunnel.add(candidate)
+                else -> other.add(candidate)
+            }
+        }
+        val out = (local + tunnel + other).distinct()
+        return out.ifEmpty { normalized }
+    }
+
+    /** Test candidates (local first, then tunnel) and persist the first reachable one. */
+    suspend fun applyConnection(urls: List<String>, pw: String): Result<ServerInfo> {
+        val candidates = pairCandidates(urls)
+        if (candidates.isEmpty()) return Result.failure(ApiException(0, "Некорректный адрес сервера"))
+        var lastError: Throwable? = null
+        for (candidate in candidates) {
+            val res = testConnection(candidate, pw, timeoutSec = candidateTimeoutSec(candidate))
+            val info = res.getOrNull()
+            if (info == null) {
+                lastError = res.exceptionOrNull()
+                continue
+            }
+            val host = profileHost(candidate)
             // Existing flow (onboarding/pairing): update the matching profile or add one.
-            val existing = serverProfiles.firstOrNull { it.url == normalized }
+            val existing = serverProfiles.firstOrNull { it.url == candidate }
             val prof = existing?.copy(password = pw, name = existing.name.ifBlank { host })
-                ?: ServerProfile(newProfileId(), host, normalized, pw)
+                ?: ServerProfile(newProfileId(), host, candidate, pw)
             serverProfiles = if (existing != null) serverProfiles.map { if (it.id == prof.id) prof else it } else serverProfiles + prof
             settings.serverProfiles = serverProfiles
             activateProfile(prof, info)
+            return Result.success(info)
         }
-        return result
+        return Result.failure(lastError ?: ApiException(0, "Сервер недоступен"))
     }
+
+    /** Test and, on success, persist the new connection settings as a server profile. */
+    suspend fun applyConnection(url: String, pw: String): Result<ServerInfo> = applyConnection(listOf(url), pw)
 
     /**
      * Explicit profile editor: validates the server and saves/updates a named profile.
@@ -1562,43 +1612,89 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         url: String,
         password: String,
         activate: Boolean,
+    ): Result<ServerProfile> = saveProfile(profileId, name, listOf(url), password, activate)
+
+    suspend fun saveProfile(
+        profileId: String?,
+        name: String,
+        urls: List<String>,
+        password: String,
+        activate: Boolean,
     ): Result<ServerProfile> {
-        val normalized = normalizeServerUrl(url)
-        val info = testConnection(normalized, password).getOrElse { return Result.failure(it) }
-        val host = profileHost(normalized)
-        val cleanName = name.trim().ifBlank { host }.ifBlank { "Сервер" }
-        val existing = profileId?.let { id -> serverProfiles.firstOrNull { it.id == id } }
-        val prof = if (existing != null) {
-            existing.copy(name = cleanName, url = normalized, password = password)
-        } else {
-            ServerProfile(newProfileId(), cleanName, normalized, password)
+        val candidates = pairCandidates(urls)
+        if (candidates.isEmpty()) return Result.failure(ApiException(0, "Некорректный адрес сервера"))
+        var lastError: Throwable? = null
+        for (candidate in candidates) {
+            val res = testConnection(candidate, password, timeoutSec = candidateTimeoutSec(candidate))
+            val info = res.getOrNull()
+            if (info == null) {
+                lastError = res.exceptionOrNull()
+                continue
+            }
+            val host = profileHost(candidate)
+            val cleanName = name.trim().ifBlank { host }.ifBlank { "Сервер" }
+            val existing = profileId?.let { id -> serverProfiles.firstOrNull { it.id == id } }
+            val prof = if (existing != null) {
+                existing.copy(name = cleanName, url = candidate, password = password)
+            } else {
+                ServerProfile(newProfileId(), cleanName, candidate, password)
+            }
+            serverProfiles = if (existing != null) serverProfiles.map { if (it.id == prof.id) prof else it } else serverProfiles + prof
+            settings.serverProfiles = serverProfiles
+            if (activate || activeProfileId == prof.id || !configured) {
+                activateProfile(prof, info)
+            } else if (activeProfileId.isBlank() && settings.serverUrl == candidate) {
+                activeProfileId = prof.id
+                settings.activeProfileId = prof.id
+            }
+            return Result.success(prof)
         }
-        serverProfiles = if (existing != null) serverProfiles.map { if (it.id == prof.id) prof else it } else serverProfiles + prof
-        settings.serverProfiles = serverProfiles
-        if (activate || activeProfileId == prof.id || !configured) {
-            activateProfile(prof, info)
-        } else if (activeProfileId.isBlank() && settings.serverUrl == normalized) {
-            activeProfileId = prof.id
-            settings.activeProfileId = prof.id
+        return Result.failure(lastError ?: ApiException(0, "Сервер недоступен"))
+    }
+
+    /** Redeem a pairing code trying each candidate address until one answers. */
+    private suspend fun redeemPairCode(candidates: List<String>, code: String): Result<PairRedeem> {
+        var lastError: Throwable? = null
+        for (candidate in candidates) {
+            val timeout = candidateTimeoutSec(candidate)
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    ApiClient({ candidate }, { "" }, connectTimeoutSec = timeout, readTimeoutSec = timeout + 5)
+                        .redeemPairing(code)
+                }
+            }
+            val token = res.getOrNull()
+            if (token == null) {
+                lastError = res.exceptionOrNull()
+                continue
+            }
+            // The single-use code is redeemed; the token is valid on every address of this
+            // server, so pick a gateway that actually connects (local first, then tunnel).
+            val ordered = listOf(candidate) + candidates.filter { it != candidate }
+            var probeError: Throwable? = null
+            for (gateway in ordered) {
+                val probe = testConnection(gateway, token, timeoutSec = candidateTimeoutSec(gateway))
+                if (probe.isSuccess) return Result.success(PairRedeem(token, gateway))
+                probeError = probe.exceptionOrNull()
+            }
+            return Result.failure(probeError ?: ApiException(0, "Сервер недоступен"))
         }
-        return Result.success(prof)
+        return Result.failure(lastError ?: ApiException(0, "Сервер недоступен"))
     }
 
     /** Redeem a pairing code into a password without switching the current connection yet. */
-    suspend fun redeemPairToken(url: String, code: String): Result<String> {
-        val normalized = normalizeServerUrl(url)
-        return withContext(Dispatchers.IO) {
-            runCatching { ApiClient({ normalized }, { "" }).redeemPairing(code) }
-        }
+    suspend fun redeemPairToken(urls: List<String>, code: String): Result<PairRedeem> =
+        redeemPairCode(pairCandidates(urls), code)
+
+    /** Redeem a pairing code and connect through the first reachable gateway (LAN then tunnel). */
+    suspend fun pairWithCode(urls: List<String>, code: String): Result<ServerInfo> {
+        val candidates = pairCandidates(urls)
+        if (candidates.isEmpty()) return Result.failure(ApiException(0, "Некорректный адрес сервера"))
+        val redeemed = redeemPairCode(candidates, code).getOrElse { return Result.failure(it) }
+        return applyConnection(redeemed.baseUrl, redeemed.token)
     }
 
-    /** Redeem a pairing code on the given server and use the returned token as the password. */
-    suspend fun pairWithCode(url: String, code: String): Result<ServerInfo> {
-        val normalized = normalizeServerUrl(url)
-        val token = redeemPairToken(normalized, code)
-            .getOrElse { return Result.failure(it) }
-        return applyConnection(normalized, token)
-    }
+    suspend fun pairWithCode(url: String, code: String): Result<ServerInfo> = pairWithCode(listOf(url), code)
 
     fun disconnectServer() {
         clearTerminalSessions()
@@ -4014,6 +4110,38 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return out
     }
 
+    /** Closes text/reasoning/tool streaming markers of every assistant step except [activeMsgId]. */
+    private fun finalizeStepsBefore(activeMsgId: String) {
+        val now = System.currentTimeMillis()
+        var changed = false
+        val copy = messages.toMutableList()
+        for (i in copy.indices) {
+            val m = copy[i]
+            if (m.type != "assistant" || m.id == activeMsgId || !hasPendingStreaming(m)) continue
+            val completed = m.completedAt ?: now
+            copy[i] = m.copy(
+                streaming = false,
+                completedAt = completed,
+                durationMs = if (m.created > 0) (completed - m.created).coerceAtLeast(0) else m.durationMs,
+                content = m.content.map { p ->
+                    when (p) {
+                        is ContentPart.Text -> if (p.streaming) p.copy(streaming = false) else p
+                        is ContentPart.Reasoning -> if (p.streaming) p.copy(streaming = false) else p
+                        is ContentPart.Tool -> if (p.status == "streaming" || p.status == "running") {
+                            p.copy(status = "completed", completed = p.completed ?: completed)
+                        } else {
+                            p
+                        }
+                        else -> p
+                    }
+                },
+            )
+            resetStreamState(m.id)
+            changed = true
+        }
+        if (changed) messages = copy
+    }
+
     /** Clears streaming flags/part markers when the session is no longer running. */
     private fun finalizeStreamingMessages(list: List<UiMessage>): List<UiMessage> {
         var changed = false
@@ -5864,8 +5992,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (sid !in activeSessions) activeSessions = activeSessions + sid
                 onExecutionStarted(sid)
                 if (sid == currentSessionId) {
+                    val msgId = data.optString("assistantMessageID")
+                    // A new step starts only after all previous tools finished: close any stale
+                    // streaming/running markers left by missed or dropped SSE completion events.
+                    finalizeStepsBefore(msgId)
                     ensureAssistant(
-                        msgId = data.optString("assistantMessageID"),
+                        msgId = msgId,
                         agent = data.optString("agent").takeIf { it.isNotBlank() },
                         model = ModelRef.parse(data.optJSONObject("model")),
                         started = data.optLong("started", System.currentTimeMillis()),
@@ -5892,6 +6024,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         finish = finish ?: m.finish,
                         completedAt = completed,
                         durationMs = if (m.created > 0) (completed - m.created).coerceAtLeast(0) else m.durationMs,
+                        content = m.content.map { p ->
+                            when (p) {
+                                is ContentPart.Text -> if (p.streaming) p.copy(streaming = false) else p
+                                is ContentPart.Reasoning -> if (p.streaming) p.copy(streaming = false) else p
+                                else -> p
+                            }
+                        },
                     )
                 }
             }

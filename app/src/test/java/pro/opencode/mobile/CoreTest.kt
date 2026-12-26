@@ -978,13 +978,38 @@ class CoreTest {
         assertEquals("PAIRCODE4", remoteJson.code)
         assertFalse(remoteJson.loopbackOnly)
 
-        // Local QR with several URLs: a typed/scanned LAN fallback still wins for speed.
+        // Local QR with several URLs: a typed/scanned LAN fallback listed in the QR still wins
+        // for speed.
         val localJson = parsePairQr(
             """{"code":"PAIRCODE5","urls":["http://192.168.1.10:28894","https://tunnel.example.com"]}""",
             "http://192.168.1.10:28894",
         )
         assertEquals("http://192.168.1.10:28894", localJson!!.baseUrl)
         assertEquals("PAIRCODE5", localJson.code)
+
+        // A fallback not listed in the QR (a stale profile or a false-positive LAN scan hit)
+        // must not shadow the QR's own remote URL.
+        val bogusFallback = parsePairQr(
+            """{"code":"PAIRCODE5","urls":["http://192.168.1.10:28894","https://tunnel.example.com"]}""",
+            "http://192.168.1.11:28894",
+        )
+        assertEquals("https://tunnel.example.com", bogusFallback!!.baseUrl)
+        assertEquals(
+            listOf(
+                "http://192.168.1.10:28894",
+                "https://tunnel.example.com",
+            ),
+            bogusFallback.baseUrls,
+        )
+
+        // Remote-only QR scanned while the address field holds a LAN address: use the tunnel.
+        val remoteFallback = parsePairQr(
+            """{"code":"PAIRCODE9","urls":["https://tunnel.example.com"]}""",
+            "http://192.168.1.10:28894",
+        )
+        assertEquals("https://tunnel.example.com", remoteFallback!!.baseUrl)
+        assertEquals("PAIRCODE9", remoteFallback.code)
+        assertEquals(listOf("https://tunnel.example.com"), remoteFallback.baseUrls)
 
         // Without a fallback, prefer public HTTPS over unreachable LAN/Tailscale candidates.
         val localNoFallback = parsePairQr(
@@ -2040,5 +2065,44 @@ class CoreTest {
             listOf("https://tunnel.example.com"),
             primaryGateways("http://192.168.1.10:28894", withPublicIp, "10.123.45.67"),
         )
+    }
+
+    @Test
+    fun consecutiveEditsOfSameFileFoldIntoOneStepEntry() {
+        fun edit(id: String, path: String) = ContentPart.Tool(
+            callId = id,
+            name = "edit",
+            status = "completed",
+            input = JSONObject().put("path", path),
+        )
+        fun single(part: ContentPart, index: Int) = pro.opencode.mobile.ui.StepEntry.Single(index, part)
+
+        val sameFile = listOf(
+            edit("1", "app/Main.kt"),
+            edit("2", "app\\Main.kt"),
+            ContentPart.Tool("3", "write", "completed", JSONObject().put("filePath", "app/Main.kt")),
+            edit("4", "app/Other.kt"),
+        )
+        val entries = pro.opencode.mobile.ui.groupStepEntries(sameFile)
+        assertEquals(2, entries.size)
+        val run = entries[0] as pro.opencode.mobile.ui.StepEntry.EditRun
+        assertEquals(listOf("1", "2", "3"), run.tools.map { it.callId })
+        assertEquals(0, run.index)
+        val lone = entries[1] as pro.opencode.mobile.ui.StepEntry.Single
+        assertEquals("4", (lone.part as ContentPart.Tool).callId)
+        assertEquals(3, lone.index)
+
+        // A thought between two edits breaks the run; tools without a path never merge.
+        val split = listOf(
+            edit("a", "x.kt"),
+            ContentPart.Reasoning("думаю"),
+            edit("b", "x.kt"),
+            ContentPart.Tool("c", "edit", "completed", JSONObject()),
+        )
+        val splitEntries = pro.opencode.mobile.ui.groupStepEntries(split)
+        assertEquals(4, splitEntries.size)
+        assertEquals("a", (splitEntries[0] as pro.opencode.mobile.ui.StepEntry.Single).part.let { (it as ContentPart.Tool).callId })
+        assertEquals(single(ContentPart.Reasoning("думаю"), 1).index, splitEntries[1].index)
+        assertEquals("c", (splitEntries[3] as pro.opencode.mobile.ui.StepEntry.Single).part.let { (it as ContentPart.Tool).callId })
     }
 }

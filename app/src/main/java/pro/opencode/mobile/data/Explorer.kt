@@ -20,7 +20,10 @@ fun parseFsEntries(o: JSONObject): List<FsEntry> {
     }
 }
 
-enum class ExplorerKind { HTML, MARKDOWN, IMAGE, CODE, TEXT, BINARY }
+enum class ExplorerKind {
+    HTML, MARKDOWN, IMAGE, CODE, TEXT, BINARY,
+    PDF, DOCX, ODT, RTF, XLSX, ODS, PPTX, CSV,
+}
 
 /** Pure helpers for the project file explorer (unit-testable). */
 object ExplorerFiles {
@@ -28,7 +31,15 @@ object ExplorerFiles {
     private val HTML_EXTS = setOf("html", "htm", "xhtml")
     private val MD_EXTS = setOf("md", "markdown", "mdx")
     private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "ico")
-    private val TEXT_EXTS = setOf("txt", "log", "csv", "tsv", "rst")
+    private val TEXT_EXTS = setOf("txt", "log", "rst", "adoc", "tex", "org")
+    private val PDF_EXTS = setOf("pdf")
+    private val DOCX_EXTS = setOf("docx", "docm", "dotx", "dotm")
+    private val ODT_EXTS = setOf("odt", "ott")
+    private val RTF_EXTS = setOf("rtf")
+    private val XLSX_EXTS = setOf("xlsx", "xlsm", "xltx", "xltm")
+    private val ODS_EXTS = setOf("ods", "ots")
+    private val PPTX_EXTS = setOf("pptx", "pptm", "ppsx", "potx")
+    private val CSV_EXTS = setOf("csv", "tsv")
     private val CODE_EXTS = setOf(
         "kt", "kts", "java", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "rb", "go", "rs",
         "c", "h", "cpp", "hpp", "cc", "cs", "php", "swift", "dart", "lua", "sh", "bash", "zsh",
@@ -67,6 +78,14 @@ object ExplorerFiles {
             ext in HTML_EXTS -> ExplorerKind.HTML
             ext in MD_EXTS -> ExplorerKind.MARKDOWN
             ext in IMAGE_EXTS -> ExplorerKind.IMAGE
+            ext in PDF_EXTS -> ExplorerKind.PDF
+            ext in DOCX_EXTS -> ExplorerKind.DOCX
+            ext in ODT_EXTS -> ExplorerKind.ODT
+            ext in RTF_EXTS -> ExplorerKind.RTF
+            ext in XLSX_EXTS -> ExplorerKind.XLSX
+            ext in ODS_EXTS -> ExplorerKind.ODS
+            ext in PPTX_EXTS -> ExplorerKind.PPTX
+            ext in CSV_EXTS -> ExplorerKind.CSV
             ext in TEXT_EXTS -> ExplorerKind.TEXT
             ext in CODE_EXTS -> ExplorerKind.CODE
             else -> ExplorerKind.BINARY
@@ -87,10 +106,23 @@ object ExplorerFiles {
         "bmp" -> "image/bmp"
         "ico" -> "image/x-icon"
         "md", "markdown", "mdx" -> "text/markdown"
-        "txt", "log", "csv", "tsv" -> "text/plain"
+        "txt", "log", "rst" -> "text/plain"
+        "csv" -> "text/csv"
+        "tsv" -> "text/tab-separated-values"
         "apk" -> "application/vnd.android.package-archive"
         "zip" -> "application/zip"
         "pdf" -> "application/pdf"
+        "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        "docm" -> "application/vnd.ms-word.document.macroEnabled.12"
+        "dotx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.template"
+        "odt" -> "application/vnd.oasis.opendocument.text"
+        "rtf" -> "application/rtf"
+        "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        "xlsm" -> "application/vnd.ms-excel.sheet.macroEnabled.12"
+        "ods" -> "application/vnd.oasis.opendocument.spreadsheet"
+        "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        "pptm" -> "application/vnd.ms-powerpoint.presentation.macroEnabled.12"
+        "ppsx" -> "application/vnd.openxmlformats-officedocument.presentationml.slideshow"
         else -> "application/octet-stream"
     }
 

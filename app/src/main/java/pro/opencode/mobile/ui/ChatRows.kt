@@ -399,6 +399,65 @@ fun buildChatRows(messages: List<UiMessage>): List<ChatRow> {
     return rows
 }
 
+private val FILE_EDIT_TOOL_NAMES = setOf("edit", "write", "apply_patch", "patch")
+
+/** File-edit tools: consecutive calls on the same file are folded into one card. */
+fun isFileEditTool(part: ContentPart): Boolean {
+    val tool = part as? ContentPart.Tool ?: return false
+    return tool.name.lowercase() in FILE_EDIT_TOOL_NAMES
+}
+
+/** Target file of an edit/write tool; null when the call has no single path (or several files). */
+fun editToolPath(tool: ContentPart.Tool): String? {
+    val input = tool.input ?: return null
+    val path = input.optString("path").ifBlank { input.optString("filePath") }.trim()
+    if (path.isEmpty()) return null
+    return path.replace('\\', '/')
+}
+
+/** One entry inside a group step: a single part or a run of same-file edits. */
+sealed interface StepEntry {
+    val index: Int
+    data class Single(override val index: Int, val part: ContentPart) : StepEntry
+    data class EditRun(override val index: Int, val tools: List<ContentPart.Tool>) : StepEntry
+}
+
+/**
+ * Folds consecutive edit/write calls on the same file (within one step) into [StepEntry.EditRun].
+ * A lone edit stays a [StepEntry.Single] so it renders exactly as before.
+ */
+fun groupStepEntries(parts: List<ContentPart>): List<StepEntry> {
+    val out = ArrayList<StepEntry>()
+    var runPath: String? = null
+    var runStart = 0
+    val run = ArrayList<ContentPart.Tool>()
+    fun flush() {
+        if (run.isEmpty()) return
+        if (run.size == 1) out.add(StepEntry.Single(runStart, run[0]))
+        else out.add(StepEntry.EditRun(runStart, run.toList()))
+        run.clear()
+        runPath = null
+    }
+    parts.forEachIndexed { i, p ->
+        val tool = p as? ContentPart.Tool
+        val path = if (tool != null && isFileEditTool(tool)) editToolPath(tool) else null
+        if (path != null && path == runPath) {
+            run.add(tool!!)
+        } else {
+            flush()
+            if (path != null) {
+                runPath = path
+                runStart = i
+                run.add(tool!!)
+            } else {
+                out.add(StepEntry.Single(i, p))
+            }
+        }
+    }
+    flush()
+    return out
+}
+
 /** Short mono summary for a collapsed turn: "Tools 12 · Thoughts 7" (fits on one line). */
 fun turnGroupLabel(tools: Int, thoughts: Int): String = when {
     tools > 0 && thoughts > 0 -> "Tools $tools · Thoughts $thoughts"
