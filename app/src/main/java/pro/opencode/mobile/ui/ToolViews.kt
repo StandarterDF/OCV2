@@ -115,6 +115,7 @@ fun toolIcon(name: String): ImageVector = when (name.lowercase()) {
     else -> Icons.Rounded.Code
 }
 
+@Composable
 fun toolStatusColor(status: String): Color = when (status) {
     "completed" -> AccentGreen
     "error" -> AccentRed

@@ -10,6 +10,7 @@ import pro.opencode.mobile.data.isNewerVersion
 import pro.opencode.mobile.data.latestStableRelease
 import pro.opencode.mobile.data.normalizeVersion
 import pro.opencode.mobile.data.parseAppReleases
+import pro.opencode.mobile.data.parseSha256Sums
 
 class AppUpdatesTest {
 
@@ -76,7 +77,21 @@ class AppUpdatesTest {
         assertEquals("OCV2-2.5.0-release.apk", release.apkName)
         assertEquals(12345678L, release.apkSize)
         assertEquals("Проверка обновлений из GitHub Releases", release.notes)
+        assertEquals("https://example.com/SHA256SUMS.txt", release.sumsUrl)
         assertEquals(release, latestStableRelease(releases))
+    }
+
+    @Test
+    fun parsesSha256FromChecksumAsset() {
+        val hash = "a".repeat(64)
+        val sums = """
+            $hash *OCV2-2.5.0-release.apk
+            ${"b".repeat(64)}  OCV2-2.5.0-debug.apk
+        """.trimIndent()
+        assertEquals(hash, parseSha256Sums(sums, "OCV2-2.5.0-release.apk"))
+        assertEquals("b".repeat(64), parseSha256Sums(sums, "OCV2-2.5.0-debug.apk"))
+        assertNull(parseSha256Sums(sums, "OCV2-2.6.0-release.apk"))
+        assertNull(parseSha256Sums("not a checksum", "a.apk"))
     }
 
     @Test

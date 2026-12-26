@@ -3,6 +3,8 @@ package pro.opencode.mobile.util
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.Signature
 import android.os.Build
 import android.os.SystemClock
 import androidx.compose.runtime.getValue
@@ -21,6 +23,7 @@ import pro.opencode.mobile.data.compareVersions
 import pro.opencode.mobile.net.AppUpdateClient
 import pro.opencode.mobile.net.UpdateException
 import java.io.File
+import java.security.MessageDigest
 
 sealed interface UpdateCheckState {
     data object Idle : UpdateCheckState
@@ -136,6 +139,19 @@ class AppUpdater(context: Context, private val client: AppUpdateClient = AppUpda
                         }
                     }
                 }
+                val expected = release.sha256
+                if (expected.isNullOrBlank()) {
+                    downloaded.delete()
+                    throw UpdateException("В релизе нет SHA256SUMS.txt — обновление отклонено")
+                }
+                if (!sha256Hex(downloaded).equals(expected, ignoreCase = true)) {
+                    downloaded.delete()
+                    throw UpdateException("Контрольная сумма APK не совпала — обновление отклонено")
+                }
+                if (!isSignedByCurrentApp(appContext, downloaded)) {
+                    downloaded.delete()
+                    throw UpdateException("Подпись APK не совпадает с установленным приложением — обновление отклонено")
+                }
                 if (token == downloadToken) {
                     downloadState = UpdateDownloadState.Ready(release.version, downloaded)
                 }
@@ -188,6 +204,54 @@ class AppUpdater(context: Context, private val client: AppUpdateClient = AppUpda
         else -> "Не удалось $action: " + (e.message?.takeIf { it.isNotBlank() } ?: "неизвестная ошибка")
     }
 }
+
+private fun sha256Hex(file: File): String {
+    val md = MessageDigest.getInstance("SHA-256")
+    file.inputStream().use { input ->
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            if (n > 0) md.update(buf, 0, n)
+        }
+    }
+    return md.digest().joinToString("") { "%02x".format(it) }
+}
+
+private fun signatureDigest(sig: Signature): String {
+    val md = MessageDigest.getInstance("SHA-256")
+    return md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+}
+
+@Suppress("DEPRECATION")
+private fun signatureDigests(pm: PackageManager, packageName: String, archiveFile: File?): Set<String> {
+    val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        PackageManager.GET_SIGNING_CERTIFICATES
+    } else {
+        PackageManager.GET_SIGNATURES
+    }
+    val info = if (archiveFile == null) {
+        pm.getPackageInfo(packageName, flags)
+    } else {
+        pm.getPackageArchiveInfo(archiveFile.absolutePath, flags) ?: return emptySet()
+    }
+    val sigs: Array<Signature>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        info.signingInfo?.apkContentsSigners
+    } else {
+        info.signatures
+    }
+    return sigs.orEmpty().map { signatureDigest(it) }.toSet()
+}
+
+/** True when [apk] is a valid package for this app and signed with the same certificate(s). */
+internal fun isSignedByCurrentApp(context: Context, apk: File): Boolean = runCatching {
+    val pm = context.packageManager
+    val archive = pm.getPackageArchiveInfo(apk.absolutePath, 0) ?: return false
+    if (archive.packageName != context.packageName) return false
+    val own = signatureDigests(pm, context.packageName, null)
+    val candidate = signatureDigests(pm, context.packageName, apk)
+    own.isNotEmpty() && candidate.isNotEmpty() && own == candidate
+}.getOrDefault(false)
 
 fun canInstallPackages(context: Context): Boolean =
     Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()

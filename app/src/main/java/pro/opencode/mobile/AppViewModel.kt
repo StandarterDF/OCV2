@@ -106,8 +106,10 @@ import pro.opencode.mobile.data.skillsToJson
 import pro.opencode.mobile.data.toJson
 import pro.opencode.mobile.data.toolContentText
 import pro.opencode.mobile.data.visibleModels
+import pro.opencode.mobile.ui.AccentKeys
 import pro.opencode.mobile.ui.SubagentStats
 import pro.opencode.mobile.ui.countSubagentStats
+import pro.opencode.mobile.ui.normalizeAccentHex
 import pro.opencode.mobile.net.ApiClient
 import pro.opencode.mobile.net.ApiException
 import pro.opencode.mobile.net.PluginHubClient
@@ -947,6 +949,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var collapsedProjects by mutableStateOf(settings.collapsedProjects)
         private set
     var themeMode by mutableStateOf(settings.themeMode)
+        private set
+    var accentKey by mutableStateOf(settings.accentKey)
+        private set
+    var customAccent by mutableStateOf(settings.customAccent)
         private set
     var showReasoning by mutableStateOf(settings.showReasoning)
         private set
@@ -2589,7 +2595,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val json = withContext(Dispatchers.IO) { api.exportSession(sessionId) }
-                val f = java.io.File(appContext.cacheDir, "opencode-session-${sessionId.take(12)}.json")
+                val exportDir = java.io.File(appContext.cacheDir, "open").apply { mkdirs() }
+                val f = java.io.File(exportDir, "opencode-session-${sessionId.take(12)}.json")
                 withContext(Dispatchers.IO) { f.writeText(json) }
                 pro.opencode.mobile.util.shareCachedFile(appContext, f, "application/json", "Экспорт сессии")
             } catch (e: Exception) {
@@ -5541,6 +5548,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun changeThemeMode(mode: String) {
         themeMode = mode
         settings.themeMode = mode
+    }
+
+    fun changeAccentKey(key: String) {
+        val normalized = if (key in AccentKeys) key else "amber"
+        accentKey = normalized
+        settings.accentKey = normalized
+    }
+
+    fun changeCustomAccent(hex: String) {
+        val normalized = normalizeAccentHex(hex) ?: return
+        customAccent = normalized
+        settings.customAccent = normalized
     }
 
     fun changeShowReasoning(v: Boolean) {

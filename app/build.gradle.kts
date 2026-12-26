@@ -1,4 +1,5 @@
 ﻿import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -16,6 +17,29 @@ composeCompiler {
     enableStrongSkippingMode.set(true)
 }
 
+// Release signing comes from local.properties (ignored) or environment variables.
+// Never fall back to the debug key: it is public and everyone can sign an APK with it.
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+fun signingValue(name: String): String =
+    System.getenv(name)?.takeIf { it.isNotBlank() } ?: localProps.getProperty(name, "").trim()
+
+val releaseStorePath = signingValue("OCV2_RELEASE_STORE_FILE")
+val releaseStorePassword = signingValue("OCV2_RELEASE_STORE_PASSWORD")
+val releaseKeyAlias = signingValue("OCV2_RELEASE_KEY_ALIAS")
+val releaseKeyPassword = signingValue("OCV2_RELEASE_KEY_PASSWORD")
+val releaseStoreFile = releaseStorePath.takeIf { it.isNotBlank() }?.let { rootProject.file(it) }
+val hasReleaseSigning = releaseStoreFile?.exists() == true &&
+    releaseStorePassword.isNotBlank() && releaseKeyAlias.isNotBlank() && releaseKeyPassword.isNotBlank()
+if (gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) } && !hasReleaseSigning) {
+    throw GradleException(
+        "Нет release-подписи: задайте OCV2_RELEASE_STORE_FILE, OCV2_RELEASE_STORE_PASSWORD, " +
+            "OCV2_RELEASE_KEY_ALIAS, OCV2_RELEASE_KEY_PASSWORD в local.properties или переменных окружения."
+    )
+}
+
 android {
     namespace = "pro.opencode.mobile"
     compileSdk = 35
@@ -29,6 +53,17 @@ android {
         vectorDrawables { useSupportLibrary = true }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseStoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -37,12 +72,15 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            signingConfig = signingConfigs.getByName("debug")
+            if (hasReleaseSigning) signingConfig = signingConfigs.getByName("release")
         }
     }
 
     lint {
-        checkReleaseBuilds = false
+        checkReleaseBuilds = true
+        abortOnError = true
+        // The lifecycle detector crashes against this Kotlin/AGP toolchain version.
+        disable += "NullSafeMutableLiveData"
     }
 
     compileOptions {

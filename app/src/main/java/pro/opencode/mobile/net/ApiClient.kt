@@ -29,6 +29,7 @@ import pro.opencode.mobile.data.ContextUsage
 import pro.opencode.mobile.data.ExplorerFiles
 import pro.opencode.mobile.data.FileDiff
 import pro.opencode.mobile.data.FormInfo
+import pro.opencode.mobile.data.LocalSites
 import pro.opencode.mobile.data.FsEntry
 import pro.opencode.mobile.data.FsFile
 import pro.opencode.mobile.data.InboxItem
@@ -129,6 +130,9 @@ class ApiClient(
 
     private fun urlBuilder(path: String, query: List<Pair<String, String>> = emptyList()): HttpUrl? {
         val base = baseUrl.toHttpUrlOrNull() ?: return null
+        if (base.scheme == "http" && !LocalSites.isLocalHost(base.host)) {
+            throw ApiException(0, "Для внешнего сервера нужен HTTPS — пароль не отправляется открытым текстом")
+        }
         val b = base.newBuilder()
         path.split('/').filter { it.isNotEmpty() }.forEach { b.addPathSegment(it) }
         query.forEach { (k, v) -> b.addQueryParameter(k, v) }
@@ -764,11 +768,10 @@ class ApiClient(
     suspend fun transcribeGoogle(apiKey: String, language: String, wav: ByteArray, sampleRate: Int = 16_000): String = io {
         if (apiKey.isBlank()) throw ApiException(401, "Не указан API-ключ Google")
         if (wav.isEmpty()) throw ApiException(400, "Пустая запись")
-        val encoded = URLEncoder.encode(apiKey.trim(), "UTF-8")
-        val url = "https://speech.googleapis.com/v1/speech:recognize?key=$encoded"
+        val url = "https://speech.googleapis.com/v1/speech:recognize"
         val b64 = Base64.encodeToString(wav, Base64.NO_WRAP)
         val body = googleSpeechRequest(b64, language, sampleRate).toRequestBody(jsonType)
-        val raw = voicePost(url, emptyMap(), body, "google")
+        val raw = voicePost(url, mapOf("X-Goog-Api-Key" to apiKey.trim()), body, "google")
         parseGoogleSpeech(raw)
     }
 
@@ -1128,6 +1131,9 @@ fun peekSseEventType(raw: String): String? {
 fun normalizeServerUrl(input: String): String {
     var s = input.trim().trimEnd('/')
     if (s.isEmpty()) return ""
-    if (!s.startsWith("http://", true) && !s.startsWith("https://", true)) s = "http://$s"
+    if (!s.startsWith("http://", true) && !s.startsWith("https://", true)) {
+        val host = LocalSites.hostOf("http://$s")
+        s = (if (LocalSites.isLocalHost(host)) "http://" else "https://") + s
+    }
     return s
 }

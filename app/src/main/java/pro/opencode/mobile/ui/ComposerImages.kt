@@ -34,8 +34,8 @@ private object MarkerCache {
     }
 }
 
-/** Styled text with every `[Image N]` marker highlighted in amber (yellow). */
-fun highlightImageMarkers(text: String, markerColor: Color = AccentAmber): AnnotatedString {
+/** Styled text with every `[Image N]` marker highlighted in the accent colour. */
+fun highlightImageMarkers(text: String, markerColor: Color = DefaultAccent): AnnotatedString {
     if (text.isEmpty()) return AnnotatedString("")
     val key = MarkerCacheKey(text, markerColor.value.toLong())
     MarkerCache.get(key)?.let { return it }

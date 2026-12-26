@@ -11,6 +11,7 @@ import org.json.JSONException
 import pro.opencode.mobile.data.AppRelease
 import pro.opencode.mobile.data.latestStableRelease
 import pro.opencode.mobile.data.parseAppReleases
+import pro.opencode.mobile.data.parseSha256Sums
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -51,13 +52,37 @@ class AppUpdateClient {
                 "Нет связи с GitHub: " + (e.message?.takeIf { it.isNotBlank() } ?: "проверьте интернет")
             )
         }
-        try {
+        val release = try {
             latestStableRelease(parseAppReleases(body))
         } catch (e: JSONException) {
             throw UpdateException("GitHub вернул неожиданный ответ при проверке релизов")
         } catch (e: Exception) {
             throw UpdateException("Не удалось разобрать список релизов GitHub")
+        } ?: return@withContext null
+        val sumsUrl = release.sumsUrl ?: return@withContext release
+        val sums = try {
+            client.newCall(
+                Request.Builder()
+                    .url(sumsUrl)
+                    .header("User-Agent", "OCV2-Android")
+                    .header("Accept", "text/plain")
+                    .get()
+                    .build()
+            ).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) throw UpdateException("GitHub вернул ошибку ${resp.code} при загрузке SHA256SUMS.txt")
+                text
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: UpdateException) {
+            throw e
+        } catch (e: IOException) {
+            throw UpdateException("Не удалось загрузить SHA256SUMS.txt: " + (e.message?.takeIf { it.isNotBlank() } ?: "проверьте интернет"))
         }
+        val hash = parseSha256Sums(sums, release.apkName)
+            ?: throw UpdateException("В SHA256SUMS.txt нет суммы для ${release.apkName}")
+        release.copy(sha256 = hash)
     }
 
     /**

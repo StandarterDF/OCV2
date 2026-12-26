@@ -18,6 +18,27 @@ class SettingsStore(context: Context) {
             if (old == TtsProviders.DEEPSEEK) edit.putString("tts_provider", TtsProviders.SYSTEM)
             edit.apply()
         }
+        migrateSecrets()
+    }
+
+    /** Re-encrypts legacy plaintext secrets once after upgrading. */
+    private fun migrateSecrets() {
+        val secretKeys = listOf("password", "deepseek_api_key", "google_api_key", "kie_api_key", "server_profiles")
+        val edit = prefs.edit()
+        var changed = false
+        for (key in secretKeys) {
+            val raw = prefs.getString(key, null)
+            if (!raw.isNullOrEmpty() && !SecretCodec.isEncrypted(raw)) {
+                edit.putString(key, SecretCodec.encrypt(raw))
+                changed = true
+            }
+        }
+        if (changed) edit.apply()
+    }
+
+    private fun secret(key: String): String = SecretCodec.decrypt(prefs.getString(key, null))
+    private fun setSecret(key: String, value: String) {
+        prefs.edit().putString(key, if (value.isEmpty()) "" else SecretCodec.encrypt(value)).apply()
     }
 
     var serverUrl: String
@@ -26,20 +47,30 @@ class SettingsStore(context: Context) {
 
     /** Saved connection profiles (name/URL/password) for quick switching between servers. */
     var serverProfiles: List<ServerProfile>
-        get() = parseProfiles(prefs.getString("server_profiles", null))
-        set(v) = prefs.edit().putString("server_profiles", profilesToJson(v)).apply()
+        get() = parseProfiles(secret("server_profiles"))
+        set(v) = setSecret("server_profiles", profilesToJson(v))
 
     var activeProfileId: String
         get() = prefs.getString("active_profile", "") ?: ""
         set(v) = prefs.edit().putString("active_profile", v).apply()
 
     var password: String
-        get() = prefs.getString("password", "") ?: ""
-        set(v) = prefs.edit().putString("password", v).apply()
+        get() = secret("password")
+        set(v) = setSecret("password", v)
 
     var themeMode: String
         get() = prefs.getString("theme_mode", "amoled") ?: "amoled"
         set(v) = prefs.edit().putString("theme_mode", v).apply()
+
+    /** Accent palette key: amber | blue | orange | green | custom. */
+    var accentKey: String
+        get() = prefs.getString("accent_key", "amber") ?: "amber"
+        set(v) = prefs.edit().putString("accent_key", v).apply()
+
+    /** Custom accent colour in "#RRGGBB" form. */
+    var customAccent: String
+        get() = prefs.getString("custom_accent", "#FFB000") ?: "#FFB000"
+        set(v) = prefs.edit().putString("custom_accent", v).apply()
 
     var showReasoning: Boolean
         get() = prefs.getBoolean("show_reasoning", true)
@@ -104,13 +135,13 @@ class SettingsStore(context: Context) {
 
     /** DeepSeek API key used only for DeepSeek ASR requests (never logged). */
     var deepseekApiKey: String
-        get() = prefs.getString("deepseek_api_key", "") ?: ""
-        set(v) = prefs.edit().putString("deepseek_api_key", v.trim()).apply()
+        get() = secret("deepseek_api_key")
+        set(v) = setSecret("deepseek_api_key", v.trim())
 
     /** Google Cloud API key used only for Speech-to-Text requests (never logged). */
     var googleApiKey: String
-        get() = prefs.getString("google_api_key", "") ?: ""
-        set(v) = prefs.edit().putString("google_api_key", v.trim()).apply()
+        get() = secret("google_api_key")
+        set(v) = setSecret("google_api_key", v.trim())
 
     /** Language code for Google Speech (BCP-47, default ru-RU). */
     var googleSpeechLanguage: String
@@ -119,8 +150,8 @@ class SettingsStore(context: Context) {
 
     /** KIE API key shared by KIE speech recognition and TTS (never logged). */
     var kieApiKey: String
-        get() = prefs.getString("kie_api_key", "") ?: ""
-        set(v) = prefs.edit().putString("kie_api_key", v.trim()).apply()
+        get() = secret("kie_api_key")
+        set(v) = setSecret("kie_api_key", v.trim())
 
     /** Selected KIE speech-to-text model id; empty falls back to the built-in default. */
     var kieVoiceModel: String

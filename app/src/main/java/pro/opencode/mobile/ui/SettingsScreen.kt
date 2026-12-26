@@ -106,6 +106,7 @@ fun SettingsScreen(vm: AppViewModel) {
     var showTtsProvider by remember { mutableStateOf(false) }
     var showPluginHub by remember { mutableStateOf(false) }
     var showDefaultAgent by remember { mutableStateOf(false) }
+    var showAccentPicker by remember { mutableStateOf(false) }
     var profileDialog by remember { mutableStateOf<ProfileDialogRequest?>(null) }
     var deleteProfileTarget by remember { mutableStateOf<ServerProfile?>(null) }
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -329,6 +330,36 @@ fun SettingsScreen(vm: AppViewModel) {
                         ThemeOptions.forEachIndexed { idx, option ->
                             ThemeRow(option, selected = vm.themeMode == option.key) { vm.changeThemeMode(option.key) }
                             if (idx != ThemeOptions.lastIndex) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(horizontal = 14.dp))
+                            }
+                        }
+                    }
+                }
+                SectionCard {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Palette, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Цвет акцента", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        AccentOptions.forEachIndexed { idx, option ->
+                            val preview = accentColorFor(option.key, vm.customAccent, LocalIsDark.current)
+                            val subtitle = if (option.custom) "сейчас ${vm.customAccent.uppercase()}" else option.subtitle
+                            AccentRow(
+                                option = option,
+                                preview = preview,
+                                subtitle = subtitle,
+                                selected = vm.accentKey == option.key,
+                            ) {
+                                if (option.custom) {
+                                    vm.changeAccentKey("custom")
+                                    showAccentPicker = true
+                                } else {
+                                    vm.changeAccentKey(option.key)
+                                }
+                            }
+                            if (idx != AccentOptions.lastIndex) {
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(horizontal = 14.dp))
                             }
                         }
@@ -781,6 +812,17 @@ fun SettingsScreen(vm: AppViewModel) {
     if (showDefaultAgent) {
         DefaultAgentSheet(vm, onDismiss = { showDefaultAgent = false })
     }
+    if (showAccentPicker) {
+        AccentPickerDialog(
+            initialHex = vm.customAccent,
+            onDismiss = { showAccentPicker = false },
+            onConfirm = { hex ->
+                vm.changeCustomAccent(hex)
+                vm.changeAccentKey("custom")
+                showAccentPicker = false
+            },
+        )
+    }
 }
 
 @Composable
@@ -811,7 +853,7 @@ private fun ThemeRow(option: ThemeOption, selected: Boolean, onClick: () -> Unit
                             .align(Alignment.BottomStart)
                             .padding(start = 6.dp, bottom = 6.dp)
                             .size(width = 16.dp, height = 3.dp)
-                            .background(option.accent ?: Color(0xFFFFB000))
+                            .background(AccentAmber)
                     )
                 }
             }
@@ -823,6 +865,40 @@ private fun ThemeRow(option: ThemeOption, selected: Boolean, onClick: () -> Unit
         }
         if (selected) {
             Icon(Icons.Rounded.CheckCircle, contentDescription = "Выбрана", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(19.dp))
+        }
+    }
+}
+
+@Composable
+private fun AccentRow(
+    option: AccentOption,
+    preview: Color,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Surface(
+            shape = RoundedCornerShape(4.dp),
+            color = Color.Transparent,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier.size(width = 40.dp, height = 28.dp),
+        ) {
+            Box(modifier = Modifier.fillMaxSize().background(preview))
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(option.title, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+            Text(subtitle.uppercase(), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (selected) {
+            Icon(Icons.Rounded.CheckCircle, contentDescription = "Выбран", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(19.dp))
         }
     }
 }

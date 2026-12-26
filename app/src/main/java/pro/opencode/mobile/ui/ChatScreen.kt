@@ -415,7 +415,8 @@ private fun ChatComposerPanel(
         buildComposerSuggestions(input, composerIndex)
     }
     // "@skill" / "@subagent" / "/command" tokens are tinted like the desktop composer.
-    val composerHighlight = remember(composerIndex) {
+    val composerAccent = AccentAmber
+    val composerHighlight = remember(composerIndex, composerAccent) {
         var lastText: String? = null
         var lastResult: TransformedText? = null
         VisualTransformation { text ->
@@ -429,10 +430,10 @@ private fun ChatComposerPanel(
                     val marks = ArrayList<Triple<Int, Int, Color>>()
                     tokens.forEach { tok ->
                         val color = when (tok.kind) {
-                            ComposerTokenKind.Command -> AccentAmber
+                            ComposerTokenKind.Command -> composerAccent
                             ComposerTokenKind.Skill -> AccentViolet
                             ComposerTokenKind.Subagent -> agentColor(tok.id)
-                            ComposerTokenKind.Image -> AccentAmber
+                            ComposerTokenKind.Image -> composerAccent
                         }
                         marks.add(Triple(tok.start, tok.end, color))
                     }
@@ -486,7 +487,8 @@ private fun ChatComposerPanel(
     }
     fun takePhoto() {
         runCatching {
-            val f = java.io.File(context.cacheDir, "camera_${System.currentTimeMillis()}.jpg")
+            val cameraDir = java.io.File(context.cacheDir, "camera").apply { mkdirs() }
+            val f = java.io.File(cameraDir, "camera_${System.currentTimeMillis()}.jpg")
             val uri = androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".files", f)
             cameraUri = uri
             cameraLauncher.launch(uri)
@@ -1514,7 +1516,7 @@ private fun PermissionCard(req: PermissionRequestInfo, onReply: (String) -> Unit
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 Surface(onClick = { onReply("once") }, shape = RoundedCornerShape(4.dp), color = AccentAmber, modifier = Modifier.weight(1f)) {
                     Box(modifier = Modifier.padding(vertical = 9.dp), contentAlignment = Alignment.Center) {
-                        Text("РАЗРЕШИТЬ", style = MaterialTheme.typography.labelSmall, color = Color(0xFF1C1200), fontWeight = FontWeight.Bold, maxLines = 1)
+                        Text("РАЗРЕШИТЬ", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold, maxLines = 1)
                     }
                 }
                 Surface(onClick = { onReply("always") }, shape = RoundedCornerShape(4.dp), color = Color.Transparent, border = BorderStroke(1.dp, AccentAmber.copy(alpha = 0.6f)), modifier = Modifier.weight(1f)) {
@@ -2984,9 +2986,9 @@ internal fun ImageViewerDialog(
                                     color = AccentAmber,
                                 ) {
                                     Row(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Rounded.Check, contentDescription = null, tint = Color(0xFF1C1200), modifier = Modifier.size(15.dp))
+                                        Icon(Icons.Rounded.Check, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(15.dp))
                                         Spacer(Modifier.width(5.dp))
-                                        Text("ГОТОВО", style = MaterialTheme.typography.labelSmall, color = Color(0xFF1C1200), fontWeight = FontWeight.Bold)
+                                        Text("ГОТОВО", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold)
                                     }
                                 }
                             }

@@ -252,6 +252,7 @@ private data class InlineCacheKey(
     val link: Long,
     val code: Long,
     val codeBg: Long,
+    val accent: Long,
     val scope: String,
     val highlightImages: Boolean,
 )
@@ -291,9 +292,10 @@ private fun cachedInlineMarkdown(
     onLink: (String) -> Unit,
     scope: String,
     highlightImages: Boolean = false,
+    accentColor: Color = DefaultAccent,
 ): AnnotatedString {
     if (text.isEmpty()) return AnnotatedString("")
-    val key = InlineCacheKey(text, linkColor.value.toLong(), codeColor.value.toLong(), codeBg.value.toLong(), scope, highlightImages)
+    val key = InlineCacheKey(text, linkColor.value.toLong(), codeColor.value.toLong(), codeBg.value.toLong(), accentColor.value.toLong(), scope, highlightImages)
     InlineMarkdownCache.get(key)?.let { return it }
     val built = buildInlineMarkdown(text, linkColor, codeColor, codeBg, onLink)
     // Positions must come from the transformed text, not from the source: inline markdown
@@ -303,7 +305,7 @@ private fun cachedInlineMarkdown(
         buildAnnotatedString {
             append(built)
             imageMarkerHighlightRegex.findAll(builtText).forEach { m ->
-                addStyle(SpanStyle(color = AccentAmber, fontWeight = FontWeight.SemiBold), m.range.first, m.range.last + 1)
+                addStyle(SpanStyle(color = accentColor, fontWeight = FontWeight.SemiBold), m.range.first, m.range.last + 1)
             }
         }
     } else built
@@ -699,7 +701,7 @@ fun MarkdownText(
         blocks.forEach { block ->
             when (block) {
                 is MdBlock.Paragraph -> {
-                    val annotated = cachedInlineMarkdown(block.text, linkColor, codeColor, codeBg, onLink, cacheScope, highlightImages)
+                    val annotated = cachedInlineMarkdown(block.text, linkColor, codeColor, codeBg, onLink, cacheScope, highlightImages, AccentAmber)
                     InlineMarkdownText(annotated, bodyStyle, color, cached = useCachedText)
                 }
                 is MdBlock.Heading -> {
@@ -708,7 +710,7 @@ fun MarkdownText(
                         2 -> MaterialTheme.typography.titleMedium
                         else -> MaterialTheme.typography.titleSmall
                     }.copy(color = color)
-                    val annotated = cachedInlineMarkdown(block.text, linkColor, codeColor, codeBg, onLink, cacheScope, highlightImages)
+                    val annotated = cachedInlineMarkdown(block.text, linkColor, codeColor, codeBg, onLink, cacheScope, highlightImages, AccentAmber)
                     InlineMarkdownText(annotated, style, color, cached = useCachedText)
                 }
                 is MdBlock.Code -> CodeBlock(block.lang, block.code)
@@ -721,7 +723,7 @@ fun MarkdownText(
                                 .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.6f), RoundedCornerShape(2.dp))
                         )
                         Spacer(Modifier.width(10.dp))
-                        val annotated = cachedInlineMarkdown(block.text, linkColor, codeColor, codeBg, onLink, cacheScope, highlightImages)
+                        val annotated = cachedInlineMarkdown(block.text, linkColor, codeColor, codeBg, onLink, cacheScope, highlightImages, AccentAmber)
                         val quoteColor = MaterialTheme.colorScheme.onSurfaceVariant
                         InlineMarkdownText(
                             annotated,
@@ -756,7 +758,7 @@ fun MarkdownText(
                                     )
                                 }
                                 Spacer(Modifier.width(8.dp))
-                                val annotated = cachedInlineMarkdown(item.text, linkColor, codeColor, codeBg, onLink, cacheScope, highlightImages)
+                                val annotated = cachedInlineMarkdown(item.text, linkColor, codeColor, codeBg, onLink, cacheScope, highlightImages, AccentAmber)
                                 InlineMarkdownText(
                                     annotated,
                                     bodyStyle,
@@ -775,7 +777,7 @@ fun MarkdownText(
                     } else {
                         val annotated = cachedInlineMarkdown(
                             if (block.alt.isBlank()) block.url else block.alt,
-                            linkColor, codeColor, codeBg, onLink, cacheScope, highlightImages,
+                            linkColor, codeColor, codeBg, onLink, cacheScope, highlightImages, AccentAmber,
                         )
                         InlineMarkdownText(annotated, bodyStyle, color, cached = useCachedText)
                     }
@@ -826,7 +828,7 @@ private fun MarkdownTable(
     val cellStyle = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.onSurface, lineHeight = 17.sp)
     @Composable
     fun cell(text: String, idx: Int, header: Boolean) {
-        val annotated = cachedInlineMarkdown(text, linkColor, codeColor, codeBg, onLink, cacheScope, highlightImages)
+        val annotated = cachedInlineMarkdown(text, linkColor, codeColor, codeBg, onLink, cacheScope, highlightImages, AccentAmber)
         val align = when (block.aligns.getOrNull(idx)) {
             "center" -> androidx.compose.ui.text.style.TextAlign.Center
             "right" -> androidx.compose.ui.text.style.TextAlign.End
@@ -911,6 +913,7 @@ fun CodeBlock(lang: String?, code: String, modifier: Modifier = Modifier) {
             }
             val baseColor = MaterialTheme.colorScheme.onSurface
             val mutedColor = MaterialTheme.colorScheme.onSurfaceVariant
+            val accent = AccentAmber
             val codeStyle = TextStyle(
                 fontFamily = Mono,
                 fontSize = 12.5.sp,
@@ -921,7 +924,7 @@ fun CodeBlock(lang: String?, code: String, modifier: Modifier = Modifier) {
                 lang?.lowercase() in setOf("diff", "patch") ||
                     code.lineSequence().take(8).any { it.startsWith("@@") || it.startsWith("diff --git") }
             }
-            val annotatedCode: AnnotatedString = remember(code, isDiff, baseColor, mutedColor) {
+            val annotatedCode: AnnotatedString = remember(code, isDiff, baseColor, mutedColor, accent) {
                 if (isDiff) {
                     buildAnnotatedString {
                         code.split('\n').forEachIndexed { idx, line ->
@@ -930,7 +933,7 @@ fun CodeBlock(lang: String?, code: String, modifier: Modifier = Modifier) {
                                 line.startsWith("+++") || line.startsWith("---") -> baseColor
                                 line.startsWith("+") -> AccentGreen
                                 line.startsWith("-") -> AccentRed
-                                line.startsWith("@@") -> AccentAmber
+                                line.startsWith("@@") -> accent
                                 line.startsWith("diff ") || line.startsWith("index ") -> mutedColor
                                 else -> baseColor
                             }

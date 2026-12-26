@@ -14,6 +14,10 @@ data class AppRelease(
     val apkSize: Long,
     val publishedAt: String,
     val pageUrl: String,
+    /** SHA-256 of the APK from the release's SHA256SUMS.txt asset, when present. */
+    val sha256: String? = null,
+    /** URL of the release's SHA256SUMS.txt asset, when present. */
+    val sumsUrl: String? = null,
 )
 
 private val VERSION_RE = Regex("^(\\d+(?:\\.\\d+){0,3})(?:[-+].*)?$")
@@ -69,6 +73,16 @@ private fun parseRelease(obj: JSONObject): AppRelease? {
         ?: apks.firstOrNull { it.name.contains("release", ignoreCase = true) }
         ?: apks.firstOrNull()
         ?: return null
+    var sumsUrl: String? = null
+    for (i in 0 until rawAssets.length()) {
+        val a = rawAssets.optJSONObject(i) ?: continue
+        if (!a.text("name").equals("SHA256SUMS.txt", ignoreCase = true)) continue
+        val url = a.text("browser_download_url")
+        if (url.startsWith("https://")) {
+            sumsUrl = url
+            break
+        }
+    }
     val page = obj.text("html_url").ifBlank { "https://github.com/StandarterDF/OCV2/releases/tag/$tag" }
     val published = obj.text("published_at").ifBlank { obj.text("created_at") }
     return AppRelease(
@@ -81,7 +95,25 @@ private fun parseRelease(obj: JSONObject): AppRelease? {
         apkSize = apk.size.coerceAtLeast(0L),
         publishedAt = published,
         pageUrl = page,
+        sumsUrl = sumsUrl,
     )
+}
+
+/** Extracts the SHA-256 hex digest of [fileName] from a `sha256sum`-style text file. */
+fun parseSha256Sums(text: String, fileName: String): String? {
+    val wanted = fileName.trim()
+    if (wanted.isEmpty()) return null
+    for (line in text.lineSequence()) {
+        val t = line.trim()
+        if (t.isEmpty() || t.startsWith("#")) continue
+        val parts = t.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (parts.size < 2) continue
+        val hash = parts[0].removePrefix("*").lowercase()
+        val name = parts.last().removePrefix("*").trimStart('.', '/')
+        if (name != wanted && !name.endsWith("/$wanted")) continue
+        if (hash.length == 64 && hash.all { it in '0'..'9' || it in 'a'..'f' }) return hash
+    }
+    return null
 }
 
 /**

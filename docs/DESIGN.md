@@ -29,11 +29,29 @@
 | `light` | Светлая | `#F4F0E7` | `#FBF8F1` | тёплая бумага |
 
 Во всех тёмных темах: onSurface `#ECEDEF`/`#F0F0F0`, onSurfaceVariant `#9A9DA5`,
-outline `#2E2E31`–`#383B42`, primary `#FFB000` с onPrimary `#1C1200`,
-tertiary `#9BC46A`, error `#E0654E`. Светлая: текст `#1B1813`, primary `#9A5F00`.
-
+outline `#2E2E31`–`#383B42`, tertiary `#9BC46A`, error `#E0654E`. Светлая: текст `#1B1813`.
 Статусные цвета (`AccentGreen`, `AccentRed`, `AccentBlue`, `AccentViolet`) — только
 для статусов и типов, не для декора.
+
+### Цвет акцента
+
+Акцент (primary, `AccentAmber`, спиннеры, активные метки, кнопки, правила, ссылки)
+выбирается отдельно от фоновой темы в «Настройки → Внешний вид → Цвет акцента»
+(`AccentOptions` в `Theme.kt`, хранится в `SettingsStore.accentKey`/`customAccent`):
+
+| Ключ | Название | Тёмная тема | Светлая тема |
+| --- | --- | --- | --- |
+| `amber` | Янтарный (по умолчанию) | `#FFB000` | `#9A5F00` |
+| `blue` | Синий | `#6FB1F0` | `#1E6BB8` |
+| `orange` | Оранжевый | `#FF8A4C` | `#B4491A` |
+| `green` | Зелёный | `#8FC46A` | `#3F7D2E` |
+| `custom` | Свой цвет | выбранный `#RRGGBB` | он же, затемнённый для контраста |
+
+Роли `primary`, `onPrimary`, `primaryContainer`, `onPrimaryContainer`, `inversePrimary`
+и `surfaceTint` выводятся из выбранного акцента (`withAccent`), поэтому весь интерфейс
+и Material-компоненты используют один цвет. `AccentAmber` — composable-геттер
+`LocalAccent`; в новых экранах для акцента брать его или `MaterialTheme.colorScheme.primary`,
+не хардкодить hex. Свой цвет задаётся диалогом `AccentPickerDialog` (HSV-ползунки и HEX).
 
 ## Цвета агентов (режимов)
 

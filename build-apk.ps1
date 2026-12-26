@@ -7,11 +7,17 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $candidates = @(
     (Join-Path $root 'tools'),
-    (Join-Path (Split-Path $root -Parent) 'android-tools\android\tools')
+    $env:OCV2_TOOLS_DIR
 )
-$tools = $candidates | Where-Object { Test-Path (Join-Path $_ 'jdk17') } | Select-Object -First 1
+$parentDir = Split-Path $root -Parent
+if ($parentDir -and (Test-Path $parentDir)) {
+    $candidates += Get-ChildItem -Path $parentDir -Directory -ErrorAction SilentlyContinue |
+        ForEach-Object { Join-Path $_.FullName 'android\tools' }
+}
+$candidates = $candidates | Where-Object { $_ -and (Test-Path (Join-Path $_ 'jdk17')) }
+$tools = $candidates | Select-Object -First 1
 if (-not $tools) {
-    throw "Не найден тулчейн (jdk17, android-sdk, gradle-8.9). Положите его в tools\ или оставьте рядом android-tools\android\tools."
+    throw "Не найден тулчейн (jdk17, android-sdk, gradle-8.9). Положите его в tools\ или задайте OCV2_TOOLS_DIR."
 }
 
 $jdk = Join-Path $tools 'jdk17'
@@ -146,6 +152,8 @@ foreach ($a in $artifacts) {
         $dst = Join-Path $dist $a.dst
         Copy-Item $src $dst -Force
         $copied += $dst
+    } elseif (-not $DebugOnly -and $a.dst -like '*-release.apk') {
+        throw "Не найден подписанный release APK: $src (проверьте OCV2_RELEASE_* в local.properties)"
     }
 }
 

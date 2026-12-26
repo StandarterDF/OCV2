@@ -130,7 +130,7 @@ class MainActivity : ComponentActivity() {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7301)
         }
         setContent {
-            OpenCodeTheme(vm.themeMode) {
+            OpenCodeTheme(vm.themeMode, vm.accentKey, vm.customAccent) {
                 val dark = LocalIsDark.current
                 val view = LocalView.current
                 SideEffect {

@@ -11,3 +11,10 @@ dist/
 .ruff_cache/
 *.log
 .venv/
+# Local agent instructions and skills (not part of the public repo)
+/.opencode/
+/AGENTS.md
+# Release signing material (never commit)
+keystore/
+*.jks
+*.keystore

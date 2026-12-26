@@ -1,4 +1,4 @@
-﻿package pro.opencode.mobile
+package pro.opencode.mobile
 
 import org.json.JSONArray
 import org.json.JSONObject
@@ -8,6 +8,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import androidx.compose.ui.graphics.luminance
 import pro.opencode.mobile.data.AgentInfo
 import pro.opencode.mobile.data.cleanOverviewPreview
 import pro.opencode.mobile.data.activeRootSessions
@@ -47,6 +48,11 @@ import pro.opencode.mobile.ui.ChatRowsCache
 import pro.opencode.mobile.ui.ComposerSuggestion
 import pro.opencode.mobile.ui.ComposerTokenKind
 import pro.opencode.mobile.ui.agentColor
+import pro.opencode.mobile.ui.AccentOptions
+import pro.opencode.mobile.ui.accentColorFor
+import pro.opencode.mobile.ui.colorToHex
+import pro.opencode.mobile.ui.normalizeAccentHex
+import pro.opencode.mobile.ui.parseAccentHex
 import pro.opencode.mobile.ui.applyComposerSuggestion
 import pro.opencode.mobile.ui.buildComposerSuggestions
 import pro.opencode.mobile.ui.findComposerTokens
@@ -122,6 +128,7 @@ class CoreTest {
     fun normalizeServerUrlAddsSchemeAndTrimsSlash() {
         assertEquals("http://192.168.1.10:28894", normalizeServerUrl(" 192.168.1.10:28894/ "))
         assertEquals("https://example.com", normalizeServerUrl("https://example.com/"))
+        assertEquals("https://example.com", normalizeServerUrl("example.com/"))
         assertEquals("", normalizeServerUrl("   "))
     }
 
@@ -542,15 +549,15 @@ class CoreTest {
 
     @Test
     fun networkScanTargetsStayInLocalSubnetAndSkipSelf() {
-        assertEquals(0xC0A8007CL, ipv4ToLong("192.168.1.10"))
+        assertEquals(0xC0A8010AL, ipv4ToLong("192.168.1.10"))
         assertEquals("192.168.1.10", longToIpv4(ipv4ToLong("192.168.1.10")!!))
         val targets = scanTargets("192.168.1.10", 24)
         assertEquals(253, targets.size)
-        assertTrue("192.168.0.1" in targets)
-        assertTrue("192.168.0.254" in targets)
+        assertTrue("192.168.1.1" in targets)
+        assertTrue("192.168.1.254" in targets)
         assertFalse("192.168.1.10" in targets)
-        assertFalse("192.168.0.255" in targets)
-        assertFalse("192.168.0.0" in targets)
+        assertFalse("192.168.1.255" in targets)
+        assertFalse("192.168.1.0" in targets)
         // Wider subnet is narrowed to the /24 around the device address.
         val wide = scanTargets("10.5.6.7", 16)
         assertEquals(253, wide.size)
@@ -936,8 +943,8 @@ class CoreTest {
         assertEquals("CODE_123-abc", tunnel.code)
 
         // Loopback link in QR: use the server address typed by the user instead
-        val local = parsePairQr("http://127.0.0.1:28894/auth/connect/CODE12345", "192.168.0.50:28894/")
-        assertEquals("http://192.168.0.50:28894", local!!.baseUrl)
+        val local = parsePairQr("http://127.0.0.1:28894/auth/connect/CODE12345", "192.168.1.50:28894/")
+        assertEquals("http://192.168.1.50:28894", local!!.baseUrl)
         assertEquals("CODE12345", local.code)
         assertFalse(local.loopbackOnly)
 
@@ -1067,7 +1074,7 @@ class CoreTest {
         assertFalse(LocalSites.isLocalHost(""))
 
         assertTrue(LocalSites.shouldRelay("http://localhost:5173/app"))
-        assertTrue(LocalSites.shouldRelay("http://192.168.0.50:8080/api"))
+        assertTrue(LocalSites.shouldRelay("http://192.168.1.50:8080/api"))
         assertFalse(LocalSites.shouldRelay("https://opencode.ai/docs"))
         assertFalse(LocalSites.shouldRelay("data:image/png;base64,AAAA"))
 
@@ -1079,7 +1086,7 @@ class CoreTest {
         assertTrue(LocalSites.isRemoteServer("https://tunnel.example.com"))
         assertTrue(LocalSites.isRemoteServer("https://example.com:28894"))
         assertFalse(LocalSites.isRemoteServer(""))
-        assertEquals("192.168.0.50:8080", LocalSites.hostLabel("http://192.168.0.50:8080/x"))
+        assertEquals("192.168.1.50:8080", LocalSites.hostLabel("http://192.168.1.50:8080/x"))
         assertEquals("opencode.ai", LocalSites.hostLabel("https://opencode.ai/docs"))
         assertEquals("localhost:3000", LocalSites.hostLabel("http://localhost:3000"))
     }
@@ -1753,7 +1760,7 @@ class CoreTest {
     @Test
     fun serverProfilesRoundTrip() {
         val list = listOf(
-            pro.opencode.mobile.data.ServerProfile("p1", "Дом", "http://192.168.0.5:4096", "secret1"),
+            pro.opencode.mobile.data.ServerProfile("p1", "Дом", "http://192.168.1.5:4096", "secret1"),
             pro.opencode.mobile.data.ServerProfile("p2", "Туннель", "https://x.example", "secret2"),
         )
         val raw = pro.opencode.mobile.data.profilesToJson(list)
@@ -2026,7 +2033,7 @@ class CoreTest {
 
     @Test
     fun gatewayCandidatesPreferPhoneSubnetThenPublicFallback() {
-        assertEquals("192.168.0", subnet24("192.168.1.205"))
+        assertEquals("192.168.1", subnet24("192.168.1.205"))
         assertEquals(null, subnet24("not-an-ip"))
         val urls = listOf(
             "http://127.0.0.1:28894",
@@ -2046,7 +2053,7 @@ class CoreTest {
             gatewayCandidates("http://192.168.1.10:28894", urls, "10.123.45.67"),
         )
         // Another Wi-Fi subnet: local server address is not in this subnet.
-        val candidates = gatewayCandidates("http://192.168.1.10:28894", urls, "192.168.1.50")
+        val candidates = gatewayCandidates("http://192.168.1.10:28894", urls, "192.168.2.50")
         assertEquals("https://tunnel.example.com", candidates.first())
         assertFalse("http://192.168.56.1:28894" in candidates)
         assertEquals("https://tunnel.example.com", normalizeGatewayUrl(" https://tunnel.example.com/ "))
@@ -2104,5 +2111,24 @@ class CoreTest {
         assertEquals("a", (splitEntries[0] as pro.opencode.mobile.ui.StepEntry.Single).part.let { (it as ContentPart.Tool).callId })
         assertEquals(single(ContentPart.Reasoning("думаю"), 1).index, splitEntries[1].index)
         assertEquals("c", (splitEntries[3] as pro.opencode.mobile.ui.StepEntry.Single).part.let { (it as ContentPart.Tool).callId })
+    }
+
+    @Test
+    fun accentPaletteParsesAndResolvesColors() {
+        assertEquals(5, AccentOptions.size)
+        assertEquals("custom", AccentOptions.last().key)
+        assertTrue(AccentOptions.last().custom)
+        assertEquals("#FFB000", normalizeAccentHex(" ffb000 "))
+        assertNull(normalizeAccentHex("#12"))
+        assertNull(normalizeAccentHex("zzzzzz"))
+        val blue = parseAccentHex("#6fb1f0")
+        assertNotNull(blue)
+        assertEquals("#6FB1F0", colorToHex(blue!!))
+        assertEquals(parseAccentHex("#FFB000"), accentColorFor("amber", "#123456", dark = true))
+        assertEquals(parseAccentHex("#6FB1F0"), accentColorFor("blue", "#123456", dark = true))
+        assertEquals(parseAccentHex("#123456"), accentColorFor("custom", "#123456", dark = true))
+        assertEquals(parseAccentHex("#123456"), accentColorFor("unknown", "#123456", dark = true))
+        val lightCustom = accentColorFor("custom", "#FFFFFF", dark = false)
+        assertTrue(lightCustom.luminance() < 0.4f)
     }
 }

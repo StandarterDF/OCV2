@@ -193,6 +193,7 @@ private fun VoiceWaveform(levels: FloatArray, frame: Int, modifier: Modifier = M
         animationSpec = infiniteRepeatable(tween(1800, easing = LinearEasing)),
         label = "wave-phase",
     )
+    val accent = AccentAmber
     Canvas(modifier = modifier) {
         // Read the frame so every new amplitude redraws the canvas.
         @Suppress("UNUSED_VARIABLE")
@@ -220,7 +221,7 @@ private fun VoiceWaveform(levels: FloatArray, frame: Int, modifier: Modifier = M
             val alpha = (0.30f + 0.70f * envelope * (0.35f + 0.65f * level)).coerceIn(0.22f, 1f)
             val x = (i + 0.5f) * step
             drawLine(
-                color = AccentAmber.copy(alpha = alpha),
+                color = accent.copy(alpha = alpha),
                 start = Offset(x, cy - barH / 2f),
                 end = Offset(x, cy + barH / 2f),
                 strokeWidth = barWidth,

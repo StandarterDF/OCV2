@@ -290,6 +290,10 @@ fun BrowserScreen(vm: AppViewModel, initialUrl: String, onClose: () -> Unit) {
                                 if (!relayOn.value) return null
                                 if (!LocalSites.shouldRelay(url)) return null
                                 val mainFrame = req.isForMainFrame
+                                // A remote page must not reach localhost/LAN through the PC relay:
+                                // only the main frame or subresources of an already-local page are allowed.
+                                val pageLocal = LocalSites.shouldRelay(view?.url.orEmpty())
+                                if (!mainFrame && !pageLocal) return null
                                 return runCatching {
                                     relayWebResponse(
                                         relay = vm.relay,

@@ -986,7 +986,8 @@ fun BlobsSheet(vm: AppViewModel, sessionId: String?, onDismiss: () -> Unit) {
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             TextButton(onClick = {
                                                 scope.launch {
-                                                    val f = java.io.File(context.cacheDir, (b.name ?: ("blob_" + b.id.take(8))).replace(Regex("[^A-Za-z0-9._-]"), "_"))
+                                                    val shareDir = java.io.File(context.cacheDir, "shared").apply { mkdirs() }
+                                                  val f = java.io.File(shareDir, (b.name ?: ("blob_" + b.id.take(8))).replace(Regex("[^A-Za-z0-9._-]"), "_"))
                                                     withContext(Dispatchers.IO) { runCatching { f.writeBytes(bytes) } }
                                                     pro.opencode.mobile.util.shareCachedFile(context, f, b.mime, b.name ?: "Файл")
                                                 }

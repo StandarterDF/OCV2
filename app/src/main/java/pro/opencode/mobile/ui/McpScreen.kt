@@ -69,6 +69,7 @@ import pro.opencode.mobile.AppViewModel
 import pro.opencode.mobile.data.McpServer
 import pro.opencode.mobile.data.SessionInfo
 
+@Composable
 private fun mcpStatusColor(status: String): Color = when (status) {
     "connected" -> AccentGreen
     "failed" -> AccentRed
