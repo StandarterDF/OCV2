@@ -544,6 +544,9 @@ fun SettingsScreen(vm: AppViewModel) {
                                 Text("Распознавание речи", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
                                 Text(
                                     "Провайдер: ${vm.voiceProviderLabel}" + when {
+                                        vm.voiceProvider == pro.opencode.mobile.data.VoiceProviders.TINYASR ->
+                                            " · ${vm.tinyAsrLanguageLabel}" +
+                                                if (vm.tinyAsrModelId in vm.tinyAsrDownloadedModels) "" else " · модель не скачана"
                                         vm.voiceProvider == pro.opencode.mobile.data.VoiceProviders.OPENCODE && vm.voiceModelLabel.isNotBlank() -> " · ${vm.voiceModelLabel}"
                                         vm.voiceProvider == pro.opencode.mobile.data.VoiceProviders.KIE && vm.kieVoiceModelLabel.isNotBlank() -> " · ${vm.kieVoiceModelLabel}"
                                         else -> ""

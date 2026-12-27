@@ -4,36 +4,40 @@ import org.json.JSONObject
 
 /** Speech-to-text providers selectable in Settings → Чат → Распознавание речи. */
 object VoiceProviders {
+    const val TINYASR = "tinyasr"
     const val OPENCODE = "opencode"
     const val KIE = "kie"
     const val DEEPSEEK = "deepseek"
     const val GOOGLE = "google"
 
-    val all = listOf(OPENCODE, KIE, DEEPSEEK, GOOGLE)
+    val all = listOf(TINYASR, OPENCODE, KIE, DEEPSEEK, GOOGLE)
 
     fun normalize(id: String?): String =
-        if (id != null && id in all) id else OPENCODE
+        if (id != null && id in all) id else TINYASR
 }
 
 fun voiceProviderLabel(id: String?): String = when (VoiceProviders.normalize(id)) {
     VoiceProviders.KIE -> "KIE.AI"
     VoiceProviders.DEEPSEEK -> "DEEPSEEK ASR"
     VoiceProviders.GOOGLE -> "GOOGLE SPEECH"
-    else -> "OPENCODE"
+    VoiceProviders.OPENCODE -> "OPENCODE"
+    else -> "TINYASR"
 }
 
 fun voiceProviderTitle(id: String?): String = when (VoiceProviders.normalize(id)) {
     VoiceProviders.KIE -> "Kie.ai"
     VoiceProviders.DEEPSEEK -> "DeepSeek ASR"
     VoiceProviders.GOOGLE -> "Google Speech"
-    else -> "OpenCode (встроенный)"
+    VoiceProviders.OPENCODE -> "OpenCode (встроенный)"
+    else -> "TinyASR (на устройстве)"
 }
 
 fun voiceProviderSubtitle(id: String?): String = when (VoiceProviders.normalize(id)) {
     VoiceProviders.KIE -> "api.kie.ai · Nemotron Transcribe · ключ KIE"
     VoiceProviders.DEEPSEEK -> "api.deepseek.com · ключ DeepSeek API"
     VoiceProviders.GOOGLE -> "Speech-to-Text · ключ Google Cloud"
-    else -> "Модель текущей сессии · без отдельного ключа"
+    VoiceProviders.OPENCODE -> "Модель текущей сессии · без отдельного ключа"
+    else -> "Офлайн на телефоне · модель ~33 МБ на язык"
 }
 
 /** Server model types accepted by /api/model?types=… for voice settings. */

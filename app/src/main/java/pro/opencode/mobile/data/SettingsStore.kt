@@ -108,10 +108,15 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean("voice_input_enabled", true)
         set(v) = prefs.edit().putBoolean("voice_input_enabled", v).apply()
 
-    /** Speech-to-text provider: "opencode" (server), "deepseek" or "google". */
+    /** Speech-to-text provider: "tinyasr" (on-device, default), "opencode" (server), "deepseek", "google" or "kie". */
     var voiceProvider: String
-        get() = VoiceProviders.normalize(prefs.getString("voice_provider", VoiceProviders.OPENCODE))
+        get() = VoiceProviders.normalize(prefs.getString("voice_provider", VoiceProviders.TINYASR))
         set(v) = prefs.edit().putString("voice_provider", VoiceProviders.normalize(v)).apply()
+
+    /** Language code for on-device tinyasr recognition (default ru). */
+    var tinyAsrLanguage: String
+        get() = TinyAsrCatalog.normalizeLanguage(prefs.getString("tinyasr_language", TinyAsrCatalog.DEFAULT_LANGUAGE))
+        set(v) = prefs.edit().putString("tinyasr_language", TinyAsrCatalog.normalizeLanguage(v)).apply()
 
     /** Text-to-speech provider: Android system engine, "opencode" (server) or "deepseek". */
     var ttsProvider: String

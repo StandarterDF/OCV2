@@ -1006,6 +1006,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var googleSpeechLanguage by mutableStateOf(settings.googleSpeechLanguage)
         private set
+    var tinyAsrLanguage by mutableStateOf(settings.tinyAsrLanguage)
+        private set
+    var tinyAsrDownloading by mutableStateOf(false)
+        private set
+    var tinyAsrProgress by mutableStateOf(0f)
+        private set
+    var tinyAsrError by mutableStateOf<String?>(null)
+        private set
+    var tinyAsrDownloadedModels by mutableStateOf<Set<String>>(emptySet())
+        private set
     var kieApiKey by mutableStateOf(settings.kieApiKey)
         private set
     var kieVoiceModel by mutableStateOf(settings.kieVoiceModel)
@@ -1026,6 +1036,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     val voiceProviderLabel: String get() = pro.opencode.mobile.data.voiceProviderLabel(voiceProvider)
     val voiceMaxRecordingMs: Long get() = pro.opencode.mobile.data.voiceMaxRecordingMs(voiceProvider)
+    val tinyAsrLanguageLabel: String
+        get() = pro.opencode.mobile.data.TinyAsrCatalog.language(tinyAsrLanguage).title
+    val tinyAsrModelId: String get() = pro.opencode.mobile.data.TinyAsrCatalog.language(tinyAsrLanguage).modelId
     val ttsProviderLabel: String get() = pro.opencode.mobile.data.ttsProviderLabel(ttsProvider)
     val ttsVoiceLabel: String get() = pro.opencode.mobile.data.deepSeekTtsVoiceTitle(ttsVoice)
     val voiceModelLabel: String
@@ -1088,6 +1101,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             settings.legacyBuiltinPluginCleaned = true
         }
         installedPlugins = pluginStore.list()
+        tinyAsrDownloadedModels = runCatching {
+            pro.opencode.mobile.data.TinyAsrStore.installedModels(appContext)
+        }.getOrDefault(emptySet())
         viewModelScope.launch { loadCache() }
         registerNetworkMonitor()
         // Track when root sessions stop being live so they can stay "active" for the linger period.
@@ -1118,6 +1134,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         runCatching { systemTts?.stop() }
         runCatching { systemTts?.shutdown() }
         systemTts = null
+        runCatching { pro.opencode.mobile.data.TinyAsrEngine.release() }
         runCatching { cacheDispatcher.close() }
         runCatching { terminalWorkExecutor.shutdownNow() }
         super.onCleared()
@@ -2652,6 +2669,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             onResult(null)
             return
         }
+        val tinyLangCode = tinyAsrLanguage
+        if (provider == pro.opencode.mobile.data.VoiceProviders.TINYASR) {
+            val lang = pro.opencode.mobile.data.TinyAsrCatalog.language(tinyLangCode)
+            if (!pro.opencode.mobile.data.TinyAsrStore.isModelInstalled(appContext, lang.modelId)) {
+                notice = "Скачайте модель tinyasr для языка «${lang.title}»: Настройки → Чат → Распознавание речи"
+                runCatching { java.io.File(audioPath).delete() }
+                onResult(null)
+                return
+            }
+        }
         transcribing = true
         viewModelScope.launch {
             try {
@@ -2669,6 +2696,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val kieModel = kieVoiceModel.ifBlank { pro.opencode.mobile.data.KIE_DEFAULT_TRANSCRIPTION_MODEL }
                 val text = withContext(Dispatchers.IO) {
                     when (provider) {
+                        pro.opencode.mobile.data.VoiceProviders.TINYASR -> {
+                            val wav = pro.opencode.mobile.data.AudioDecoder.decodeToWav16k(audioPath)
+                                ?: throw IOException("Не удалось подготовить аудио для tinyasr")
+                            val pcm = pro.opencode.mobile.data.wavPcm16ToFloat(wav.bytes)
+                            if (pcm.isEmpty()) throw IOException("В записи нет звука")
+                            pro.opencode.mobile.data.TinyAsrEngine.transcribe(appContext, tinyLangCode, pcm)
+                        }
                         pro.opencode.mobile.data.VoiceProviders.DEEPSEEK -> {
                             val wav = pro.opencode.mobile.data.AudioDecoder.decodeToWav16k(audioPath)
                                 ?: throw IOException("Не удалось подготовить аудио для DeepSeek")
@@ -5798,7 +5832,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Saves the speech-to-text provider choice, models, keys and Google language in one step. */
+    /** Saves the speech-to-text provider choice, models, keys and Google/tinyasr language in one step. */
     fun saveVoiceSettings(
         provider: String,
         deepseekKey: String,
@@ -5807,10 +5841,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         modelKey: String,
         kieKey: String,
         kieModel: String,
+        tinyAsrLang: String = tinyAsrLanguage,
     ) {
         val p = pro.opencode.mobile.data.VoiceProviders.normalize(provider)
         voiceProvider = p
         settings.voiceProvider = p
+        val tl = pro.opencode.mobile.data.TinyAsrCatalog.normalizeLanguage(tinyAsrLang)
+        tinyAsrLanguage = tl
+        settings.tinyAsrLanguage = tl
         voiceModel = modelKey.trim()
         settings.voiceModel = voiceModel
         deepseekApiKey = deepseekKey.trim()
@@ -5823,6 +5861,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         settings.kieApiKey = kieApiKey
         kieVoiceModel = kieModel.trim()
         settings.kieVoiceModel = kieVoiceModel
+    }
+
+    /** Downloads the VAD, paragraph model and tinyasr language model for [language] on the IO thread. */
+    fun downloadTinyAsrModel(language: String) {
+        if (tinyAsrDownloading) return
+        val lang = pro.opencode.mobile.data.TinyAsrCatalog.language(language)
+        tinyAsrDownloading = true
+        tinyAsrProgress = 0f
+        tinyAsrError = null
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    pro.opencode.mobile.data.TinyAsrStore.download(appContext, lang.code) { p ->
+                        viewModelScope.launch { tinyAsrProgress = p }
+                    }
+                }
+                tinyAsrDownloadedModels = tinyAsrDownloadedModels + lang.modelId
+                tinyAsrError = null
+                notice = "Модель tinyasr «${lang.title}» готова"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message ?: "Не удалось скачать модель tinyasr"
+                tinyAsrError = msg
+                notice = msg
+            } finally {
+                tinyAsrDownloading = false
+            }
+        }
     }
 
     /** Saves the text-to-speech provider, models, DeepSeek voice and shared provider keys. */

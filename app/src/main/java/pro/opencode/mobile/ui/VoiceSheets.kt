@@ -28,6 +28,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -51,6 +52,7 @@ import kotlinx.coroutines.delay
 import pro.opencode.mobile.AppViewModel
 import pro.opencode.mobile.data.DeepSeekTtsVoices
 import pro.opencode.mobile.data.KIE_DEFAULT_TTS_MODEL
+import pro.opencode.mobile.data.TinyAsrCatalog
 import pro.opencode.mobile.data.TtsProviders
 import pro.opencode.mobile.data.VoiceProviders
 import pro.opencode.mobile.data.deepSeekTtsVoiceSubtitle
@@ -360,6 +362,8 @@ fun VoiceProviderSheet(vm: AppViewModel, onDismiss: () -> Unit) {
     var deepseekKey by remember { mutableStateOf(vm.deepseekApiKey) }
     var googleKey by remember { mutableStateOf(vm.googleApiKey) }
     var googleLanguage by remember { mutableStateOf(vm.googleSpeechLanguage) }
+    var tinyLang by remember { mutableStateOf(TinyAsrCatalog.normalizeLanguage(vm.tinyAsrLanguage)) }
+    var tinyLangExpanded by remember { mutableStateOf(false) }
     var kieKey by remember { mutableStateOf(vm.kieApiKey) }
     var showDeepseek by remember { mutableStateOf(false) }
     var showGoogle by remember { mutableStateOf(false) }
@@ -457,6 +461,138 @@ fun VoiceProviderSheet(vm: AppViewModel, onDismiss: () -> Unit) {
             }
 
             when (provider) {
+                VoiceProviders.TINYASR -> {
+                    val selectedLang = TinyAsrCatalog.language(tinyLang)
+                    val modelBytes = TinyAsrCatalog.models[selectedLang.modelId] ?: 0L
+                    val sizeMb = ((modelBytes + 1024 * 1024 - 1) / (1024 * 1024)).coerceAtLeast(1)
+                    val downloaded = selectedLang.modelId in vm.tinyAsrDownloadedModels
+                    Text(
+                        "ЯЗЫК РАСПОЗНАВАНИЯ",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+                    )
+                    Surface(
+                        onClick = { tinyLangExpanded = !tinyLangExpanded },
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    selectedLang.title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    "${selectedLang.code} · tinyasr · ${selectedLang.modelId} · $sizeMb МБ",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                )
+                            }
+                            Text(
+                                if (tinyLangExpanded) "Свернуть" else "Изменить",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                    if (tinyLangExpanded) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(240.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            TinyAsrCatalog.languages.forEach { lang ->
+                                val isSelected = lang.code == selectedLang.code
+                                Surface(
+                                    onClick = {
+                                        if (!vm.tinyAsrDownloading) {
+                                            tinyLang = lang.code
+                                            tinyLangExpanded = false
+                                            error = null
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f) else Color.Transparent,
+                                    border = BorderStroke(1.dp, if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            lang.title,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            lang.code.uppercase(),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    when {
+                        vm.tinyAsrDownloading -> {
+                            LinearProgressIndicator(
+                                progress = { vm.tinyAsrProgress },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Text(
+                                "Загрузка модели… ${(vm.tinyAsrProgress * 100).toInt()}%",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        downloaded -> {
+                            Text(
+                                "Модель скачана · распознавание работает без интернета",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        else -> {
+                            Button(
+                                onClick = { vm.downloadTinyAsrModel(tinyLang) },
+                                shape = RoundedCornerShape(5.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                                ),
+                            ) {
+                                Text("Скачать модель · $sizeMb МБ", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                    if (vm.tinyAsrError != null) {
+                        Text(vm.tinyAsrError ?: "", style = MaterialTheme.typography.bodySmall, color = AccentRed)
+                    }
+                    Text(
+                        "TinyASR распознаёт речь прямо на телефоне: аудио никуда не отправляется. Модель языка (~$sizeMb МБ) скачивается один раз с GitHub; для работы нужны только она и встроенные VAD/абзацы (~3 МБ). Лицензия библиотеки и моделей — GPL-3.0.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                }
                 VoiceProviders.DEEPSEEK -> {
                     OutlinedTextField(
                         value = deepseekKey,
@@ -620,8 +756,15 @@ fun VoiceProviderSheet(vm: AppViewModel, onDismiss: () -> Unit) {
                                 error = "Загрузите список и выберите модель распознавания"
                                 return@Button
                             }
+                            VoiceProviders.TINYASR -> {
+                                val lang = TinyAsrCatalog.language(tinyLang)
+                                if (lang.modelId !in vm.tinyAsrDownloadedModels) {
+                                    error = "Скачайте модель языка «${lang.title}»"
+                                    return@Button
+                                }
+                            }
                         }
-                        vm.saveVoiceSettings(provider, deepseekKey, googleKey, googleLanguage, modelKey, kieKey, kieModelKey)
+                        vm.saveVoiceSettings(provider, deepseekKey, googleKey, googleLanguage, modelKey, kieKey, kieModelKey, tinyLang)
                         onDismiss()
                     },
                     shape = RoundedCornerShape(5.dp),

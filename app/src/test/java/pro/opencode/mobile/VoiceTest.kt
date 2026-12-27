@@ -120,16 +120,20 @@ class VoiceTest {
 
     @Test
     fun providerCatalog() {
-        assertEquals(VoiceProviders.OPENCODE, VoiceProviders.normalize(null))
-        assertEquals(VoiceProviders.OPENCODE, VoiceProviders.normalize("unknown"))
+        assertEquals(VoiceProviders.TINYASR, VoiceProviders.normalize(null))
+        assertEquals(VoiceProviders.TINYASR, VoiceProviders.normalize("unknown"))
         assertEquals(VoiceProviders.DEEPSEEK, VoiceProviders.normalize("deepseek"))
+        assertEquals("TINYASR", voiceProviderLabel(null))
         assertEquals("DEEPSEEK ASR", voiceProviderLabel("deepseek"))
         assertEquals("GOOGLE SPEECH", voiceProviderLabel("google"))
         assertEquals("OPENCODE", voiceProviderLabel("opencode"))
         assertEquals("KIE.AI", voiceProviderLabel("kie"))
+        assertEquals("TinyASR (на устройстве)", voiceProviderTitle(null))
         assertEquals("DeepSeek ASR", voiceProviderTitle("deepseek"))
         assertNotNull(VoiceProviders.all.firstOrNull { it == VoiceProviders.GOOGLE })
         assertNotNull(VoiceProviders.all.firstOrNull { it == VoiceProviders.KIE })
+        assertNotNull(VoiceProviders.all.firstOrNull { it == VoiceProviders.OPENCODE })
+        assertEquals(VoiceProviders.TINYASR, VoiceProviders.all.first())
         assertEquals(120_000L, voiceMaxRecordingMs("deepseek"))
         assertEquals(58_000L, voiceMaxRecordingMs("google"))
     }

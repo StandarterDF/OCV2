@@ -6,6 +6,7 @@ build/
 app/build/
 local.properties
 tmp/
+target/
 dist/
 .opencode/lessons/
 .ruff_cache/
