@@ -44,6 +44,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -149,6 +151,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -226,6 +229,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -890,12 +894,13 @@ fun ChatScreen(vm: AppViewModel, showBackgroundTerminals: Boolean = true) {
     }
     val onEditMessage: (UiMessage) -> Unit = remember { { editMessage = it } }
     val onSaveAttachMessage: (UiMessage) -> Unit = remember { { saveAttachMessage = it } }
-    val onUserScrollAway: () -> Unit = remember {
+    val onUserScrollAway: () -> Unit = remember(sessionId) {
         {
             stickToBottom = false
             pendingScrollToBottom = false
         }
     }
+    val latestOnUserScrollAway by rememberUpdatedState(onUserScrollAway)
     val onAttachBitmap: (Bitmap) -> Unit = remember(composerBridge) { { bmp -> composerBridge.attachBitmap?.invoke(bmp) } }
     val latestSessionId by rememberUpdatedState(sessionId)
     val latestInitialScrollDone by rememberUpdatedState(initialScrollDone)
@@ -958,6 +963,8 @@ fun ChatScreen(vm: AppViewModel, showBackgroundTerminals: Boolean = true) {
         }
     }
     // Persist the viewport after user scrolling finishes, when leaving the chat and on app stop.
+    // Stickiness is released synchronously in the drag detector below; this only re-arms
+    // auto-follow when a user scroll settles back at the true bottom.
     LaunchedEffect(listState) {
         var wasScrolling = false
         snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
@@ -967,8 +974,13 @@ fun ChatScreen(vm: AppViewModel, showBackgroundTerminals: Boolean = true) {
                     stickToBottom = true
                     val currentRows = rowsHolder.rows
                     if (currentRows.isNotEmpty()) listState.scrollToItem(currentRows.size - 1, Int.MAX_VALUE)
+                } else {
+                    // Let the last fling/drag frame be laid out before reading the viewport.
+                    withFrameNanos { }
+                    if (!listState.isScrollInProgress) {
+                        stickToBottom = atBottom || !listState.canScrollForward
+                    }
                 }
-                stickToBottom = atBottom || !listState.canScrollForward
                 saveScrollPosition()
             }
             wasScrolling = scrolling
@@ -1206,7 +1218,34 @@ fun ChatScreen(vm: AppViewModel, showBackgroundTerminals: Boolean = true) {
             )
         },
     ) { padding ->
-        Box(modifier = Modifier.fillMaxSize().padding(padding)) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                // A vertical drag that actually moves the transcript releases auto-follow in the
+                // input phase, before the streaming collector's next frame can scroll back down.
+                .pointerInput(sessionId, listState) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        var decided = false
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) break
+                            if (!decided) {
+                                val dx = change.position.x - down.position.x
+                                val dy = change.position.y - down.position.y
+                                if (abs(dy) > viewConfiguration.touchSlop && abs(dy) > abs(dx)) {
+                                    decided = true
+                                    // Finger down scrolls toward older rows, finger up toward the end.
+                                    val canScroll = if (dy > 0) listState.canScrollBackward else listState.canScrollForward
+                                    if (canScroll) latestOnUserScrollAway()
+                                }
+                            }
+                        }
+                    }
+                },
+        ) {
             ChatTranscriptContent(
                 vm = vm,
                 listState = listState,
@@ -4140,18 +4179,15 @@ private fun ReasoningBlock(
                 // streaming thought); any user drag releases the pin and also stops the outer
                 // chat from auto-following, so scrolling up through an expanded thought works.
                 val reasoningScroll = rememberScrollState()
+                var stick by remember(reasoningScroll) { mutableStateOf(part.streaming) }
+                val latestOnUserScroll by rememberUpdatedState(onUserScroll)
                 LaunchedEffect(reasoningScroll) {
-                    var stick = part.streaming
                     var wasScrolling = false
                     snapshotFlow {
                         Triple(reasoningScroll.value, reasoningScroll.maxValue, reasoningScroll.isScrollInProgress)
                     }.collectLatest { (value, max, scrolling) ->
                         if (max <= 0) return@collectLatest
                         if (scrolling) {
-                            if (!wasScrolling) {
-                                stick = false
-                                onUserScroll()
-                            }
                             wasScrolling = true
                         } else {
                             if (wasScrolling) {
@@ -4169,7 +4205,37 @@ private fun ReasoningBlock(
                         }
                     }
                 }
-                Box(modifier = Modifier.fillMaxWidth().heightIn(max = 340.dp).verticalScroll(reasoningScroll).padding(12.dp)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 340.dp)
+                        // Release the pin in the input phase on a real vertical drag; relying on
+                        // isScrollInProgress from a snapshotFlow woke up too late and the next
+                        // streaming delta pulled the block (and the chat) back to the bottom.
+                        .pointerInput(reasoningScroll) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                var decided = false
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!change.pressed) break
+                                    if (!decided) {
+                                        val dx = change.position.x - down.position.x
+                                        val dy = change.position.y - down.position.y
+                                        if (abs(dy) > viewConfiguration.touchSlop && abs(dy) > abs(dx)) {
+                                            decided = true
+                                            val canScroll = if (dy > 0) reasoningScroll.canScrollBackward else reasoningScroll.canScrollForward
+                                            stick = false
+                                            if (canScroll) latestOnUserScroll()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .verticalScroll(reasoningScroll)
+                        .padding(12.dp),
+                ) {
                     if (part.streaming) {
                         // While thoughts stream, keep it plain text: re-parsing Markdown on every
                         // token is expensive and the block is usually being read as fast notes.
